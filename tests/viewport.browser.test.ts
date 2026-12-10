@@ -12,6 +12,13 @@ import {
   type RunningService,
 } from "../apps/service/dist/index.js";
 import { RiloomClient } from "../packages/sdk/dist/index.js";
+import type {
+  Asset,
+  Candidate,
+  CommandRequest,
+  Draft,
+  ProjectState,
+} from "../packages/contracts/dist/index.js";
 import {
   temporaryDirectory,
   removeDirectory,
@@ -215,16 +222,17 @@ async function importImage(page: Page, name: string, buffer: Buffer) {
   });
   await page.getByRole("button", { name, exact: true }).waitFor();
 }
-it("retries a failed viewport read in the same project", async () => {
-  const { page, client } = await setup();
-  await page.goto(await client.browserLink());
+it("keeps loaded pixels visible and retries only the failed viewport read", async () => {
+  const { page } = await setup();
   await openProject(page);
-  let interruptRead = true;
+  const reads: string[] = [];
+  let interruptRead = false;
   await page.route("**/api/v1/commands", async (route) => {
-    if (
-      interruptRead &&
-      route.request().postDataJSON()?.command === "riloom.asset.read"
-    ) {
+    const input = route.request().postDataJSON();
+    if (input.command !== "riloom.asset.read") return route.continue();
+    const digest = input.arguments.blob.hash.digest as string;
+    reads.push(digest);
+    if (interruptRead && digest !== reads[0]) {
       interruptRead = false;
       await route.fulfill({
         status: 503,
@@ -235,15 +243,24 @@ it("retries a failed viewport read in the same project", async () => {
       });
     } else await route.continue();
   });
+  await importImage(page, "底层", image(0, 255, 0, 255));
+  await expect
+    .poll(async () => (await samplePixel(page, 128, 128))[1])
+    .toBeCloseTo(1, 3);
+  expect(reads).toHaveLength(1);
+  interruptRead = true;
   await importImage(page, "重试", image(255, 0, 0, 255));
   const retry = page.getByRole("button", { name: "重新加载素材" });
   await retry.waitFor({ timeout: 10000 });
-  await page.unroute("**/api/v1/commands");
+  expect((await samplePixel(page, 128, 128))[1]).toBeCloseTo(1, 3);
   await retry.click();
   await expect
     .poll(async () => (await samplePixel(page, 128, 128))[0])
     .toBeCloseTo(1, 3);
   expect(await retry.count()).toBe(0);
+  expect(reads).toHaveLength(3);
+  expect(reads[0]).not.toBe(reads[1]);
+  expect(reads[2]).toBe(reads[1]);
 });
 
 async function samplePixel(page: Page, x: number, y: number) {
@@ -323,6 +340,94 @@ it("keeps textures distinct for identical bytes with different dimensions and bi
     .toBeGreaterThan(0.98);
   expect((await samplePixel(page, 120, 120))[0]).toBeLessThan(0.01);
   expect((await samplePixel(page, 120, 120))[2]).toBeLessThan(0.01);
+});
+
+it("uses updated geometry for drawing and picking when a second client replaces an asset with the same pixels", async () => {
+  const { page, projectId, client } = await setup();
+  const run = async (
+    command: string,
+    args: Record<string, unknown> = {},
+    fields: Partial<CommandRequest> = {},
+  ) =>
+    success(
+      await client.execute(request(command, args, { projectId, ...fields })),
+    ).result;
+  await openProject(page);
+  const data = Buffer.alloc(64 * 32 * 4, 255);
+  await importImage(page, "横图", sizedImage(64, 32, 8, data));
+  await page.getByRole("button", { name: "应用草稿", exact: true }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  await expect
+    .poll(async () => (await samplePixel(page, 145, 120))[3])
+    .toBeCloseTo(1, 3);
+  expect((await samplePixel(page, 105, 156))[3]).toBeCloseTo(0, 3);
+
+  const state = (await run("riloom.project.get")).project as ProjectState;
+  const original = state.model.assets![0]!;
+  const imported = await run(
+    "riloom.asset.import",
+    {
+      name: "竖图",
+      pngBase64: sizedImage(32, 64, 8, data).toString("base64"),
+    },
+    { expectedDraftVersion: 0 },
+  );
+  const replacement = { ...(imported.asset as Asset), id: original.id };
+  expect(replacement.pixels).toEqual(original.pixels);
+  const draft = imported.draft as Draft;
+  const saved = (
+    await run(
+      "riloom.project.saveDraft",
+      {
+        draftId: draft.draftId,
+        editorId: draft.editorId,
+        baseRevision: state.revision,
+        baseStateHash: state.stateHash,
+        editGeneration: draft.editGeneration + 1,
+        changes: [
+          { type: "removeAsset", before: original },
+          { type: "addAsset", after: replacement },
+        ],
+      },
+      { expectedDraftVersion: draft.draftVersion },
+    )
+  ).draft as Draft;
+  const version = { expectedDraftVersion: saved.draftVersion };
+  const candidate = (
+    await run(
+      "riloom.project.prepareDraft",
+      { draftId: saved.draftId },
+      version,
+    )
+  ).candidate as Candidate;
+  await run(
+    "riloom.project.apply",
+    { candidateId: candidate.candidateId, draftId: saved.draftId },
+    {
+      ...version,
+      expectedRevision: state.revision,
+      expectedStateHash: state.stateHash,
+    },
+  );
+
+  await expect
+    .poll(async () => (await samplePixel(page, 105, 156))[3])
+    .toBeCloseTo(1, 3);
+  expect((await samplePixel(page, 145, 120))[3]).toBeCloseTo(0, 3);
+  const canvas = page.getByLabel("模型画布");
+  const bounds = (await canvas.boundingBox())!;
+  const scale = Math.min(bounds.width, bounds.height) / 256;
+  await canvas.click({
+    position: {
+      x: bounds.width / 2 + (105 - 128) * scale,
+      y: bounds.height / 2 + (156 - 128) * scale,
+    },
+  });
+  await expect
+    .poll(() => page.locator(".selection-overlay rect").count())
+    .toBe(1);
 });
 
 it.each([8, 16] as const)(

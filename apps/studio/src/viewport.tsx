@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   SceneRenderer,
   hitTest,
+  type PixelSource,
   type ScenePixels,
   type ViewTransform,
 } from "@riloom/renderer";
@@ -19,7 +20,20 @@ export function Viewport({
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const renderer = useRef<SceneRenderer | null>(null);
-  const [images, setImages] = useState<ScenePixels>(new Map());
+  const { assets, projectId } = model;
+  const reads = useMemo(
+    () => new Map<string, Promise<Uint8Array>>(),
+    [editor, projectId],
+  );
+  const [buffers, setBuffers] = useState(() => new Map<string, Uint8Array>());
+  const images = useMemo<ScenePixels>(() => {
+    const sources = new Map<string, PixelSource>();
+    for (const asset of assets ?? []) {
+      const data = buffers.get(asset.pixels.hash.digest);
+      if (data) sources.set(asset.id, { asset, data });
+    }
+    return sources;
+  }, [assets, buffers]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -28,25 +42,20 @@ export function Viewport({
   const [view, setView] = useState<ViewTransform | null>(null);
   const scene = useRef({ model, images, zoom });
   scene.current = { model, images, zoom };
-  const assetKey = (model.assets ?? [])
-    .map((asset) => asset.id + asset.pixels.hash.digest)
-    .join(",");
   useEffect(() => {
     let active = true;
-    setImages(new Map());
+    const references = new Map(
+      (assets ?? []).map(({ pixels }) => [pixels.hash.digest, pixels]),
+    );
+    for (const digest of reads.keys())
+      if (!references.has(digest)) reads.delete(digest);
     setLoadError(null);
-    void Promise.allSettled(
-      (model.assets ?? []).map(
-        async (asset) =>
-          [
-            asset.id,
-            {
-              asset,
-              data: await editor.readPixels(asset.pixels, model.projectId),
-            },
-          ] as const,
-      ),
-    ).then((results) => {
+    const requests = Array.from(references, async ([digest, reference]) => {
+      const read = reads.get(digest) ?? editor.readPixels(reference, projectId);
+      reads.set(digest, read);
+      return [digest, await read] as const;
+    });
+    void Promise.allSettled(requests).then((results) => {
       if (!active) return;
       const loaded = new Map(
         results.flatMap((result) =>
@@ -54,7 +63,10 @@ export function Viewport({
         ),
       );
       const failed = results.find((result) => result.status === "rejected");
-      setImages(loaded);
+      if (failed)
+        for (const digest of references.keys())
+          if (!loaded.has(digest)) reads.delete(digest);
+      setBuffers(loaded);
       setLoadError(
         failed
           ? failed.reason instanceof Error
@@ -66,7 +78,7 @@ export function Viewport({
     return () => {
       active = false;
     };
-  }, [assetKey, editor, model.projectId, loadAttempt]);
+  }, [assets, editor, projectId, reads, loadAttempt]);
   useEffect(() => {
     const element = canvas.current!;
     const draw = () => {
