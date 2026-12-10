@@ -95,17 +95,24 @@ function database(
       (db.prepare("PRAGMA application_id").get() as { application_id: number })
         .application_id,
     );
-    const schemaVersion = (
+    const version = (
       db.prepare("PRAGMA user_version").get() as { user_version: number }
     ).user_version;
-    if (initialize && id === 0)
-      db.exec(
-        "PRAGMA application_id=" + applicationId + "; PRAGMA user_version=1;",
+    if (
+      initialize &&
+      version === 0 &&
+      (id === 0 || id === applicationId) &&
+      !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
+    ) {
+      transaction(db, true, () =>
+        db.exec(
+          "PRAGMA application_id=" + applicationId + "; PRAGMA user_version=1;",
+        ),
       );
-    else {
-      if (id !== applicationId || schemaVersion < 1)
+    } else {
+      if (id !== applicationId || version < 1)
         throw new RiloomError("DATA_CORRUPT", "文件不是 Riloom 数据库");
-      if (schemaVersion > maxVersion)
+      if (version > maxVersion)
         throw new RiloomError("UNSUPPORTED_VERSION", "数据库版本不受支持");
     }
     if (!readOnly) db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
@@ -787,6 +794,7 @@ export interface StorageOptions {
   lockDirectory?: string;
   checkpoint?: (
     point:
+      | "workspace-db-created"
       | "create-intent"
       | "project-db-created"
       | "project-ready"
@@ -824,11 +832,11 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     this.lockDirectory = options.lockDirectory
       ? privateDirectory(options.lockDirectory)
       : identityLockDirectory();
-    const filename = path.join(this.root, "workspace.sqlite"),
-      fresh = !existsSync(filename);
-    this.db = database(filename, fresh, 2);
+    const filename = path.join(this.root, "workspace.sqlite");
+    this.db = database(filename, true, 2);
     try {
-      if (fresh)
+      if (!this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
+        this.options.checkpoint?.("workspace-db-created");
         transaction(this.db, true, () => {
           this.db.exec(
             "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE projects(id TEXT PRIMARY KEY,directory TEXT NOT NULL UNIQUE,name TEXT NOT NULL,generation TEXT NOT NULL); CREATE TABLE operations(request_id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE intents(request_id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,operation_id TEXT NOT NULL,data TEXT NOT NULL);",
@@ -837,6 +845,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
             .prepare("INSERT INTO meta VALUES ('workspaceId',?)")
             .run(randomUUID());
         });
+      }
       if (
         (
           this.db.prepare("PRAGMA user_version").get() as {
@@ -1232,7 +1241,15 @@ export class SQLiteWorkspace implements WorkspacePersistence {
         },
       };
     } catch (error) {
-      if (error instanceof RiloomError && error.code === "DATA_CORRUPT")
+      const sqlite = error as { code?: string; errcode?: number };
+      const damagedSchema =
+        sqlite?.code === "ERR_SQLITE_ERROR" &&
+        typeof sqlite.errcode === "number" &&
+        [1, 11, 17, 26].includes(sqlite.errcode & 255);
+      if (
+        (error instanceof RiloomError && error.code === "DATA_CORRUPT") ||
+        damagedSchema
+      )
         return { currentStatus: "damaged", expectedProject };
       throw error;
     } finally {
@@ -1250,6 +1267,21 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     return { backup, ...this.recoveryStatus(backup.projectId) };
   }
   private checkRestore(intent: BackupIntent): void {
+    const directory = intent.directory!;
+    this.target(directory);
+    const comparison =
+      process.platform === "win32"
+        ? "directory = ? COLLATE NOCASE"
+        : "directory = ?";
+    if (
+      this.db
+        .prepare("SELECT 1 FROM projects WHERE " + comparison + " AND id <> ?")
+        .get(directory, intent.projectId)
+    )
+      throw new RiloomError(
+        "RESOURCE_BUSY",
+        "恢复目录已登记给其他工程，请选择新目录",
+      );
     const current = this.recoveryStatus(intent.projectId);
     if (
       canonicalJson(current.expectedProject ?? null) !==

@@ -51,12 +51,16 @@ async function setup() {
   clients.push(client);
   return { workspace, storage, client, running: service };
 }
-async function browser(client: RiloomClient) {
+async function browser(client: RiloomClient, existingCookie?: string) {
   const url = new URL(await client.browserLink()),
     origin = url.origin;
   const response = await fetch(origin + "/api/v1/session", {
     method: "POST",
-    headers: { Origin: origin, "Content-Type": "application/json" },
+    headers: {
+      Origin: origin,
+      "Content-Type": "application/json",
+      ...(existingCookie ? { Cookie: existingCookie } : {}),
+    },
     body: JSON.stringify({ token: url.hash.slice(1) }),
   });
   expect(response.status).toBe(200);
@@ -78,6 +82,30 @@ function rawHttp(url: string, host: string): Promise<number> {
   });
 }
 describe("workspace service transports", () => {
+  it("keeps an existing tab authorized after a second launch for that workspace", async () => {
+    const { client } = await setup();
+    const first = await browser(client);
+    const next = await browser(client, first.cookie);
+    expect(next.cookie === first.cookie).toBe(true);
+    expect(next.csrf === first.csrf).toBe(true);
+    const res = await fetch(first.origin + "/api/v1/commands", {
+      method: "POST",
+      headers: {
+        Cookie: next.cookie,
+        Origin: first.origin,
+        "Content-Type": "application/json",
+        "X-Riloom-CSRF": first.csrf,
+      },
+      body: JSON.stringify(
+        request(
+          "riloom.project.list",
+          { limit: 1 },
+          { workspaceId: client.workspaceId },
+        ),
+      ),
+    });
+    expect(res.status).toBe(200);
+  });
   it("keeps browser sessions usable in two running workspaces", async () => {
     const { client, storage } = await setup();
     const workspace = path.join(directory!, "second-workspace");
@@ -164,6 +192,23 @@ describe("workspace service transports", () => {
     transports.push(transport);
     const mcp = new Client({ name: "riloom-integration", version: "1.0.0" });
     await mcp.connect(transport);
+    const workspaceTool = (await mcp.listTools()).tools.find(
+      (tool) => tool.name === "riloom.workspace.get",
+    )!;
+    expect(workspaceTool.inputSchema.required).not.toContain("workspaceId");
+    const currentWorkspace = await mcp.callTool({
+      name: "riloom.workspace.get",
+      arguments: {
+        requestId: "discover-workspace",
+        commandVersion: "1.0.0",
+        arguments: {},
+      },
+    });
+    expect(currentWorkspace.isError).not.toBe(true);
+    expect(currentWorkspace.structuredContent).toMatchObject({
+      scope: { workspaceId: client.workspaceId },
+    });
+
     const catalog = await mcp.listTools();
     expect(
       catalog.tools.some((tool) => tool.name === "riloom.project.saveDraft"),
