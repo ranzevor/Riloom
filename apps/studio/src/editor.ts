@@ -606,10 +606,14 @@ export class Editor {
       this.state.loading
     )
       return;
-    await this.save();
-    if (this.state.generation !== this.state.savedGeneration) return;
     this.publish({ applying: true, error: null });
     try {
+      await this.save();
+      if (
+        this.state.generation !== this.state.savedGeneration ||
+        this.changes().length
+      )
+        return;
       const project = this.state.project,
         group =
           direction === "undo" ? project.undoGroupId : project.redoGroupId;

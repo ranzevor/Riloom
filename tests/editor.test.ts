@@ -182,6 +182,45 @@ describe("Studio editing", () => {
       "B",
     ]);
   });
+  it("holds the editor during the pending save before undo", async () => {
+    let hold = false,
+      entered!: () => void,
+      release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { editor, f } = setup((base) => async (input) => {
+      if (hold && input.command === "riloom.project.saveDraft") {
+        hold = false;
+        entered();
+        await gate;
+      }
+      return base(input);
+    });
+    await editor.create("历史", "undo.riloom");
+    editor.addParameter();
+    const id = editor.getSnapshot().selected!;
+    await editor.apply();
+    const projectId = editor.getSnapshot().project!.model.projectId;
+    const original = editor.getSnapshot().parameters[0]!.name;
+    editor.updateParameter(id, { name: "暂存" });
+    hold = true;
+    const pending = editor.save();
+    await started;
+    editor.updateParameter(id, { name: original });
+    const undo = editor.navigate("undo");
+    expect(editor.getSnapshot().applying).toBe(true);
+    editor.updateParameter(id, { name: "迟到输入" });
+    expect(editor.getSnapshot().parameters[0]!.name).toBe(original);
+    release();
+    await pending;
+    await undo;
+    expect(f.project(projectId).model.parameters).toHaveLength(0);
+    expect(editor.getSnapshot().applying).toBe(false);
+  });
   it("saves subsequent edits after an in-flight save finishes", async () => {
     let release!: () => void, reached!: () => void;
     const waiting = new Promise<void>((resolve) => {
