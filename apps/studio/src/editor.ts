@@ -19,6 +19,11 @@ export interface EditorState {
   backups: BackupInfo[];
   recovering: boolean;
   backupMessage: string | null;
+  recoverableDrafts: {
+    draftId: string;
+    baseRevision: number;
+    changes: number;
+  }[];
   project: ProjectState | null;
   parameters: Parameter[];
   selected: string | null;
@@ -45,6 +50,7 @@ export class Editor {
     backups: [],
     recovering: false,
     backupMessage: null,
+    recoverableDrafts: [],
     project: null,
     parameters: [],
     selected: null,
@@ -60,11 +66,13 @@ export class Editor {
   private base: ProjectModel | null = null;
   private viewGeneration = 0;
   private opening = false;
+  private rebasing = false;
   private baseRevision = 0;
   private baseHash: ProjectState["stateHash"] | null = null;
   private draftId: string = crypto.randomUUID();
   private draftVersion = 0;
   private readonly editorId: string;
+  private draftEditorId: string;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private savePromise: Promise<void> | undefined;
   private pendingSave: CommandRequest | null = null;
@@ -82,6 +90,7 @@ export class Editor {
     >,
   ) {
     this.editorId = storage.getItem("riloom.editor") ?? crypto.randomUUID();
+    this.draftEditorId = this.editorId;
     storage.setItem("riloom.editor", this.editorId);
   }
   subscribe = (listener: () => void) => {
@@ -145,6 +154,13 @@ export class Editor {
     this.publish({ projects });
   }
   async create(name: string, directory: string): Promise<void> {
+    if (
+      this.opening ||
+      this.rebasing ||
+      this.state.applying ||
+      this.state.rechecking
+    )
+      return;
     this.publish({ loading: true, error: null });
     try {
       const result = await this.call("riloom.project.create", {
@@ -160,9 +176,34 @@ export class Editor {
       this.publish({ loading: false });
     }
   }
-  async open(projectId: string): Promise<void> {
+  private async editingDrafts(projectId: string) {
+    const choices: EditorState["recoverableDrafts"] = [];
+    let cursor: string | null = null;
+    do {
+      const { result } = await this.call(
+        "riloom.project.listDrafts",
+        {
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        },
+        projectId,
+      );
+      for (const draft of result.items as Draft[]) {
+        if (draft.draftStatus === "editing")
+          choices.push({
+            draftId: draft.draftId,
+            baseRevision: draft.baseRevision,
+            changes: draft.changes.length,
+          });
+      }
+      cursor = result.nextCursor as string | null;
+    } while (cursor);
+    return choices;
+  }
+  async open(projectId: string, restoreId?: string): Promise<void> {
     if (
       this.opening ||
+      this.rebasing ||
       this.state.applying ||
       this.state.rechecking ||
       this.state.recovering
@@ -181,45 +222,48 @@ export class Editor {
       try {
         const project = (await this.call("riloom.project.open", { projectId }))
           .result.project as ProjectState;
-        this.viewGeneration++;
-        this.base = project.model;
-        this.baseRevision = project.revision;
-        this.baseHash = project.stateHash;
-        this.draftId =
-          this.storage.getItem("riloom.draft." + projectId) ??
-          crypto.randomUUID();
-        this.draftVersion = 0;
-        let parameters = project.model.parameters,
-          generation = 0;
-        try {
-          const result = (
-            await this.call(
-              "riloom.project.getDraft",
-              { draftId: this.draftId },
-              projectId,
-            )
-          ).result;
-          const draft = result.draft as Draft;
-          if (draft.draftStatus === "editing") {
-            this.base = result.base as ProjectModel;
-            this.baseRevision = draft.baseRevision;
-            this.baseHash = draft.baseStateHash;
-            parameters = draft.changes.length
-              ? applyChanges(this.base, draft.changes).model.parameters
-              : this.base.parameters;
-            generation = draft.editGeneration;
-            this.draftVersion = draft.draftVersion;
-          } else this.draftId = crypto.randomUUID();
-        } catch (error) {
-          if (!(error instanceof RiloomError) || error.code !== "NOT_FOUND")
-            throw error;
+        const choices = await this.editingDrafts(projectId);
+        const pointer =
+          restoreId ?? this.storage.getItem("riloom.draft." + projectId);
+        let draft: Draft | undefined,
+          base = project.model;
+        if (pointer && choices.some((choice) => choice.draftId === pointer)) {
+          const { result } = await this.call(
+            "riloom.project.getDraft",
+            { draftId: pointer },
+            projectId,
+          );
+          const saved = result.draft as Draft;
+          if (saved.draftStatus === "editing") {
+            draft = saved;
+            base = result.base as ProjectModel;
+          }
         }
+        if (restoreId && !draft)
+          throw new RiloomError(
+            "REVISION_CONFLICT",
+            "所选草稿已变化，请重新打开工程。",
+          );
+        const parameters = draft?.changes.length
+          ? applyChanges(base, draft.changes).model.parameters
+          : base.parameters;
+        const generation = draft?.editGeneration ?? 0;
+        this.viewGeneration++;
+        this.base = base;
+        this.baseRevision = draft?.baseRevision ?? project.revision;
+        this.baseHash = draft?.baseStateHash ?? project.stateHash;
+        this.draftId = draft?.draftId ?? crypto.randomUUID();
+        this.draftEditorId = draft?.editorId ?? this.editorId;
+        this.draftVersion = draft?.draftVersion ?? 0;
         this.pendingSave = null;
         this.storage.setItem("riloom.project", projectId);
         this.storage.setItem("riloom.draft." + projectId, this.draftId);
         this.publish({
           project,
           parameters: structuredClone(parameters),
+          recoverableDrafts: choices.filter(
+            (choice) => choice.draftId !== this.draftId && choice.changes > 0,
+          ),
           selected: parameters[0]?.id ?? null,
           generation,
           savedGeneration: generation,
@@ -321,7 +365,7 @@ export class Editor {
             expectedStorageGeneration: this.state.project!.storageGeneration,
             arguments: {
               draftId: this.draftId,
-              editorId: this.editorId,
+              editorId: this.draftEditorId,
               baseRevision: this.baseRevision,
               baseStateHash: this.baseHash,
               editGeneration: generation,
@@ -360,6 +404,8 @@ export class Editor {
   async apply(): Promise<void> {
     if (
       !this.state.project ||
+      this.rebasing ||
+      this.opening ||
       (!this.changes().length && !this.pendingApplication) ||
       this.state.applying
     )
@@ -432,6 +478,7 @@ export class Editor {
     this.baseRevision = project.revision;
     this.baseHash = project.stateHash;
     this.draftId = crypto.randomUUID();
+    this.draftEditorId = this.editorId;
     this.draftVersion = 0;
     this.pendingSave = null;
     this.storage.setItem(
@@ -493,14 +540,18 @@ export class Editor {
     if (
       !this.state.project ||
       !this.base ||
+      this.opening ||
+      this.rebasing ||
       this.state.applying ||
       this.state.rechecking ||
       this.state.loading
     )
       return;
-    if (this.savePromise) await this.savePromise;
-    const changes = this.changes();
+    this.rebasing = true;
+    this.publish({ loading: true, error: null });
     try {
+      if (this.savePromise) await this.savePromise;
+      const changes = this.changes();
       const project = (
         await this.call("riloom.project.open", {
           projectId: this.state.project.model.projectId,
@@ -536,10 +587,13 @@ export class Editor {
         }
       }
       this.acceptProject(project);
-      this.edited([...parameters.values()]);
+      this.publish({ parameters: [...parameters.values()], generation: 1 });
       await this.save();
     } catch (error) {
       this.showError(error);
+    } finally {
+      this.rebasing = false;
+      this.publish({ loading: false });
     }
   }
   async navigate(direction: "undo" | "redo"): Promise<void> {

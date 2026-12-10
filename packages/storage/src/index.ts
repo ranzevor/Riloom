@@ -153,9 +153,14 @@ CREATE TABLE operations (request_id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, operation_id TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE history_groups (id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL UNIQUE, active INTEGER NOT NULL, changes TEXT NOT NULL, inverse TEXT NOT NULL);
 `;
-function initializeProject(filename: string, input: CreateProjectInput): void {
+function initializeProject(
+  filename: string,
+  input: CreateProjectInput,
+  afterOpen?: () => void,
+): void {
   const db = database(filename, true);
   try {
+    afterOpen?.();
     transaction(db, true, () => {
       db.exec(projectSchema);
       const values: Record<string, unknown> = {
@@ -702,10 +707,13 @@ export interface StorageOptions {
   checkpoint?: (
     point:
       | "create-intent"
+      | "project-db-created"
       | "project-ready"
       | "project-published"
       | "before-project-commit"
       | "backup-intent"
+      | "backup-stage-created"
+      | "backup-stage-owned"
       | "backup-copied"
       | "backup-published"
       | "backup-registered"
@@ -885,11 +893,40 @@ export class SQLiteWorkspace implements WorkspacePersistence {
       throw new RiloomError("DATA_CORRUPT", "中间目录归属不符");
     rmSync(intent.stage, { recursive: true });
   }
+  private readCreatedProject(directory: string, intent: Intent): ProjectState {
+    if (lstatSync(directory).isSymbolicLink())
+      throw new RiloomError("PERMISSION_DENIED", "工程目录不能为符号链接");
+    const project = database(path.join(directory, "project.sqlite"), false);
+    try {
+      return transaction(project, false, () => {
+        if (
+          !project
+            .prepare(
+              "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
+            )
+            .get()
+        )
+          throw new RiloomError("DATA_CORRUPT", "工程初始化中断，元数据未创建");
+        const operation = project
+          .prepare("SELECT value FROM meta WHERE key='creationOperationId'")
+          .get() as { value: string } | undefined;
+        if (!operation || parse<string>(operation.value) !== intent.operationId)
+          throw new RiloomError("RESOURCE_BUSY", "目标目录属于另一项创建操作");
+        const state = new ProjectTransactionImpl(project).state();
+        if (state.model.projectId !== intent.model.projectId)
+          throw new RiloomError("DATA_CORRUPT", "新工程身份不符");
+        return state;
+      });
+    } finally {
+      project.close();
+    }
+  }
   private finish(intent: Intent, recovering: boolean): Receipt {
     const target = this.target(intent.directory);
     if (intent.stage !== path.join(this.staging, intent.operationId))
       throw new RiloomError("DATA_CORRUPT", "中间目录记录无效");
     try {
+      let state: ProjectState;
       if (!existsSync(path.join(target, "project.sqlite"))) {
         if (!recovering) {
           mkdirSync(intent.stage, { mode: 0o700 });
@@ -899,11 +936,16 @@ export class SQLiteWorkspace implements WorkspacePersistence {
           mkdirSync(path.join(intent.stage, "assets"));
           mkdirSync(path.join(intent.stage, "artifacts"));
           mkdirSync(path.join(intent.stage, "staging"));
-          initializeProject(path.join(intent.stage, "project.sqlite"), intent);
+          initializeProject(
+            path.join(intent.stage, "project.sqlite"),
+            intent,
+            () => this.options.checkpoint?.("project-db-created"),
+          );
           this.options.checkpoint?.("project-ready");
         }
         if (!existsSync(path.join(intent.stage, "project.sqlite")))
           throw new RiloomError("DATA_CORRUPT", "工程初始化中断，创建未完成");
+        state = this.readCreatedProject(intent.stage, intent);
         if (existsSync(target)) {
           if (
             lstatSync(target).isSymbolicLink() ||
@@ -919,24 +961,8 @@ export class SQLiteWorkspace implements WorkspacePersistence {
         renameSync(intent.stage, target);
         flushDirectory(this.root);
         this.options.checkpoint?.("project-published");
-      }
-      if (lstatSync(target).isSymbolicLink())
-        throw new RiloomError("PERMISSION_DENIED", "工程目录不能为符号链接");
-      const project = database(path.join(target, "project.sqlite"), false);
-      let state: ProjectState;
-      try {
-        const operation = project
-          .prepare("SELECT value FROM meta WHERE key='creationOperationId'")
-          .get() as { value: string };
-        if (!operation || parse<string>(operation.value) !== intent.operationId)
-          throw new RiloomError("RESOURCE_BUSY", "目标目录属于另一项创建操作");
-        state = transaction(project, false, () =>
-          new ProjectTransactionImpl(project).state(),
-        );
-        if (state.model.projectId !== intent.model.projectId)
-          throw new RiloomError("DATA_CORRUPT", "新工程身份不符");
-      } finally {
-        project.close();
+      } else {
+        state = this.readCreatedProject(target, intent);
       }
       const marker = path.join(target, ".owner");
       if (
@@ -1268,26 +1294,46 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     });
     return receipt;
   }
+  private ownsBackupStage(intent: BackupIntent): boolean {
+    if (
+      intent.stage !== path.join(this.staging, intent.operationId) ||
+      !lstatSync(intent.stage, { throwIfNoEntry: false })?.isDirectory()
+    )
+      return false;
+    const marker = path.join(intent.stage, ".owner");
+    return (
+      !!lstatSync(marker, { throwIfNoEntry: false })?.isFile() &&
+      readFileSync(marker, "utf8") === intent.operationId
+    );
+  }
   private prepareBackupStage(intent: BackupIntent): string {
     if (intent.stage !== path.join(this.staging, intent.operationId))
       throw new RiloomError("DATA_CORRUPT", "备份中间目录无效");
-    if (!existsSync(intent.stage)) {
+    let stage = lstatSync(intent.stage, { throwIfNoEntry: false });
+    if (!stage) {
       mkdirSync(intent.stage);
+      this.options.checkpoint?.("backup-stage-created");
+      stage = lstatSync(intent.stage);
+    }
+    if (!stage.isDirectory())
+      throw new RiloomError("DATA_CORRUPT", "备份中间目录无效");
+    if (!readdirSync(intent.stage).length) {
       writeFileSync(path.join(intent.stage, ".owner"), intent.operationId, {
         flag: "wx",
       });
-      mkdirSync(path.join(intent.stage, "content"));
+      this.options.checkpoint?.("backup-stage-owned");
     }
-    if (
-      lstatSync(intent.stage).isSymbolicLink() ||
-      readFileSync(path.join(intent.stage, ".owner"), "utf8") !==
-        intent.operationId
-    )
+    if (!this.ownsBackupStage(intent))
       throw new RiloomError("DATA_CORRUPT", "备份中间目录归属无效");
-    return path.join(intent.stage, "content");
+    const content = path.join(intent.stage, "content");
+    const stat = lstatSync(content, { throwIfNoEntry: false });
+    if (!stat) mkdirSync(content);
+    else if (!stat.isDirectory())
+      throw new RiloomError("DATA_CORRUPT", "备份内容目录无效");
+    return content;
   }
   private clearBackupStage(intent: BackupIntent): void {
-    if (existsSync(intent.stage)) this.removeStage(intent);
+    if (this.ownsBackupStage(intent)) this.removeStage(intent);
   }
   private finishBackup(intent: BackupIntent): Receipt {
     let lock: OwnerLock | undefined, restored: ProjectDatabase | undefined;

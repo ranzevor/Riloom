@@ -67,6 +67,72 @@ describe("Studio editing", () => {
     await fresh.navigate("redo");
     expect(fresh.getSnapshot().parameters[0]!.name).toBe("呼吸");
   });
+  it("offers saved drafts in a fresh browser session and resumes the chosen version", async () => {
+    const { editor, f, base } = setup();
+    await editor.create("恢复", "draft-recovery.riloom");
+    editor.addParameter();
+    const id = editor.getSnapshot().selected!;
+    editor.updateParameter(id, { name: "尚未应用" });
+    await editor.save();
+    const projectId = editor.getSnapshot().project!.model.projectId;
+    const recovered = new Editor(base, f.store.workspaceId, memoryStorage());
+    editors.push(recovered);
+    await recovered.open(projectId);
+    expect(recovered.getSnapshot().parameters).toHaveLength(0);
+    const [choice] = recovered.getSnapshot().recoverableDrafts;
+    expect(choice).toMatchObject({ changes: 1, baseRevision: 0 });
+    await recovered.open(projectId, choice!.draftId);
+    expect(recovered.getSnapshot().parameters[0]?.name).toBe("尚未应用");
+    recovered.updateParameter(id, { name: "继续编辑" });
+    await recovered.apply();
+    expect(f.project(projectId).model.parameters[0]?.name).toBe("继续编辑");
+    expect(
+      f.store
+        .openProject(projectId)
+        .read((tx) => tx.draft(choice!.draftId)?.draftStatus),
+    ).toBe("applied");
+  });
+
+  it("holds the editing context while rebase reads the project and releases it afterward", async () => {
+    let release!: () => void,
+      reached!: () => void,
+      delay = false;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const { editor, f } = setup((base) => async (input) => {
+      if (delay && input.command === "riloom.project.open") {
+        reached();
+        await barrier;
+      }
+      return base(input);
+    });
+    await editor.create("原工程", "rebase-original.riloom");
+    editor.addParameter();
+    const id = editor.getSnapshot().selected!;
+    editor.updateParameter(id, { name: "已保存" });
+    await editor.save();
+    const target = editor.getSnapshot().project!.model.projectId;
+    const other = f.create("另一个", "rebase-other.riloom").projectId;
+    delay = true;
+    const pending = editor.rebase();
+    await waiting;
+    expect(editor.getSnapshot().loading).toBe(true);
+    editor.updateParameter(id, { name: "忙碌" });
+    await editor.open(other);
+    await editor.apply();
+    expect(editor.getSnapshot().parameters[0]?.name).toBe("已保存");
+    release();
+    await pending;
+    expect(editor.getSnapshot().project!.model.projectId).toBe(target);
+    expect(editor.getSnapshot().loading).toBe(false);
+    editor.updateParameter(id, { name: "继续编辑" });
+    await editor.apply();
+    expect(f.project(target).model.parameters[0]?.name).toBe("继续编辑");
+  });
   it("saves subsequent edits after an in-flight save finishes", async () => {
     let release!: () => void, reached!: () => void;
     const waiting = new Promise<void>((resolve) => {

@@ -93,6 +93,25 @@ function Workbench({ editor }: { editor: Editor }) {
           {state.project ? status : "开始新的制作"}
         </span>
         <div className="header-actions">
+          {state.project && state.recoverableDrafts.length > 0 && (
+            <select
+              aria-label="恢复已保存的草稿"
+              value=""
+              disabled={busy || state.saving}
+              onChange={(event) => {
+                const id = event.currentTarget.value;
+                if (id) void editor.open(state.project!.model.projectId, id);
+              }}
+            >
+              <option value="">恢复已保存的草稿</option>
+              {state.recoverableDrafts.map((draft) => (
+                <option key={draft.draftId} value={draft.draftId}>
+                  修订 {draft.baseRevision} · {draft.changes} 项修改 ·{" "}
+                  {draft.draftId}
+                </option>
+              ))}
+            </select>
+          )}
           <button
             onClick={() => {
               setShowBackups(true);

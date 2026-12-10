@@ -266,6 +266,8 @@ describe("project backup and recovery", () => {
   });
   it.each([
     "backup-intent",
+    "backup-stage-created",
+    "backup-stage-owned",
     "backup-copied",
     "backup-published",
     "restore-intent",

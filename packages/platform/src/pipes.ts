@@ -413,14 +413,17 @@ export async function connectPipe(endpoint: string): Promise<Wire> {
     }
   }
   const socket = net.createConnection(endpoint);
-  await new Promise<void>((resolve, reject) => {
-    socket.once("connect", resolve);
-    socket.once("error", reject);
-  });
   try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
+    });
     return new UnixWire(socket);
   } catch (error) {
     socket.destroy();
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ECONNREFUSED")
+      throw new RiloomError("RESOURCE_BUSY", "工作区服务尚未就绪");
     throw error;
   }
 }

@@ -341,12 +341,13 @@ export async function startService(
       throw new RiloomError("INVALID_INPUT", "JSON 无法解析");
     }
   };
+  const cookiePrefix = `riloom-${generation}=`;
   const cookieGrant = (request: http.IncomingMessage) => {
     const token = request.headers.cookie
       ?.split(";")
       .map((part) => part.trim())
-      .find((part) => part.startsWith("riloom="))
-      ?.slice(7);
+      .find((part) => part.startsWith(cookiePrefix))
+      ?.slice(cookiePrefix.length);
     return validGrant(token);
   };
   async function handleHttp(
@@ -379,7 +380,7 @@ export async function startService(
         const grant = createGrant();
         response.setHeader(
           "Set-Cookie",
-          "riloom=" + grant.token + "; HttpOnly; SameSite=Strict; Path=/",
+          cookiePrefix + grant.token + "; HttpOnly; SameSite=Strict; Path=/",
         );
         json(response, {
           workspaceId: workspace.workspaceId,
