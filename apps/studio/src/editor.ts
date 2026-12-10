@@ -4,6 +4,7 @@ import {
   type BackupInfo,
   type Asset,
   type DrawItem,
+  type LayerGroup,
   type BlobRef,
   type RestorePlan,
   type Candidate,
@@ -30,6 +31,7 @@ export interface EditorState {
   project: ProjectState | null;
   parameters: Parameter[];
   assets: Asset[];
+  groups: LayerGroup[];
   drawItems: DrawItem[];
   selectedDrawing: string | null;
   selected: string | null;
@@ -60,6 +62,7 @@ export class Editor {
     project: null,
     parameters: [],
     assets: [],
+    groups: [],
     drawItems: [],
     selectedDrawing: null,
     selected: null,
@@ -275,6 +278,7 @@ export class Editor {
           project,
           parameters: structuredClone(parameters),
           assets: structuredClone(viewModel.assets ?? []),
+          groups: structuredClone(viewModel.groups ?? []),
           drawItems: structuredClone(viewModel.drawItems ?? []),
           selectedDrawing: null,
           recoverableDrafts: choices.filter(
@@ -328,6 +332,7 @@ export class Editor {
     parameters: Parameter[],
     assets = this.state.assets,
     drawItems = this.state.drawItems,
+    groups = this.state.groups,
   ) {
     if (this.importPending || this.rebasing) return false;
     if (
@@ -341,6 +346,7 @@ export class Editor {
     this.publish({
       parameters,
       assets,
+      groups,
       drawItems,
       generation: this.state.generation + 1,
       error: null,
@@ -388,8 +394,24 @@ export class Editor {
     }
     const beforeAssets = this.base.assets ?? [],
       beforeDrawings = this.base.drawItems ?? [];
-    if (this.base.formatVersion === "1.0.0" && this.state.assets.length)
+    if (this.state.groups.length && this.base.formatVersion !== "1.2.0")
+      result.unshift({
+        type: "setFormat",
+        before: this.base.formatVersion,
+        after: "1.2.0",
+      });
+    else if (this.base.formatVersion === "1.0.0" && this.state.assets.length)
       result.unshift({ type: "setFormat", before: "1.0.0", after: "1.1.0" });
+    const oldGroups = new Map(
+      this.base.groups?.map((group) => [group.id, group]),
+    );
+    for (const after of this.state.groups) {
+      const before = oldGroups.get(after.id);
+      oldGroups.delete(after.id);
+      if (!before) result.push({ type: "addGroup", after });
+      else if (canonicalJson(before) !== canonicalJson(after))
+        result.push({ type: "updateGroup", before, after });
+    }
     for (const asset of this.state.assets)
       if (!beforeAssets.some((item) => item.id === asset.id))
         result.push({ type: "addAsset", after: asset });
@@ -402,6 +424,8 @@ export class Editor {
     for (const after of this.state.drawItems)
       if (!beforeDrawings.some((item) => item.id === after.id))
         result.push({ type: "addDrawItem", after });
+    for (const before of oldGroups.values())
+      result.push({ type: "removeGroup", before });
     return result;
   }
   selectDrawing(id: string) {
@@ -435,25 +459,43 @@ export class Editor {
       this.publish({ selectedDrawing: null });
   }
   moveDrawing(id: string, direction: -1 | 1) {
-    const sorted = orderedDrawItems(this.state.drawItems);
-    const index = sorted.findIndex((item) => item.id === id),
+    const selected = this.state.drawItems.find((drawing) => drawing.id === id);
+    if (!selected) return;
+    const siblings = orderedDrawItems<DrawItem | LayerGroup>(
+      [...this.state.drawItems, ...this.state.groups].filter(
+        (node) => node.parentId === selected.parentId,
+      ),
+    );
+    const index = siblings.findIndex((node) => node.id === id),
       target = index + direction;
-    if (index < 0 || target < 0 || target >= sorted.length) return;
-    const item = sorted[index]!;
-    sorted.splice(index, 1);
-    sorted.splice(target, 0, item);
+    if (target < 0 || target >= siblings.length) return;
+    siblings.splice(index, 1);
+    siblings.splice(target, 0, selected);
+    const order = new Map(siblings.map((node, i) => [node.id, i]));
+    const reordered = <T extends DrawItem | LayerGroup>(node: T): T => ({
+      ...node,
+      drawOrder: order.get(node.id) ?? node.drawOrder,
+    });
     this.edited(
       this.state.parameters,
       this.state.assets,
-      sorted.map((drawing, drawOrder) => ({ ...drawing, drawOrder })),
+      this.state.drawItems.map(reordered),
+      this.state.groups.map(reordered),
     );
   }
   get importPending() {
     return this.importing || this.pendingImport !== null;
   }
-  async importPng(
+  importPng(
     name: string,
     source: string | (() => Promise<string>),
+  ): Promise<void> {
+    return this.importArtwork(name, source, "png");
+  }
+  async importArtwork(
+    name: string,
+    source: string | (() => Promise<string>),
+    format: "psd" | "png",
   ): Promise<void> {
     if (
       !this.state.project ||
@@ -471,17 +513,18 @@ export class Editor {
     try {
       await this.save();
       if (this.state.generation !== this.state.savedGeneration) return;
-      const pngBase64 = typeof source === "string" ? source : await source();
+      const encoded = typeof source === "string" ? source : await source();
       this.pendingImport ??= {
         requestId: crypto.randomUUID(),
-        command: "riloom.asset.import",
+        command:
+          format === "psd" ? "riloom.asset.importPsd" : "riloom.asset.import",
         commandVersion: "1.0.0",
         projectId: this.state.project.model.projectId,
         expectedDraftVersion: this.draftVersion,
         expectedStorageGeneration: this.state.project.storageGeneration,
         arguments: {
           name,
-          pngBase64,
+          [format === "psd" ? "psdBase64" : "pngBase64"]: encoded,
           draftId: this.draftId,
           editorId: this.draftEditorId,
           baseRevision: this.baseRevision,
@@ -514,9 +557,10 @@ export class Editor {
       this.publish({
         parameters: model.parameters,
         assets: model.assets ?? [],
+        groups: model.groups ?? [],
         drawItems: model.drawItems ?? [],
         selected: null,
-        selectedDrawing: (result.result.drawing as DrawItem).id,
+        selectedDrawing: (result.result.drawing as DrawItem | null)?.id ?? null,
         generation: draft.editGeneration,
         savedGeneration: draft.editGeneration,
       });
@@ -693,6 +737,7 @@ export class Editor {
       project,
       parameters: structuredClone(project.model.parameters),
       assets: structuredClone(project.model.assets ?? []),
+      groups: structuredClone(project.model.groups ?? []),
       drawItems: structuredClone(project.model.drawItems ?? []),
       selectedDrawing: null,
       generation: 0,
@@ -807,6 +852,7 @@ export class Editor {
         }
       }
       let rebased = { ...project.model, parameters };
+      const removedGroups: Change[] = [];
       for (const change of changes) {
         if (
           change.type === "addParameter" ||
@@ -814,11 +860,31 @@ export class Editor {
           change.type === "updateParameter"
         )
           continue;
-        if (
-          change.type === "setFormat" &&
-          rebased.formatVersion === change.after
-        )
+        if (change.type === "setFormat") {
+          if (rebased.formatVersion < change.after)
+            rebased = applyChanges(rebased, [
+              { ...change, before: rebased.formatVersion },
+            ]).model;
           continue;
+        }
+        if (change.type === "removeGroup") {
+          if (rebased.groups?.some((group) => group.id === change.before.id))
+            removedGroups.push(change);
+          continue;
+        }
+        if (change.type === "addGroup") {
+          const existing = rebased.groups?.find(
+            (group) => group.id === change.after.id,
+          );
+          if (existing) {
+            if (canonicalJson(existing) !== canonicalJson(change.after))
+              throw new RiloomError(
+                "REVISION_CONFLICT",
+                "导入分组与当前工程冲突",
+              );
+            continue;
+          }
+        }
         if (change.type === "addAsset") {
           const existing = rebased.assets?.find(
             (asset) => asset.id === change.after.id,
@@ -852,6 +918,10 @@ export class Editor {
           ] as const)
             if (change.before[key] !== change.after[key])
               Object.assign(after, { [key]: change.after[key] });
+          if (change.before.parentId !== change.after.parentId) {
+            if (change.after.parentId === undefined) delete after.parentId;
+            else after.parentId = change.after.parentId;
+          }
           if (JSON.stringify(current) !== JSON.stringify(after))
             rebased = applyChanges(rebased, [
               { ...change, before: current, after },
@@ -860,10 +930,13 @@ export class Editor {
           rebased = applyChanges(rebased, [change]).model;
         }
       }
+      if (removedGroups.length)
+        rebased = applyChanges(rebased, removedGroups).model;
       this.acceptProject(project);
       this.publish({
         parameters: rebased.parameters,
         assets: rebased.assets ?? [],
+        groups: rebased.groups ?? [],
         drawItems: rebased.drawItems ?? [],
         generation: this.state.generation + 1,
       });

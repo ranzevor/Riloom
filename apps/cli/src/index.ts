@@ -115,7 +115,7 @@ async function main(): Promise<void> {
       if (!values.source || !values.project)
         throw new RiloomError(
           "INVALID_INPUT",
-          "请用 --source 和 --project 选择 PNG 文件及工程",
+          "请用 --source 和 --project 选择 PNG 或 PSD 文件及工程",
         );
       const info = lstatSync(values.source);
       if (
@@ -125,7 +125,7 @@ async function main(): Promise<void> {
       )
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 16 MiB 以内的 PNG 常规文件",
+          "请选择 16 MiB 以内的 PNG 或 PSD 常规文件",
         );
       const opened = await client.execute({
         requestId: randomUUID(),
@@ -137,9 +137,13 @@ async function main(): Promise<void> {
       if (opened.status === "failed")
         throw new RiloomError(opened.error!.code, opened.error!.message);
       const project = opened.result.project as ProjectState;
+      const bytes = readFileSync(values.source);
+      const psd =
+        bytes.toString("ascii", 0, 4) === "8BPS" ||
+        path.extname(values.source).toLowerCase() === ".psd";
       request = {
         requestId: randomUUID(),
-        command: "riloom.asset.import",
+        command: psd ? "riloom.asset.importPsd" : "riloom.asset.import",
         commandVersion: "1.0.0",
         projectId: values.project,
         expectedDraftVersion: 0,
@@ -148,7 +152,7 @@ async function main(): Promise<void> {
           name:
             values.name ??
             path.basename(values.source, path.extname(values.source)),
-          pngBase64: readFileSync(values.source).toString("base64"),
+          [psd ? "psdBase64" : "pngBase64"]: bytes.toString("base64"),
         },
       };
     } else if (positionals[0] === "backup") {

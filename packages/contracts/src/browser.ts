@@ -6,10 +6,12 @@ import {
   type CommandName,
   type Asset,
   type DrawItem,
+  type LayerGroup,
 } from "./schema.js";
 import {
   assetValidator,
   drawingValidator,
+  groupValidator,
   requestValidators,
 } from "./compiled.js";
 export function validateRequest(value: unknown): CommandRequest {
@@ -41,4 +43,10 @@ export function validateDrawItemShape(
 ): asserts value is DrawItem {
   if (!drawingValidator(value))
     throw new RiloomError("INVALID_INPUT", "绘画字段无效");
+}
+export function validateGroupShape(
+  value: unknown,
+): asserts value is LayerGroup {
+  if (!groupValidator(value))
+    throw new RiloomError("INVALID_INPUT", "分组字段无效");
 }

@@ -7,6 +7,7 @@ import {
   requestSchema,
   assetSchema,
   drawItemSchema,
+  groupSchema,
 } from "./dist/schema.js";
 
 const ajv = new Ajv2020({
@@ -17,7 +18,12 @@ const ajv = new Ajv2020({
 });
 ajv.addSchema(assetSchema, "asset");
 ajv.addSchema(drawItemSchema, "drawing");
-const exports = { assetValidator: "asset", drawingValidator: "drawing" };
+ajv.addSchema(groupSchema, "group");
+const exports = {
+  assetValidator: "asset",
+  drawingValidator: "drawing",
+  groupValidator: "group",
+};
 const entries = [];
 for (const [index, command] of Object.keys(commands).entries()) {
   const name = "request" + index;

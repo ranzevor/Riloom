@@ -5,6 +5,8 @@ import {
   type Parameter,
   type Asset,
   type DrawItem,
+  type LayerGroup,
+  validateGroupShape,
   type BlobRef,
   validateAssetShape,
   validateDrawItemShape,
@@ -57,7 +59,7 @@ export function validateParameter(parameter: Parameter): void {
     );
 }
 export function validateModel(model: ProjectModel): void {
-  if (model.formatVersion !== "1.0.0" && model.formatVersion !== "1.1.0")
+  if (!["1.0.0", "1.1.0", "1.2.0"].includes(model.formatVersion))
     throw new RiloomError("UNSUPPORTED_VERSION", "工程格式版本不受支持");
   if (!model.name.trim())
     throw new RiloomError("INVALID_INPUT", "请输入工程名称");
@@ -72,7 +74,7 @@ export function validateModel(model: ProjectModel): void {
   )
     throw new RiloomError("INVALID_INPUT", "画布尺寸超出支持范围");
   if (
-    model.formatVersion === "1.1.0" &&
+    model.formatVersion !== "1.0.0" &&
     (!Array.isArray(model.assets) || !Array.isArray(model.drawItems))
   )
     throw new RiloomError("INVALID_INPUT", "工程缺少素材或绘画集合");
@@ -81,10 +83,17 @@ export function validateModel(model: ProjectModel): void {
     (model.assets !== undefined || model.drawItems !== undefined)
   )
     throw new RiloomError("INVALID_INPUT", "带素材的工程需要更新格式版本");
+  if (
+    model.formatVersion === "1.2.0"
+      ? !Array.isArray(model.groups)
+      : model.groups !== undefined
+  )
+    throw new RiloomError("INVALID_INPUT", "分组集合与工程格式不符");
   const assetIds = new Set<string>();
   for (const asset of model.assets ?? []) {
     validateAssetShape(asset);
     if (
+      (asset.psdLayer !== undefined && model.formatVersion !== "1.2.0") ||
       !asset.name.trim() ||
       asset.width * asset.height > 8_000_000 ||
       asset.pixels.bytes !==
@@ -96,11 +105,41 @@ export function validateModel(model: ProjectModel): void {
   }
   const drawingIds = new Set<string>(),
     tokens = new Set<string>();
+  const groups = new Map<string, LayerGroup>();
+  for (const group of model.groups ?? []) {
+    validateGroupShape(group);
+    if (
+      !group.name.trim() ||
+      groups.has(group.id) ||
+      tokens.has(group.orderToken) ||
+      (group.document && group.parentId) ||
+      (group.compositeMode === "pass-through" && group.opacity !== 1)
+    )
+      throw new RiloomError("INVALID_INPUT", "分组名称、层序或合成边界无效");
+    groups.set(group.id, group);
+    tokens.add(group.orderToken);
+  }
+  for (const group of groups.values()) {
+    const ancestors = new Set([group.id]);
+    let parentId = group.parentId;
+    while (parentId) {
+      const parent = groups.get(parentId);
+      if (!parent || ancestors.has(parentId) || ancestors.size >= 32)
+        throw new RiloomError(
+          "INVALID_INPUT",
+          "分组父级缺失、循环或嵌套超过 32 层",
+        );
+      ancestors.add(parentId);
+      parentId = parent.parentId;
+    }
+  }
   for (const item of model.drawItems ?? []) {
     validateDrawItemShape(item);
     if (
       !item.name.trim() ||
       !assetIds.has(item.assetId) ||
+      (item.parentId !== undefined && !groups.has(item.parentId)) ||
+      groups.has(item.id) ||
       drawingIds.has(item.id) ||
       tokens.has(item.orderToken)
     )
@@ -126,6 +165,16 @@ export function applyChanges(
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");
+      if (change.after === "1.2.0") model.groups ??= [];
+      else {
+        if (
+          model.groups?.length ||
+          model.assets?.some((asset) => asset.psdLayer !== undefined) ||
+          model.drawItems?.some((item) => item.parentId !== undefined)
+        )
+          throw new RiloomError("INVALID_INPUT", "工程仍包含分层素材");
+        delete model.groups;
+      }
       if (change.after === "1.0.0") {
         if (model.assets?.length || model.drawItems?.length)
           throw new RiloomError("INVALID_INPUT", "此工程包含新格式素材");
@@ -147,19 +196,27 @@ export function applyChanges(
       ? "parameter"
       : change.type.endsWith("Asset")
         ? "asset"
-        : "drawing";
-    if (kind !== "parameter" && model.formatVersion !== "1.1.0")
+        : change.type.endsWith("Group")
+          ? "group"
+          : "drawing";
+    if (
+      (kind !== "parameter" && model.formatVersion === "1.0.0") ||
+      (kind === "group" && model.formatVersion !== "1.2.0")
+    )
       throw new RiloomError("INVALID_INPUT", "请先更新工程格式");
-    const collection: (Parameter | Asset | DrawItem)[] =
+    const collection: (Parameter | Asset | DrawItem | LayerGroup)[] =
       kind === "parameter"
         ? model.parameters
         : kind === "asset"
           ? model.assets!
-          : model.drawItems!;
+          : kind === "group"
+            ? model.groups!
+            : model.drawItems!;
     if (
       change.type === "addParameter" ||
       change.type === "addAsset" ||
-      change.type === "addDrawItem"
+      change.type === "addDrawItem" ||
+      change.type === "addGroup"
     ) {
       if (collection.some((item) => item.id === change.after.id))
         throw new RiloomError("REVISION_CONFLICT", "该对象已经存在");
@@ -175,6 +232,8 @@ export function applyChanges(
         inverse.unshift({ type: "removeParameter", before: change.after });
       else if (change.type === "addAsset")
         inverse.unshift({ type: "removeAsset", before: change.after });
+      else if (change.type === "addGroup")
+        inverse.unshift({ type: "removeGroup", before: change.after });
       else inverse.unshift({ type: "removeDrawItem", before: change.after });
       continue;
     }
@@ -192,13 +251,16 @@ export function applyChanges(
     if (
       change.type === "removeParameter" ||
       change.type === "removeAsset" ||
-      change.type === "removeDrawItem"
+      change.type === "removeDrawItem" ||
+      change.type === "removeGroup"
     ) {
       collection.splice(index, 1);
       if (change.type === "removeParameter")
         inverse.unshift({ type: "addParameter", after: change.before, index });
       else if (change.type === "removeAsset")
         inverse.unshift({ type: "addAsset", after: change.before, index });
+      else if (change.type === "removeGroup")
+        inverse.unshift({ type: "addGroup", after: change.before, index });
       else
         inverse.unshift({ type: "addDrawItem", after: change.before, index });
     } else {
@@ -208,6 +270,12 @@ export function applyChanges(
       if (change.type === "updateParameter")
         inverse.unshift({
           type: "updateParameter",
+          before: change.after,
+          after: change.before,
+        });
+      else if (change.type === "updateGroup")
+        inverse.unshift({
+          type: "updateGroup",
           before: change.after,
           after: change.before,
         });
@@ -229,21 +297,61 @@ export function asJson(value: unknown): Json {
 }
 
 export function modelBlobs(model: ProjectModel): BlobRef[] {
-  return (model.assets ?? []).flatMap((asset) => [asset.source, asset.pixels]);
+  return [
+    ...(model.assets ?? []).flatMap((asset) => [asset.source, asset.pixels]),
+    ...(model.groups ?? []).flatMap((group) =>
+      group.document ? [group.document.source] : [],
+    ),
+  ];
 }
 export function changeBlobs(changes: Change[]): BlobRef[] {
-  return changes.flatMap((change) =>
-    change.type === "addAsset"
-      ? [change.after.source, change.after.pixels]
-      : change.type === "removeAsset"
-        ? [change.before.source, change.before.pixels]
-        : [],
-  );
+  return changes.flatMap((change): BlobRef[] => {
+    if (change.type === "addAsset")
+      return [change.after.source, change.after.pixels];
+    if (change.type === "removeAsset")
+      return [change.before.source, change.before.pixels];
+    const refs: BlobRef[] = [];
+    if (
+      (change.type === "addGroup" || change.type === "updateGroup") &&
+      change.after.document
+    )
+      refs.push(change.after.document.source);
+    if (
+      (change.type === "removeGroup" || change.type === "updateGroup") &&
+      change.before.document
+    )
+      refs.push(change.before.document.source);
+    return refs;
+  });
 }
-export function orderedDrawItems(items: readonly DrawItem[]): DrawItem[] {
+export function orderedDrawItems<
+  T extends Pick<DrawItem, "drawOrder" | "orderToken">,
+>(items: readonly T[]): T[] {
   return [...items].sort(
     (a, b) =>
       a.drawOrder - b.drawOrder ||
       (a.orderToken < b.orderToken ? -1 : a.orderToken > b.orderToken ? 1 : 0),
   );
+}
+export type LayerNode = DrawItem | (LayerGroup & { children: LayerNode[] });
+export function layerTree(
+  drawings: readonly DrawItem[],
+  groups: readonly LayerGroup[] = [],
+): LayerNode[] {
+  const nodes = new Map(
+    groups.map((group) => [
+      group.id,
+      { ...group, children: [] as LayerNode[] },
+    ]),
+  );
+  const roots: LayerNode[] = [];
+  for (const node of orderedDrawItems<LayerNode>([
+    ...nodes.values(),
+    ...drawings,
+  ])) {
+    const siblings = node.parentId ? nodes.get(node.parentId)?.children : roots;
+    if (!siblings) throw new RiloomError("INVALID_INPUT", "图层父级不存在");
+    siblings.push(node);
+  }
+  return roots;
 }

@@ -18,6 +18,7 @@
     "@riloom/contracts": "workspace:*",
     "@riloom/application": "workspace:*",
     "@riloom/storage": "workspace:*",
+    "@riloom/psd": "workspace:*",
     "@riloom/platform": "workspace:*"
   }
 }

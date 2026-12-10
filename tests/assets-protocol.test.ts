@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import path from "node:path";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { PNG } from "pngjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -33,7 +33,7 @@ afterEach(async () => {
   await service?.close();
   if (directory) removeDirectory(directory);
 });
-it("shares PNG imports across real MCP, HTTP, CLI and SDK entry points", async () => {
+it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry points", async () => {
   directory = temporaryDirectory();
   const workspace = path.join(directory, "workspace");
   service = await startService({
@@ -141,37 +141,53 @@ it("shares PNG imports across real MCP, HTTP, CLI and SDK entry points", async (
   expect(Buffer.from(read.result.data as string, "base64")).toEqual(data);
   const filename = path.join(directory, "input.png");
   writeFileSync(filename, source);
-  const child = spawn(
-    process.execPath,
-    [
-      path.resolve("apps/cli/dist/index.js"),
-      "asset",
-      "import",
-      "--workspace",
-      workspace,
-      "--project",
-      projectId,
-      "--source",
-      filename,
-      "--json",
-    ],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  let stdout = "",
-    stderr = "";
-  child.stdout.on("data", (value) => {
-    stdout += value;
-  });
-  child.stderr.on("data", (value) => {
-    stderr += value;
-  });
-  const exitCode = await new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", resolve);
-  });
-  expect(exitCode, stderr + stdout).toBe(0);
-  expect((JSON.parse(stdout) as Receipt).result.asset).toMatchObject({
+  async function cliImport(filename: string): Promise<Receipt> {
+    const child = spawn(
+      process.execPath,
+      [
+        path.resolve("apps/cli/dist/index.js"),
+        "asset",
+        "import",
+        "--workspace",
+        workspace,
+        "--project",
+        projectId,
+        "--source",
+        filename,
+        "--json",
+      ],
+      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "",
+      stderr = "";
+    child.stdout.on("data", (value) => {
+      stdout += value;
+    });
+    child.stderr.on("data", (value) => {
+      stderr += value;
+    });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", resolve);
+    });
+    expect(exitCode, stderr + stdout).toBe(0);
+    return success(JSON.parse(stdout) as Receipt);
+  }
+  expect((await cliImport(filename)).result.asset).toMatchObject({
     width: 640,
     height: 640,
   });
+  const psdFile = path.resolve("tests/fixtures/paper-boat.psd");
+  const cliPsd = await cliImport(psdFile);
+  expect(cliPsd.result.assets).toHaveLength(5);
+  expect(cliPsd.result.groups).toHaveLength(5);
+  const psd = request(
+    "riloom.asset.importPsd",
+    { name: "航行", psdBase64: readFileSync(psdFile).toString("base64") },
+    { projectId, expectedDraftVersion: 0 },
+  );
+  const { command: psdName, ...psdArgs } = psd;
+  const psdResult = await mcp.callTool({ name: psdName, arguments: psdArgs });
+  expect(psdResult.isError).toBe(false);
+  expect(await client.execute(psd)).toEqual(psdResult.structuredContent);
 }, 60000);

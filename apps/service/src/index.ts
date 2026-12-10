@@ -12,6 +12,7 @@ import {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Application } from "@riloom/application";
+import { decodePsd } from "@riloom/psd";
 import {
   commands,
   RiloomError,
@@ -96,7 +97,12 @@ export async function startService(
     if (socketDirectory) rmdirSync(socketDirectory);
     throw error;
   }
-  const application = new Application(workspace, generation, secret());
+  const application = new Application(
+    workspace,
+    generation,
+    secret(),
+    decodePsd,
+  );
   const wires = new Set<FramedConnection>(),
     grants = new Map<string, Grant>(),
     tickets = new Map<string, { expiry: number }>();

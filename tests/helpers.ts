@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Application } from "../packages/application/dist/index.js";
+import { decodePsd } from "../adapters/psd/dist/index.js";
 import {
   SQLiteWorkspace,
   type StorageOptions,
@@ -63,7 +64,12 @@ export function fixture(sharedLockDirectory?: string) {
   let application: Application;
   function open(options: StorageOptions = {}) {
     store = new SQLiteWorkspace(directory, { lockDirectory, ...options });
-    application = new Application(store, randomUUID(), "test-cursor-key");
+    application = new Application(
+      store,
+      randomUUID(),
+      "test-cursor-key",
+      decodePsd,
+    );
   }
   open();
   const execute = (input: CommandRequest) => application.execute(input);

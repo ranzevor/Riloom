@@ -1,8 +1,8 @@
 import { PNG } from "pngjs";
-import { RiloomError } from "@riloom/contracts";
+import { RiloomError, maxImagePixels, maxSourceBytes } from "@riloom/contracts";
+export { maxImagePixels } from "@riloom/contracts";
+export const maxPngBytes = maxSourceBytes;
 
-export const maxPngBytes = 16 * 1024 * 1024;
-export const maxImagePixels = 8_000_000;
 export interface PixelImage {
   width: number;
   height: number;

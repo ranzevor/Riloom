@@ -83,3 +83,28 @@ export interface WorkspacePersistence {
   projectGeneration(projectId: string): string;
   close(): void;
 }
+interface PsdNode {
+  name: string;
+  parent: number | null;
+  order: number;
+  visible: boolean;
+  opacity: number;
+}
+interface PsdGroup extends PsdNode {
+  kind: "group";
+  compositeMode: "isolated" | "pass-through";
+}
+interface PsdRaster extends PsdNode {
+  kind: "raster";
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  pixels: Uint8Array;
+}
+export interface LayeredPsd {
+  width: number;
+  height: number;
+  nodes: (PsdGroup | PsdRaster)[];
+}
+export type PsdDecoder = (source: Uint8Array) => LayeredPsd;

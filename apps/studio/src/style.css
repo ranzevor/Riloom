@@ -490,3 +490,15 @@ label input {
   padding: 8px 12px;
   border-radius: 6px;
 }
+.layer-group {
+  min-width: 0;
+}
+.layer-group > summary {
+  cursor: pointer;
+  padding: 5px 4px;
+  overflow-wrap: anywhere;
+}
+.layer-children {
+  padding-left: 10px;
+  border-left: 1px solid #34394a;
+}

@@ -5,6 +5,7 @@ const boundaries = {
   "packages/contracts": [],
   "packages/core": ["contracts"],
   "packages/image": ["contracts"],
+  "adapters/psd": ["application", "contracts"],
   "packages/renderer": ["contracts", "core"],
   "packages/application": ["contracts", "core", "image"],
   "packages/platform": ["contracts"],
@@ -50,6 +51,7 @@ export default ts.config(
               group: [
                 "**/packages/*/src/**",
                 "**/apps/*/src/**",
+                "**/adapters/*/src/**",
                 "../../*/src/**",
               ],
               message: "Use the package's public exports.",

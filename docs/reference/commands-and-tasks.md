@@ -71,6 +71,16 @@ riloom.asset.read 输入已登记的 blob 引用，可附 offset 和 length。le
 
 ChangeSet 增加 addAsset、removeAsset、addDrawItem、updateDrawItem 和 removeDrawItem。绘画字段为 id、name、assetId、x、y、visible、opacity、drawOrder、orderToken。排序按 drawOrder 升序，再按 orderToken 的 UTF-8 字节序确定同层顺序。更新提供完整 before/after，原子应用及逆操作沿用工程编辑契约。
 
+### 分层 PSD 导入
+
+`riloom.asset.importPsd` 使用工程作用域和命令版本 1.0.0，接收 `name`、`psdBase64` 和请求顶层的 `expectedDraftVersion`。草稿身份、重投、基线和应用规则与 PNG 导入相同。结果包含原文件所在的文档分组、各子分组（`groups`）、逐层素材（`assets`）、绘画（`drawings`）、`draft` 和 `candidate`。每个绘画保留来源图层的坐标和同级层序。Studio、CLI 和 MCP 使用同一命令。可在 CLI 中导入纸舟示例。
+
+```sh
+pnpm start -- asset import --workspace ./.local/workspace --project <project-id> --source tests/fixtures/paper-boat.psd
+```
+
+当前支持方形像素、8 位 RGB、未嵌入色彩配置的分层 PSD。像素层须有正尺寸画框，工作像素采用 sRGB。原文件上限为 16 MiB，画框及累计解码图层各限 800 万像素。根分组、子分组、每个像素层的素材与绘画，以及必要的格式升级，计入草稿已有的 256 项上限。空分组随文档保存。普通分组支持局部透明度，完全不透明的穿透分组可容纳当前支持的普通图层。遮罩、剪贴、其他混合或图层效果会返回对应对象的诊断。嵌入 ICC 配置的输入返回 `UNSUPPORTED_FEATURE`。
+
 ### 工程备份命令
 
 备份操作使用工作区作用域，便于在工程数据损坏时读取备份并恢复登记。全部命令版本为 1.0.0。
