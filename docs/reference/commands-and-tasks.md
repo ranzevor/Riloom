@@ -47,7 +47,7 @@ MCP 通过 stdio 公开同名工具、类型化结果、分页资源和进度。
 | `riloom.project.undo`、`riloom.project.redo` | undoGroupId、工程前提和 expectedHistoryVersion，导航共享历史 |
 | `riloom.project.getOperation`、`riloom.workspace.getOperation` | 原 requestId，在对应作用域查询原操作 |
 
-每个请求包含 requestId、command、commandVersion、arguments，并按作用域提供 workspaceId 或 projectId。工具调用参数省略 command，由 MCP 工具名确定。查询返回当前读视图，写入结果按原请求保存在对应数据库中。
+每个请求包含 requestId、command、commandVersion、arguments，并按作用域提供 workspaceId 或 projectId。工具调用参数省略 command，由 MCP 工具名确定。工作区命令也可省略 workspaceId，MCP 桥使用当前已连接工作区的身份。查询返回当前读视图，写入结果按原请求保存在对应数据库中。
 
 Parameter 字段为 id、name、unit、min、default、max、value。id 稳定且在工程内唯一，名称允许重复；默认值与当前值位于闭区间 [min,max]，数值必须有限。ChangeSet 支持 addParameter、updateParameter、removeParameter。更新和删除提供完整 before，新增提供完整 after，逆操作保留参数顺序。空草稿可保存，有效模型变化由准备和应用步骤检查。
 

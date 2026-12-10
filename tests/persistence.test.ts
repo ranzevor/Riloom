@@ -5,7 +5,15 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Draft } from "../packages/contracts/dist/index.js";
-import { fixture, parameter, request, success } from "./helpers.js";
+import {
+  fixture,
+  parameter,
+  request,
+  success,
+  temporaryDirectory,
+  removeDirectory,
+} from "./helpers.js";
+import { SQLiteWorkspace } from "../packages/storage/dist/index.js";
 
 let test: ReturnType<typeof fixture> | undefined;
 afterEach(() => {
@@ -14,6 +22,37 @@ afterEach(() => {
 });
 const setup = () => (test = fixture());
 describe("durable project editing", () => {
+  it("resumes first startup after stamping the database before schema creation", () => {
+    const root = temporaryDirectory(),
+      dir = path.join(root, "workspace"),
+      lockDirectory = path.join(root, "locks");
+    try {
+      expect(
+        () =>
+          new SQLiteWorkspace(dir, {
+            lockDirectory,
+            checkpoint(point) {
+              if (point === "workspace-db-created") throw Error("interrupted");
+            },
+          }),
+      ).toThrow("interrupted");
+      const first = new SQLiteWorkspace(dir, { lockDirectory });
+      const id = first.workspaceId;
+      try {
+        expect(first.listProjects().items).toEqual([]);
+      } finally {
+        first.close();
+      }
+      const reopened = new SQLiteWorkspace(dir, { lockDirectory });
+      try {
+        expect(reopened.workspaceId).toBe(id);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      removeDirectory(root);
+    }
+  });
   it("creates once and returns the original receipt after restart", () => {
     const f = setup(),
       created = f.create();

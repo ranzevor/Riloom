@@ -69,15 +69,21 @@ function database(filename: string, initialize: boolean): DatabaseSync {
       (db.prepare("PRAGMA application_id").get() as { application_id: number })
         .application_id,
     );
-    if (initialize && id === 0)
-      db.exec(
-        "PRAGMA application_id=" + applicationId + "; PRAGMA user_version=1;",
+    const version = (
+      db.prepare("PRAGMA user_version").get() as { user_version: number }
+    ).user_version;
+    if (
+      initialize &&
+      version === 0 &&
+      (id === 0 || id === applicationId) &&
+      !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
+    ) {
+      transaction(db, true, () =>
+        db.exec(
+          "PRAGMA application_id=" + applicationId + "; PRAGMA user_version=1;",
+        ),
       );
-    else if (
-      id !== applicationId ||
-      (db.prepare("PRAGMA user_version").get() as { user_version: number })
-        .user_version !== 1
-    )
+    } else if (id !== applicationId || version !== 1)
       throw new RiloomError("DATA_CORRUPT", "文件不是受支持的 Riloom 数据库");
     const check = db.prepare("PRAGMA quick_check").get() as {
       quick_check: string;
@@ -476,6 +482,7 @@ export interface StorageOptions {
   lockDirectory?: string;
   checkpoint?: (
     point:
+      | "workspace-db-created"
       | "create-intent"
       | "project-db-created"
       | "project-ready"
@@ -501,11 +508,11 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     this.lockDirectory = options.lockDirectory
       ? privateDirectory(options.lockDirectory)
       : identityLockDirectory();
-    const filename = path.join(this.root, "workspace.sqlite"),
-      fresh = !existsSync(filename);
-    this.db = database(filename, fresh);
+    const filename = path.join(this.root, "workspace.sqlite");
+    this.db = database(filename, true);
     try {
-      if (fresh)
+      if (!this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
+        this.options.checkpoint?.("workspace-db-created");
         transaction(this.db, true, () => {
           this.db.exec(
             "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE projects(id TEXT PRIMARY KEY,directory TEXT NOT NULL UNIQUE,name TEXT NOT NULL,generation TEXT NOT NULL); CREATE TABLE operations(request_id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE intents(request_id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,operation_id TEXT NOT NULL,data TEXT NOT NULL);",
@@ -514,6 +521,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
             .prepare("INSERT INTO meta VALUES ('workspaceId',?)")
             .run(randomUUID());
         });
+      }
       const row = this.db
         .prepare("SELECT value FROM meta WHERE key='workspaceId'")
         .get() as { value: string } | undefined;

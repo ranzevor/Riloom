@@ -133,6 +133,55 @@ describe("Studio editing", () => {
     await editor.apply();
     expect(f.project(target).model.parameters[0]?.name).toBe("继续编辑");
   });
+  it("can fork local changes after an independently resumed draft was saved", async () => {
+    const { editor, f, base } = setup();
+    await editor.create("冲突恢复", "fork.riloom");
+    editor.addParameter();
+    const id = editor.getSnapshot().selected!;
+    await editor.save();
+    const projectId = editor.getSnapshot().project!.model.projectId;
+    const other = new Editor(base, f.store.workspaceId, memoryStorage());
+    editors.push(other);
+    await other.open(projectId);
+    const choice = other.getSnapshot().recoverableDrafts[0]!.draftId;
+    await other.open(projectId, choice);
+    other.updateParameter(id, { name: "另一个会话" });
+    await other.save();
+    editor.updateParameter(id, { name: "本会话" });
+    await editor.save();
+    expect(editor.getSnapshot().error).not.toBeNull();
+    await editor.rebase();
+    await editor.apply();
+    expect(f.project(projectId).model.parameters[0]?.name).toBe("本会话");
+    expect(
+      f.store.openProject(projectId).read((tx) => tx.draft(choice)),
+    ).toMatchObject({
+      draftStatus: "editing",
+      changes: [{ after: { name: "另一个会话" } }],
+    });
+  });
+  it("preserves indexed parameter insertions after recovery, editing and rebase", async () => {
+    const { editor, f } = setup();
+    const projectId = f.create().projectId;
+    f.apply(projectId, [
+      { type: "addParameter", after: parameter("A") },
+      { type: "addParameter", after: parameter("B") },
+    ]);
+    const saved = f.save(projectId, [
+      { type: "addParameter", after: parameter("C"), index: 0 },
+    ]);
+    const id = (saved.result.draft as { draftId: string }).draftId;
+    await editor.open(projectId, id);
+    editor.updateParameter("C", { name: "更新" });
+    await editor.save();
+    await editor.rebase();
+    await editor.apply();
+    expect(f.project(projectId).model.parameters.map((p) => p.id)).toEqual([
+      "C",
+      "A",
+      "B",
+    ]);
+  });
   it("saves subsequent edits after an in-flight save finishes", async () => {
     let release!: () => void, reached!: () => void;
     const waiting = new Promise<void>((resolve) => {
