@@ -342,14 +342,14 @@ export async function startService(
     }
   };
   const cookiePrefix = `riloom-${generation}=`;
-  const cookieGrant = (request: http.IncomingMessage) => {
-    const token = request.headers.cookie
+  const cookieToken = (request: http.IncomingMessage) =>
+    request.headers.cookie
       ?.split(";")
       .map((part) => part.trim())
       .find((part) => part.startsWith(cookiePrefix))
       ?.slice(cookiePrefix.length);
-    return validGrant(token);
-  };
+  const cookieGrant = (request: http.IncomingMessage) =>
+    validGrant(cookieToken(request));
   async function handleHttp(
     request: http.IncomingMessage,
     response: http.ServerResponse,
@@ -377,7 +377,8 @@ export async function startService(
         tickets.delete(body.token);
         if (!ticket || ticket.expiry < Date.now())
           throw new RiloomError("PERMISSION_DENIED", "启动链接已失效");
-        const grant = createGrant();
+        pruneAuth();
+        const grant = grants.get(cookieToken(request) ?? "") ?? createGrant();
         response.setHeader(
           "Set-Cookie",
           cookiePrefix + grant.token + "; HttpOnly; SameSite=Strict; Path=/",

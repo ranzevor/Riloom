@@ -133,6 +133,94 @@ describe("Studio editing", () => {
     await editor.apply();
     expect(f.project(target).model.parameters[0]?.name).toBe("继续编辑");
   });
+  it("can fork local changes after an independently resumed draft was saved", async () => {
+    const { editor, f, base } = setup();
+    await editor.create("冲突恢复", "fork.riloom");
+    editor.addParameter();
+    const id = editor.getSnapshot().selected!;
+    await editor.save();
+    const projectId = editor.getSnapshot().project!.model.projectId;
+    const other = new Editor(base, f.store.workspaceId, memoryStorage());
+    editors.push(other);
+    await other.open(projectId);
+    const choice = other.getSnapshot().recoverableDrafts[0]!.draftId;
+    await other.open(projectId, choice);
+    other.updateParameter(id, { name: "另一个会话" });
+    await other.save();
+    editor.updateParameter(id, { name: "本会话" });
+    await editor.save();
+    expect(editor.getSnapshot().error).not.toBeNull();
+    await editor.rebase();
+    await editor.apply();
+    expect(f.project(projectId).model.parameters[0]?.name).toBe("本会话");
+    expect(
+      f.store.openProject(projectId).read((tx) => tx.draft(choice)),
+    ).toMatchObject({
+      draftStatus: "editing",
+      changes: [{ after: { name: "另一个会话" } }],
+    });
+  });
+  it("preserves indexed parameter insertions after recovery, editing and rebase", async () => {
+    const { editor, f } = setup();
+    const projectId = f.create().projectId;
+    f.apply(projectId, [
+      { type: "addParameter", after: parameter("A") },
+      { type: "addParameter", after: parameter("B") },
+    ]);
+    const saved = f.save(projectId, [
+      { type: "addParameter", after: parameter("C"), index: 0 },
+    ]);
+    const id = (saved.result.draft as { draftId: string }).draftId;
+    await editor.open(projectId, id);
+    editor.updateParameter("C", { name: "更新" });
+    await editor.save();
+    await editor.rebase();
+    await editor.apply();
+    expect(f.project(projectId).model.parameters.map((p) => p.id)).toEqual([
+      "C",
+      "A",
+      "B",
+    ]);
+  });
+  it("holds the editor during the pending save before undo", async () => {
+    let hold = false,
+      entered!: () => void,
+      release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { editor, f } = setup((base) => async (input) => {
+      if (hold && input.command === "riloom.project.saveDraft") {
+        hold = false;
+        entered();
+        await gate;
+      }
+      return base(input);
+    });
+    await editor.create("历史", "undo.riloom");
+    editor.addParameter();
+    const id = editor.getSnapshot().selected!;
+    await editor.apply();
+    const projectId = editor.getSnapshot().project!.model.projectId;
+    const original = editor.getSnapshot().parameters[0]!.name;
+    editor.updateParameter(id, { name: "暂存" });
+    hold = true;
+    const pending = editor.save();
+    await started;
+    editor.updateParameter(id, { name: original });
+    const undo = editor.navigate("undo");
+    expect(editor.getSnapshot().applying).toBe(true);
+    editor.updateParameter(id, { name: "迟到输入" });
+    expect(editor.getSnapshot().parameters[0]!.name).toBe(original);
+    release();
+    await pending;
+    await undo;
+    expect(f.project(projectId).model.parameters).toHaveLength(0);
+    expect(editor.getSnapshot().applying).toBe(false);
+  });
   it("saves subsequent edits after an in-flight save finishes", async () => {
     let release!: () => void, reached!: () => void;
     const waiting = new Promise<void>((resolve) => {

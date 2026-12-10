@@ -332,19 +332,37 @@ export class Editor {
       current = new Map(
         this.state.parameters.map((parameter) => [parameter.id, parameter]),
       );
+    const positions = new Map(
+      this.base.parameters.map((parameter, index) => [parameter.id, index]),
+    );
+    const retained = new Set<string>();
+    let lastPosition = -1;
+    for (const parameter of this.state.parameters) {
+      const index = positions.get(parameter.id);
+      if (index !== undefined && index > lastPosition) {
+        retained.add(parameter.id);
+        lastPosition = index;
+      }
+    }
     for (const before of this.base.parameters) {
       const after = current.get(before.id);
-      if (!after) result.push({ type: "removeParameter", before });
+      if (!after || !retained.has(before.id))
+        result.push({ type: "removeParameter", before });
       else if (
         parameterFields.some((key) => !Object.is(before[key], after[key]))
       )
         result.push({ type: "updateParameter", before, after });
     }
-    const original = new Set(
-      this.base.parameters.map((parameter) => parameter.id),
-    );
-    for (const after of this.state.parameters)
-      if (!original.has(after.id)) result.push({ type: "addParameter", after });
+    let length = retained.size;
+    for (const [index, after] of this.state.parameters.entries()) {
+      if (retained.has(after.id)) continue;
+      result.push({
+        type: "addParameter",
+        after,
+        ...(index < length ? { index } : {}),
+      });
+      length++;
+    }
     return result;
   }
   async save(): Promise<void> {
@@ -551,30 +569,34 @@ export class Editor {
     this.publish({ loading: true, error: null });
     try {
       if (this.savePromise) await this.savePromise;
+      if (this.pendingSave) {
+        await this.save();
+        if (this.pendingSave) return;
+      }
       const changes = this.changes();
       const project = (
         await this.call("riloom.project.open", {
           projectId: this.state.project.model.projectId,
         })
       ).result.project as ProjectState;
-      const parameters = new Map(
-        project.model.parameters.map((parameter) => [
-          parameter.id,
-          structuredClone(parameter),
-        ]),
-      );
+      const parameters = structuredClone(project.model.parameters);
       for (const change of changes) {
         if (change.type === "addParameter") {
-          if (parameters.has(change.after.id))
+          const index = change.index ?? parameters.length;
+          if (
+            parameters.some((p) => p.id === change.after.id) ||
+            index > parameters.length
+          )
             throw new RiloomError(
               "REVISION_CONFLICT",
               "新增参数与当前工程冲突",
             );
-          parameters.set(change.after.id, change.after);
-        } else if (change.type === "removeParameter")
-          parameters.delete(change.before.id);
-        else {
-          const current = parameters.get(change.before.id);
+          parameters.splice(index, 0, change.after);
+        } else if (change.type === "removeParameter") {
+          const index = parameters.findIndex((p) => p.id === change.before.id);
+          if (index >= 0) parameters.splice(index, 1);
+        } else {
+          const current = parameters.find((p) => p.id === change.before.id);
           if (!current)
             throw new RiloomError(
               "REVISION_CONFLICT",
@@ -587,7 +609,7 @@ export class Editor {
         }
       }
       this.acceptProject(project);
-      this.publish({ parameters: [...parameters.values()], generation: 1 });
+      this.publish({ parameters, generation: 1 });
       await this.save();
     } catch (error) {
       this.showError(error);
@@ -605,10 +627,14 @@ export class Editor {
       this.state.loading
     )
       return;
-    await this.save();
-    if (this.state.generation !== this.state.savedGeneration) return;
     this.publish({ applying: true, error: null });
     try {
+      await this.save();
+      if (
+        this.state.generation !== this.state.savedGeneration ||
+        this.changes().length
+      )
+        return;
       const project = this.state.project,
         group =
           direction === "undo" ? project.undoGroupId : project.redoGroupId;

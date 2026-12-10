@@ -6,6 +6,7 @@ import {
   writeFileSync,
   mkdirSync,
   copyFileSync,
+  renameSync,
 } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
@@ -224,30 +225,60 @@ describe("project backup and recovery", () => {
     expect(readFileSync(filename)).toEqual(data);
     expect(test.project(projectId).revision).toBe(0);
   });
-  it("recovers a damaged current database using the registered identity", () => {
+  it.each(["state", "schema"])(
+    "recovers damaged project %s using the registered identity",
+    (damage) => {
+      const test = setup(),
+        { projectId } = test.create(),
+        saved = backup(projectId),
+        generation = test.project(projectId).storageGeneration;
+      test.reopen();
+      const db = new DatabaseSync(
+        path.join(test.directory, "sample.riloom", "project.sqlite"),
+      );
+      if (damage === "schema") db.exec("DROP TABLE objects");
+      else
+        db.prepare("UPDATE meta SET value=? WHERE key='stateHash'").run("null");
+      db.close();
+      const input = request(
+        "riloom.project.restore",
+        {
+          backupId: saved.backup.backupId,
+          directory: "repaired.riloom",
+          expectedProject: { storageGeneration: generation },
+        },
+        { workspaceId: test.store.workspaceId },
+      );
+      expect(success(test.execute(input)).result.project).toMatchObject({
+        revision: 0,
+        model: { projectId },
+      });
+    },
+  );
+  it("keeps a missing directory reserved for its registered project on restore", () => {
     const test = setup(),
-      { projectId } = test.create(),
-      saved = backup(projectId),
-      generation = test.project(projectId).storageGeneration;
+      a = test.create("甲", "a.riloom"),
+      b = test.create("乙", "b.riloom");
+    const info = backup(a.projectId).backup,
+      input = restoreInput(info, "b.riloom");
     test.reopen();
-    const db = new DatabaseSync(
-      path.join(test.directory, "sample.riloom", "project.sqlite"),
+    renameSync(
+      path.join(test.directory, "b.riloom"),
+      path.join(test.directory, "moved.riloom"),
     );
-    db.prepare("UPDATE meta SET value=? WHERE key='stateHash'").run("null");
-    db.close();
-    const input = request(
-      "riloom.project.restore",
-      {
-        backupId: saved.backup.backupId,
-        directory: "repaired.riloom",
-        expectedProject: { storageGeneration: generation },
-      },
-      { workspaceId: test.store.workspaceId },
-    );
-    expect(success(test.execute(input)).result.project).toMatchObject({
-      revision: 0,
-      model: { projectId },
+    const rejected = test.execute(input);
+    expect(rejected).toMatchObject({
+      status: "failed",
+      error: { code: "RESOURCE_BUSY" },
     });
+    expect(existsSync(path.join(test.directory, "b.riloom"))).toBe(false);
+    test.reopen();
+    expect(test.execute(input)).toEqual(rejected);
+    expect(
+      test.store.listProjects().items.find((p) => p.projectId === b.projectId)
+        ?.directory,
+    ).toBe("b.riloom");
+    expect(test.project(a.projectId).revision).toBe(0);
   });
   it("upgrades a version-one workspace without changing its project", () => {
     const test = setup(),

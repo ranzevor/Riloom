@@ -29,7 +29,11 @@ export async function runMcp(client: RiloomClient): Promise<Server> {
         inputSchema: {
           ...schema,
           properties,
-          required: schema.required.filter((key) => key !== "command"),
+          required: schema.required.filter(
+            (key) =>
+              key !== "command" &&
+              !(key === "workspaceId" && command.scope === "workspace"),
+          ),
         },
         annotations: {
           readOnlyHint: command.kind === "query",
@@ -50,6 +54,10 @@ export async function runMcp(client: RiloomClient): Promise<Server> {
         throw new RiloomError("INVALID_INPUT", "工具名称与命令不一致");
       const result = await client.execute({
         ...args,
+        ...(commands[request.params.name].scope === "workspace" &&
+        args.workspaceId === undefined
+          ? { workspaceId: client.workspaceId }
+          : {}),
         command: request.params.name,
       } as Parameters<RiloomClient["execute"]>[0]);
       return {
