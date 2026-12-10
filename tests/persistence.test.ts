@@ -228,6 +228,7 @@ describe("durable project editing", () => {
   });
   it.each([
     "create-intent",
+    "project-db-created",
     "project-ready",
     "project-published",
     "before-project-commit",
@@ -273,8 +274,15 @@ describe("durable project editing", () => {
     } else {
       const result = f.store.receipt("crash-create");
       expect(result).not.toBeNull();
-      if (point === "create-intent") expect(result!.status).toBe("failed");
-      else {
+      if (point === "create-intent" || point === "project-db-created") {
+        expect(result!.status).toBe("failed");
+        expect(existsSync(path.join(f.directory, "crash.riloom"))).toBe(false);
+        f.reopen();
+        expect(f.store.receipt("crash-create")).toEqual(result);
+        expect(
+          f.project(f.create("仍可使用", "working.riloom").projectId).revision,
+        ).toBe(0);
+      } else {
         expect(result!.status).toBe("succeeded");
         expect(f.project(result!.result.projectId as string).revision).toBe(0);
       }

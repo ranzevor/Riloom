@@ -78,6 +78,43 @@ function rawHttp(url: string, host: string): Promise<number> {
   });
 }
 describe("workspace service transports", () => {
+  it("keeps browser sessions usable in two running workspaces", async () => {
+    const { client, storage } = await setup();
+    const workspace = path.join(directory!, "second-workspace");
+    const second = await startService({ workspace, storage });
+    try {
+      const other = await RiloomClient.connect(workspace);
+      clients.push(other);
+      const sessions = [await browser(client), await browser(other)];
+      const jar = new Map(
+        sessions.map(({ cookie }) => {
+          const i = cookie.indexOf("=");
+          return [cookie.slice(0, i), cookie] as const;
+        }),
+      );
+      expect(jar.size).toBe(2);
+      for (const [index, session] of sessions.entries()) {
+        const res = await fetch(session.origin + "/api/v1/session", {
+          headers: { Cookie: [...jar.values()].join("; ") },
+        });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({
+          workspaceId: [client, other][index]!.workspaceId,
+        });
+      }
+    } finally {
+      await second.close();
+    }
+  });
+  it.skipIf(process.platform === "win32")(
+    "allows discovery to retry a Unix endpoint that is not listening yet",
+    async () => {
+      directory = temporaryDirectory();
+      await expect(
+        connectPipe(path.join(directory, "starting.sock")),
+      ).rejects.toMatchObject({ code: "RESOURCE_BUSY" });
+    },
+  );
   it("accepts new clients after a connection closes before its handshake", async () => {
     const { running, workspace } = await setup();
     const abandoned = await connectPipe(running.endpoint);
