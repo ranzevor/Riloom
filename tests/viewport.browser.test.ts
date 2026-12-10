@@ -215,6 +215,37 @@ async function importImage(page: Page, name: string, buffer: Buffer) {
   });
   await page.getByRole("button", { name, exact: true }).waitFor();
 }
+it("retries a failed viewport read in the same project", async () => {
+  const { page, client } = await setup();
+  await page.goto(await client.browserLink());
+  await openProject(page);
+  let interruptRead = true;
+  await page.route("**/api/v1/commands", async (route) => {
+    if (
+      interruptRead &&
+      route.request().postDataJSON()?.command === "riloom.asset.read"
+    ) {
+      interruptRead = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { code: "RESOURCE_BUSY", message: "读取稍后重试" },
+        }),
+      });
+    } else await route.continue();
+  });
+  await importImage(page, "重试", image(255, 0, 0, 255));
+  const retry = page.getByRole("button", { name: "重新加载素材" });
+  await retry.waitFor({ timeout: 10000 });
+  await page.unroute("**/api/v1/commands");
+  await retry.click();
+  await expect
+    .poll(async () => (await samplePixel(page, 128, 128))[0])
+    .toBeCloseTo(1, 3);
+  expect(await retry.count()).toBe(0);
+});
+
 async function samplePixel(page: Page, x: number, y: number) {
   return page.evaluate(
     ({ x, y }) => {

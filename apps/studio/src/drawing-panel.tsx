@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import { orderedDrawItems } from "@riloom/core";
+import { RiloomError } from "@riloom/contracts";
 import type { Editor, EditorState } from "./editor.js";
 
 export function DrawingPanel({
@@ -38,15 +39,18 @@ export function DrawingPanel({
             editor.showError(new Error("PNG 文件须在 16 MiB 以内"));
             return;
           }
-          const reader = new FileReader();
-          reader.onerror = () => editor.showError(new Error("文件读取失败"));
-          reader.onload = () => {
-            void editor.importPng(
-              file.name.replace(/\.png$/i, ""),
-              String(reader.result).split(",")[1]!,
-            );
-          };
-          reader.readAsDataURL(file);
+          void editor.importPng(
+            file.name.replace(/\.png$/i, ""),
+            () =>
+              new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onerror = reader.onabort = () =>
+                  reject(new RiloomError("INVALID_INPUT", "PNG 文件读取失败"));
+                reader.onload = () =>
+                  resolve(String(reader.result).split(",")[1]!);
+                reader.readAsDataURL(file);
+              }),
+          );
         }}
       />
       {editor.importPending && (

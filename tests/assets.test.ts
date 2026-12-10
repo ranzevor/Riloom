@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PNG } from "pngjs";
 import { Editor } from "../apps/studio/src/editor.js";
 import { RiloomError } from "../packages/contracts/dist/index.js";
@@ -159,6 +159,37 @@ describe("asset lifetime", () => {
           .read((tx) => tx.readBlob(asset.pixels)),
       ),
     ).toEqual(bytes);
+  });
+  it("reuses validated assets on autosave and validates altered descriptors", () => {
+    const { test, projectId } = setup();
+    const { receipt } = imported(test, projectId);
+    const draft = receipt.result.draft as Draft;
+    const changes = structuredClone(draft.changes);
+    const decode = vi.spyOn(PNG.sync, "read");
+    try {
+      const save = (version: number) =>
+        test.save(
+          projectId,
+          changes,
+          { expectedDraftVersion: version },
+          {
+            draftId: draft.draftId,
+            editorId: draft.editorId,
+            editGeneration: draft.editGeneration + version,
+          },
+        );
+      success(save(draft.draftVersion));
+      expect(decode).not.toHaveBeenCalled();
+      const changed = changes.find((change) => change.type === "addAsset")!;
+      changed.after.width++;
+      expect(save(draft.draftVersion + 1)).toMatchObject({
+        status: "failed",
+        error: { code: "INVALID_INPUT" },
+      });
+      expect(decode).toHaveBeenCalledOnce();
+    } finally {
+      decode.mockRestore();
+    }
   });
   it("preserves image resources through undo, backup, restore and redo", () => {
     const { test, projectId } = setup();
@@ -455,6 +486,55 @@ describe("shared scene semantics", () => {
   });
 });
 
+it("holds the selected project from the start of an asynchronous PNG read", async () => {
+  const { test, projectId } = setup();
+  const other = test.create("其他", "other.riloom").projectId;
+  const values = new Map<string, string>();
+  const editor = new Editor(
+    async (request) => test.execute(request),
+    test.store.workspaceId,
+    {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => {
+        values.set(key, value);
+      },
+      removeItem: (key) => {
+        values.delete(key);
+      },
+    },
+  );
+  try {
+    await editor.open(projectId);
+    let ready!: () => void, release!: (value: string) => void;
+    const started = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const pending = editor.importPng(
+      "原工程图层",
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+          ready();
+        }),
+    );
+    await started;
+    await editor.open(other);
+    expect(editor.getSnapshot().project?.model.projectId).toBe(projectId);
+    release(png().toString("base64"));
+    await pending;
+    await editor.apply();
+    expect(test.project(projectId).model.assets).toHaveLength(1);
+    expect(test.project(other).model.assets ?? []).toHaveLength(0);
+    await editor.importPng("读取失败", async () => {
+      throw new RiloomError("INVALID_INPUT", "读取失败");
+    });
+    expect(editor.getSnapshot().loading).toBe(false);
+    await editor.open(other);
+    expect(editor.getSnapshot().project?.model.projectId).toBe(other);
+  } finally {
+    editor.dispose();
+  }
+});
 it("keeps editing isolated while the original import result is unresolved", async () => {
   const { test, projectId } = setup();
   const values = new Map<string, string>();

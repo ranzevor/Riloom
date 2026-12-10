@@ -419,8 +419,18 @@ export class Application {
       const base = tx.modelAt(fields.baseRevision);
       if (!sameHash(hashValue(base), fields.baseStateHash))
         throw new RiloomError("REVISION_CONFLICT", "草稿基线与工程记录不符");
-      tx.requireBlobs(changeBlobs(fields.changes));
-      for (const change of fields.changes) {
+      const validated = new Set(
+        old?.changes.flatMap((change) =>
+          change.type === "addAsset" ? [canonicalJson(change.after)] : [],
+        ),
+      );
+      const unchecked = fields.changes.filter(
+        (change) =>
+          change.type !== "addAsset" ||
+          !validated.has(canonicalJson(change.after)),
+      );
+      tx.requireBlobs(changeBlobs(unchecked));
+      for (const change of unchecked) {
         if (change.type !== "addAsset") continue;
         const asset = change.after;
         const image = decodePng(tx.readBlob(asset.source));

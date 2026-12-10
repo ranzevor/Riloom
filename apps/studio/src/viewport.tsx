@@ -21,6 +21,7 @@ export function Viewport({
   const renderer = useRef<SceneRenderer | null>(null);
   const [images, setImages] = useState<ScenePixels>(new Map());
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
   const error = loadError ?? renderError;
   const [zoom, setZoom] = useState(1);
@@ -33,7 +34,8 @@ export function Viewport({
   useEffect(() => {
     let active = true;
     setImages(new Map());
-    void Promise.all(
+    setLoadError(null);
+    void Promise.allSettled(
       (model.assets ?? []).map(
         async (asset) =>
           [
@@ -44,23 +46,27 @@ export function Viewport({
             },
           ] as const,
       ),
-    )
-      .then((entries) => {
-        if (active) {
-          setImages(new Map(entries));
-          setLoadError(null);
-        }
-      })
-      .catch((reason) => {
-        if (active)
-          setLoadError(
-            reason instanceof Error ? reason.message : "素材读取失败",
-          );
-      });
+    ).then((results) => {
+      if (!active) return;
+      const loaded = new Map(
+        results.flatMap((result) =>
+          result.status === "fulfilled" ? [result.value] : [],
+        ),
+      );
+      const failed = results.find((result) => result.status === "rejected");
+      setImages(loaded);
+      setLoadError(
+        failed
+          ? failed.reason instanceof Error
+            ? failed.reason.message
+            : "素材读取失败"
+          : null,
+      );
+    });
     return () => {
       active = false;
     };
-  }, [assetKey, editor, model.projectId]);
+  }, [assetKey, editor, model.projectId, loadAttempt]);
   useEffect(() => {
     const element = canvas.current!;
     const draw = () => {
@@ -170,6 +176,11 @@ export function Viewport({
       {error && (
         <p className="viewport-message" role="alert">
           {error}
+          {loadError && (
+            <button onClick={() => setLoadAttempt((attempt) => attempt + 1)}>
+              重新加载素材
+            </button>
+          )}
         </p>
       )}
     </div>
