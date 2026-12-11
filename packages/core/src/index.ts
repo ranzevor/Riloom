@@ -6,6 +6,9 @@ import {
   type Asset,
   type DrawItem,
   type LayerGroup,
+  type PixelMask,
+  projectFormats,
+  maxImagePixels,
   maxGroupDepth,
   validateGroupShape,
   type BlobRef,
@@ -59,8 +62,18 @@ export function validateParameter(parameter: Parameter): void {
       "参数默认值和当前值必须位于取值范围内",
     );
 }
+function validateMask(mask: PixelMask | undefined, model: ProjectModel) {
+  if (!mask) return;
+  const size = mask.width * mask.height;
+  if (
+    model.formatVersion !== "1.3.0" ||
+    size > maxImagePixels ||
+    (size ? mask.coverage?.bytes !== size : mask.coverage !== undefined)
+  )
+    throw new RiloomError("INVALID_INPUT", "遮罩格式或覆盖数据尺寸无效");
+}
 export function validateModel(model: ProjectModel): void {
-  if (!["1.0.0", "1.1.0", "1.2.0"].includes(model.formatVersion))
+  if (!projectFormats.includes(model.formatVersion))
     throw new RiloomError("UNSUPPORTED_VERSION", "工程格式版本不受支持");
   if (!model.name.trim())
     throw new RiloomError("INVALID_INPUT", "请输入工程名称");
@@ -85,7 +98,7 @@ export function validateModel(model: ProjectModel): void {
   )
     throw new RiloomError("INVALID_INPUT", "带素材的工程需要更新格式版本");
   if (
-    model.formatVersion === "1.2.0"
+    model.formatVersion >= "1.2.0"
       ? !Array.isArray(model.groups)
       : model.groups !== undefined
   )
@@ -94,7 +107,7 @@ export function validateModel(model: ProjectModel): void {
   for (const asset of model.assets ?? []) {
     validateAssetShape(asset);
     if (
-      (asset.psdLayer !== undefined && model.formatVersion !== "1.2.0") ||
+      (asset.psdLayer !== undefined && model.formatVersion < "1.2.0") ||
       !asset.name.trim() ||
       asset.width * asset.height > 8_000_000 ||
       asset.pixels.bytes !==
@@ -109,6 +122,7 @@ export function validateModel(model: ProjectModel): void {
   const groups = new Map<string, LayerGroup>();
   for (const group of model.groups ?? []) {
     validateGroupShape(group);
+    validateMask(group.mask, model);
     if (
       !group.name.trim() ||
       groups.has(group.id) ||
@@ -136,6 +150,7 @@ export function validateModel(model: ProjectModel): void {
   }
   for (const item of model.drawItems ?? []) {
     validateDrawItemShape(item);
+    validateMask(item.mask, model);
     if (
       !item.name.trim() ||
       !assetIds.has(item.assetId) ||
@@ -166,7 +181,13 @@ export function applyChanges(
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");
-      if (change.after === "1.2.0") model.groups ??= [];
+      if (
+        change.after < "1.3.0" &&
+        (model.groups?.some((g) => g.mask) ||
+          model.drawItems?.some((d) => d.mask))
+      )
+        throw new RiloomError("INVALID_INPUT", "工程仍包含像素遮罩");
+      if (change.after >= "1.2.0") model.groups ??= [];
       else {
         if (
           model.groups?.length ||
@@ -202,7 +223,7 @@ export function applyChanges(
           : "drawing";
     if (
       (kind !== "parameter" && model.formatVersion === "1.0.0") ||
-      (kind === "group" && model.formatVersion !== "1.2.0")
+      (kind === "group" && model.formatVersion < "1.2.0")
     )
       throw new RiloomError("INVALID_INPUT", "请先更新工程格式");
     const collection: (Parameter | Asset | DrawItem | LayerGroup)[] =
@@ -297,32 +318,41 @@ export function asJson(value: unknown): Json {
   return JSON.parse(canonicalJson(value)) as Json;
 }
 
+function layerBlobs(node: LayerGroup | DrawItem): BlobRef[] {
+  const refs: BlobRef[] = [];
+  if ("document" in node && node.document) refs.push(node.document.source);
+  if (node.mask) {
+    refs.push(node.mask.source);
+    if (node.mask.coverage) refs.push(node.mask.coverage);
+  }
+  return refs;
+}
 export function modelBlobs(model: ProjectModel): BlobRef[] {
   return [
     ...(model.assets ?? []).flatMap((asset) => [asset.source, asset.pixels]),
-    ...(model.groups ?? []).flatMap((group) =>
-      group.document ? [group.document.source] : [],
-    ),
+    ...(model.groups ?? []).flatMap(layerBlobs),
+    ...(model.drawItems ?? []).flatMap(layerBlobs),
   ];
 }
 export function changeBlobs(changes: Change[]): BlobRef[] {
   return changes.flatMap((change): BlobRef[] => {
-    if (change.type === "addAsset")
-      return [change.after.source, change.after.pixels];
-    if (change.type === "removeAsset")
-      return [change.before.source, change.before.pixels];
-    const refs: BlobRef[] = [];
-    if (
-      (change.type === "addGroup" || change.type === "updateGroup") &&
-      change.after.document
-    )
-      refs.push(change.after.document.source);
-    if (
-      (change.type === "removeGroup" || change.type === "updateGroup") &&
-      change.before.document
-    )
-      refs.push(change.before.document.source);
-    return refs;
+    switch (change.type) {
+      case "addAsset":
+        return [change.after.source, change.after.pixels];
+      case "removeAsset":
+        return [change.before.source, change.before.pixels];
+      case "addDrawItem":
+      case "addGroup":
+        return layerBlobs(change.after);
+      case "removeDrawItem":
+      case "removeGroup":
+        return layerBlobs(change.before);
+      case "updateDrawItem":
+      case "updateGroup":
+        return [...layerBlobs(change.before), ...layerBlobs(change.after)];
+      default:
+        return [];
+    }
   });
 }
 export function orderedDrawItems<

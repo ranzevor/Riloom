@@ -3,6 +3,7 @@ import type {
   DrawItem,
   LayerGroup,
   ProjectModel,
+  PixelMask,
 } from "@riloom/contracts";
 import { layerTree, type LayerNode } from "@riloom/core";
 
@@ -11,6 +12,42 @@ export interface PixelSource {
   data: Uint8Array;
 }
 export type ScenePixels = ReadonlyMap<string, PixelSource>;
+export type MaskPixels = ReadonlyMap<string, Uint8Array>;
+
+function activeMask(node: DrawItem | LayerGroup): PixelMask | undefined {
+  return node.mask && !node.mask.disabled && node.mask.density > 0
+    ? node.mask
+    : undefined;
+}
+function maskOrigin(
+  node: DrawItem | LayerGroup,
+  mask: PixelMask,
+): [number, number] {
+  if (mask.linked && "assetId" in node)
+    return [node.x + mask.left, node.y + mask.top];
+  return [mask.left, mask.top];
+}
+function maskFactor(
+  node: DrawItem | LayerGroup,
+  masks: MaskPixels | undefined,
+  x: number,
+  y: number,
+): number {
+  const mask = activeMask(node);
+  if (!mask) return 1;
+  let value: number = mask.defaultColor;
+  if (mask.coverage) {
+    const data = masks?.get(mask.coverage.hash.digest);
+    if (!data || data.length !== mask.width * mask.height) return 0;
+    const [left, top] = maskOrigin(node, mask);
+    const px = Math.floor(x - left),
+      py = Math.floor(y - top);
+    if (px >= 0 && px < mask.width && py >= 0 && py < mask.height)
+      value = data[py * mask.width + px]!;
+  }
+  return 1 - mask.density * (1 - value / 255);
+}
+
 export function channelAt(source: PixelSource, index: number): number {
   if (source.asset.bitDepth === 8) return source.data[index]! / 255;
   return (
@@ -45,11 +82,13 @@ export function hitTest(
   x: number,
   y: number,
   groups: readonly LayerGroup[] = [],
+  masks?: MaskPixels,
 ): string | null {
   function visit(nodes: LayerNode[]): string | null {
     for (let i = nodes.length - 1; i >= 0; i--) {
       const node = nodes[i]!;
-      if (!node.visible || !node.opacity) continue;
+      if (!node.visible || !node.opacity || !maskFactor(node, masks, x, y))
+        continue;
       if ("children" in node) {
         const hit = visit(node.children);
         if (hit) return hit;
@@ -71,11 +110,14 @@ export function sampleComposite(
   x: number,
   y: number,
   groups: readonly LayerGroup[] = [],
+  masks?: MaskPixels,
 ): Rgba {
   function sample(nodes: LayerNode[]): Rgba {
     const result: Rgba = [0, 0, 0, 0];
     for (const node of nodes) {
       if (!node.visible || !node.opacity) continue;
+      const opacity = node.opacity * maskFactor(node, masks, x, y);
+      if (!opacity) continue;
       let pixel: Rgba;
       if ("children" in node) pixel = sample(node.children);
       else {
@@ -91,9 +133,9 @@ export function sampleComposite(
           a,
         ];
       }
-      const uncovered = 1 - pixel[3] * node.opacity;
+      const uncovered = 1 - pixel[3] * opacity;
       for (const i of [0, 1, 2, 3] as const)
-        result[i] = pixel[i] * node.opacity + result[i] * uncovered;
+        result[i] = pixel[i] * opacity + result[i] * uncovered;
     }
     return result;
   }
@@ -106,7 +148,8 @@ function isolationDepth(nodes: LayerNode[]): number {
     if ("children" in node && node.visible && node.opacity > 0)
       max = Math.max(
         max,
-        (node.opacity < 1 ? 1 : 0) + isolationDepth(node.children),
+        (node.opacity < 1 || activeMask(node) ? 1 : 0) +
+          isolationDepth(node.children),
       );
   return max;
 }
@@ -121,18 +164,31 @@ void main() {
   gl_Position = vec4(point / viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
   uv = corner;
 }`;
+const maskShader = `uniform sampler2D coverageImage;
+uniform vec4 maskBounds;
+uniform float maskDefault;
+uniform float maskDensity;
+float maskFactor() {
+  if (maskDensity == 0.0) return 1.0;
+  vec2 offset = (gl_FragCoord.xy - maskBounds.xy) * vec2(1.0, -1.0);
+  float value = maskDefault;
+  if (all(greaterThanEqual(offset, vec2(0.0))) && all(lessThan(offset, maskBounds.zw)))
+    value = texture(coverageImage, offset / maskBounds.zw).r;
+  return mix(1.0, value, maskDensity);
+}`;
 const fragment = `#version 300 es
 precision highp float;
 uniform sampler2D image;
 uniform float opacity;
 in vec2 uv;
 out vec4 color;
+${maskShader}
 vec3 linearColor(vec3 c) {
   return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
 }
 void main() {
   vec4 pixel = texture(image, uv);
-  float alpha = pixel.a * opacity;
+  float alpha = pixel.a * opacity * maskFactor();
   color = vec4(linearColor(pixel.rgb) * alpha, alpha);
 }`;
 const outputVertex = `#version 300 es
@@ -145,7 +201,8 @@ uniform sampler2D image;
 uniform float opacity;
 in vec2 uv;
 out vec4 color;
-void main() { color = texture(image, uv) * opacity; }`;
+${maskShader}
+void main() { color = texture(image, uv) * (opacity * maskFactor()); }`;
 const outputFragment = `#version 300 es
 precision highp float;
 uniform sampler2D image;
@@ -302,7 +359,89 @@ export class SceneRenderer {
       throw error;
     }
   }
-  draw(model: ProjectModel, sources: ScenePixels, zoom = 1): ViewTransform {
+  private bindMask(
+    node: DrawItem | LayerGroup,
+    program: WebGLProgram,
+    masks: MaskPixels | undefined,
+    view: ViewTransform,
+    used: Set<string>,
+  ): boolean {
+    const gl = this.gl,
+      mask = activeMask(node);
+    gl.uniform1f(
+      gl.getUniformLocation(program, "maskDensity"),
+      mask?.density ?? 0,
+    );
+    gl.uniform1i(
+      gl.getUniformLocation(program, "coverageImage"),
+      mask?.coverage ? 1 : 0,
+    );
+    if (!mask) return true;
+    const [left, top] = maskOrigin(node, mask);
+    gl.uniform4f(
+      gl.getUniformLocation(program, "maskBounds"),
+      view.x + left * view.scale,
+      view.height - view.y - top * view.scale,
+      mask.width * view.scale,
+      mask.height * view.scale,
+    );
+    gl.uniform1f(
+      gl.getUniformLocation(program, "maskDefault"),
+      mask.defaultColor / 255,
+    );
+    if (!mask.coverage) return true;
+    const { digest } = mask.coverage.hash,
+      data = masks?.get(digest);
+    if (!data || data.length !== mask.width * mask.height) return false;
+    if (mask.width > this.maxTextureSize || mask.height > this.maxTextureSize)
+      throw new Error(
+        `图层“${node.name}”的遮罩尺寸超过当前设备的纹理边长上限 ${this.maxTextureSize}`,
+      );
+    const key = ["mask", digest, mask.width, mask.height].join(":");
+    used.add(key);
+    gl.activeTexture(gl.TEXTURE1);
+    try {
+      const cached = this.textures.get(key);
+      if (cached) this.sampling(cached);
+      else {
+        const texture = gl.createTexture();
+        if (!texture) throw new Error("遮罩纹理创建失败");
+        const alignment = gl.getParameter(gl.UNPACK_ALIGNMENT) as number;
+        try {
+          this.sampling(texture);
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+          gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.R8,
+            mask.width,
+            mask.height,
+            0,
+            gl.RED,
+            gl.UNSIGNED_BYTE,
+            data,
+          );
+          if (gl.getError() !== gl.NO_ERROR)
+            throw new Error(`图层“${node.name}”的遮罩纹理上传失败，请重试。`);
+          this.textures.set(key, texture);
+        } catch (error) {
+          gl.deleteTexture(texture);
+          throw error;
+        } finally {
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment);
+        }
+      }
+    } finally {
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    return true;
+  }
+  draw(
+    model: ProjectModel,
+    sources: ScenePixels,
+    zoom = 1,
+    masks?: MaskPixels,
+  ): ViewTransform {
     const gl = this.gl,
       canvas = this.canvas;
     const ratio = Math.min(globalThis.devicePixelRatio || 1, 2);
@@ -353,7 +492,8 @@ export class SceneRenderer {
     gl.uniform2f(gl.getUniformLocation(this.layers, "viewport"), width, height);
     const drawLayer = (item: DrawItem) => {
       const source = sources.get(item.assetId);
-      if (!source) return;
+      if (!source || !this.bindMask(item, this.layers, masks, transform, used))
+        return;
       if (
         source.asset.width > this.maxTextureSize ||
         source.asset.height > this.maxTextureSize
@@ -437,7 +577,8 @@ export class SceneRenderer {
       for (const node of nodes) {
         if (!node.visible || !node.opacity) continue;
         if (!("children" in node)) drawLayer(node);
-        else if (node.opacity === 1) drawNodes(node.children, parent, level);
+        else if (node.opacity === 1 && !activeMask(node))
+          drawNodes(node.children, parent, level);
         else {
           const child = this.groupTarget(level);
           gl.bindFramebuffer(gl.FRAMEBUFFER, child.framebuffer);
@@ -450,7 +591,8 @@ export class SceneRenderer {
             gl.getUniformLocation(this.groupProgram, "opacity"),
             node.opacity,
           );
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          if (this.bindMask(node, this.groupProgram, masks, transform, used))
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
           this.bind(this.layers);
         }
       }

@@ -7,7 +7,7 @@ import {
   maxImagePixels,
   maxSourceBytes,
 } from "@riloom/contracts";
-import type { LayeredPsd } from "@riloom/application";
+import type { LayeredPsd, PsdPixelMask } from "@riloom/application";
 
 const maxLayerNameLength = drawItemSchema.properties.name.maxLength;
 
@@ -132,7 +132,7 @@ function channelBytes(
   }
   let data: Uint8Array = bytes;
   if (channel.compression === 2 || channel.compression === 3) {
-    const stream = inflatePart(bytes, size);
+    const stream = inflatePart(bytes, Math.max(1, size));
     if (
       stream.consumed !== bytes.length &&
       !(
@@ -174,6 +174,7 @@ function rgba(
   try {
     for (const channel of layer.rawData?.channels ?? []) {
       const id = channel.id;
+      if (id === -2) continue;
       if (id < -1 || id > 2) unsupported("PSD 图层“" + name + "”含额外通道");
       if (seen.has(id)) invalid("重复的像素通道");
       seen.add(id);
@@ -188,6 +189,53 @@ function rgba(
     invalid("PSD 图层“" + name + "”的像素数据损坏");
   }
   return out;
+}
+
+function readPixelMask(
+  layer: Layer,
+  name: string,
+  countPixels: (width: number, height: number, name: string) => void,
+): PsdPixelMask | undefined {
+  const metadata = layer.mask;
+  const channels = layer.rawData?.channels.filter((c) => c.id === -2) ?? [];
+  if (!metadata && !channels.length) return undefined;
+  const damaged = () => invalid("PSD 图层“" + name + "”的像素遮罩数据损坏");
+  if (!metadata || channels.length > 1) return damaged();
+  const left = metadata.left ?? 0,
+    top = metadata.top ?? 0;
+  const width = (metadata.right ?? 0) - left,
+    height = (metadata.bottom ?? 0) - top;
+  if (
+    width < 0 ||
+    height < 0 ||
+    (metadata.defaultColor !== 0 && metadata.defaultColor !== 255)
+  )
+    return damaged();
+  countPixels(width, height, name);
+  const channel = channels[0];
+  if (width && height && !channel?.data?.length) return damaged();
+  let coverage: Uint8Array | undefined;
+  if (channel?.data?.length) {
+    try {
+      const bytes = channelBytes(channel, width, height);
+      if (bytes.length) coverage = bytes;
+    } catch {
+      return damaged();
+    }
+  }
+  // PSD rectangles are in document coordinates. Linked drawings keep a local offset.
+  const linked = !metadata.positionRelativeToLayer;
+  return {
+    left: left - (linked && !layer.children ? (layer.left ?? 0) : 0),
+    top: top - (linked && !layer.children ? (layer.top ?? 0) : 0),
+    width,
+    height,
+    defaultColor: metadata.defaultColor,
+    linked,
+    disabled: !!metadata.disabled,
+    density: metadata.userMaskDensity ?? 1,
+    ...(coverage ? { coverage } : {}),
+  };
 }
 
 export function decodePsd(input: Uint8Array): LayeredPsd {
@@ -230,6 +278,11 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
   if (!psd.children?.length) unsupported("此 PSD 没有可导入的分层记录");
   const nodes: LayeredPsd["nodes"] = [];
   let totalPixels = 0;
+  function countPixels(width: number, height: number, name: string) {
+    totalPixels += width * height;
+    if (width > 32768 || height > 32768 || totalPixels > maxImagePixels)
+      invalid("PSD 图层“" + name + "”超过累计 800 万像素上限");
+  }
   function visit(layers: Layer[], parent: number | null, parentDepth: number) {
     for (const [order, layer] of layers.entries()) {
       const name =
@@ -268,13 +321,21 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
       )
         reject("不支持混合模式 " + blend);
       if (
-        layer.mask ||
+        layer.mask?.fromVectorData ||
         layer.realMask ||
+        layer.rawData?.channels.some((c) => c.id === -3) ||
         layer.vectorMask ||
         layer.filterMask ||
         layer.clipping
       )
-        reject("使用遮罩或剪贴");
+        reject("使用尚未支持的矢量、复合遮罩或剪贴");
+      if (
+        (layer.mask?.userMaskFeather ?? 0) !== 0 ||
+        (layer.mask?.vectorMaskFeather ?? 0) !== 0 ||
+        (layer.mask?.vectorMaskDensity !== undefined &&
+          layer.mask.vectorMaskDensity !== 1)
+      )
+        reject("使用尚未支持的遮罩羽化或矢量参数");
       if (
         layer.effects ||
         layer.text ||
@@ -302,11 +363,13 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
         ].some((r) => r.join(",") !== "0,0,255,255")
       )
         reject("使用自定义混合范围");
+      const mask = readPixelMask(layer, name, countPixels);
       if (layer.children) {
         if (parentDepth >= maxGroupDepth) invalid("PSD 分组嵌套超过工程上限");
         const index = nodes.length;
         nodes.push({
           ...props,
+          ...(mask ? { mask } : {}),
           kind: "group",
           compositeMode: blend === "pass through" ? "pass-through" : "isolated",
         });
@@ -317,11 +380,10 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
         const width = (layer.right ?? 0) - left,
           height = (layer.bottom ?? 0) - top;
         if (width <= 0 || height <= 0) reject("没有可编辑的像素画框");
-        totalPixels += width * height;
-        if (width > 32768 || height > 32768 || totalPixels > maxImagePixels)
-          invalid("PSD 图层“" + name + "”超过累计 800 万像素上限");
+        countPixels(width, height, name);
         nodes.push({
           ...props,
+          ...(mask ? { mask } : {}),
           kind: "raster",
           left,
           top,

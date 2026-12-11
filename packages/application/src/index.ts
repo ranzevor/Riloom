@@ -421,6 +421,7 @@ export class Application {
         throw new RiloomError("REVISION_CONFLICT", "草稿基线与工程记录不符");
       verifyArtwork(
         tx,
+        base,
         fields.changes,
         old?.changes ?? [],
         imported,

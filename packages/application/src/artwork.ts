@@ -6,11 +6,12 @@ import {
   type DrawItem,
   type LayerGroup,
   type ProjectModel,
+  type PixelMask,
   type BlobRef,
 } from "@riloom/contracts";
 import { canonicalJson, changeBlobs } from "@riloom/core";
 import { decodePng } from "@riloom/image";
-import type { ProjectTransaction, PsdDecoder } from "./ports.js";
+import type { ProjectTransaction, PsdDecoder, PsdPixelMask } from "./ports.js";
 
 export function importArtwork(
   tx: ProjectTransaction,
@@ -22,7 +23,6 @@ export function importArtwork(
   decodePsd: PsdDecoder,
 ) {
   const changes: Change[] = [];
-  const psd = format === "psd";
   if (!name.trim()) throw new RiloomError("INVALID_INPUT", "素材名称不能为空");
   const rootOrder = [
     ...(model.drawItems ?? []),
@@ -40,18 +40,21 @@ export function importArtwork(
         "导入后的草稿超过 256 项修改，请先应用当前草稿或拆分素材",
       );
   }
-  const target = psd
-    ? "1.2.0"
-    : model.formatVersion === "1.0.0"
-      ? "1.1.0"
-      : model.formatVersion;
+  const doc = format === "psd" ? decodePsd(source) : undefined;
+  const neededFormat = doc
+    ? doc.nodes.some((n) => n.mask)
+      ? "1.3.0"
+      : "1.2.0"
+    : "1.1.0";
+  const target =
+    model.formatVersion < neededFormat ? neededFormat : model.formatVersion;
   if (target !== model.formatVersion)
     changes.push({
       type: "setFormat",
       before: model.formatVersion,
       after: target,
     });
-  if (!psd) {
+  if (!doc) {
     requireCapacity(2);
     const image = decodePng(source);
     const asset: Asset = {
@@ -82,7 +85,6 @@ export function importArtwork(
     );
     return { changes, result: { asset, drawing, analysis: image.analysis } };
   }
-  const doc = decodePsd(source);
   requireCapacity(
     doc.nodes.reduce(
       (count, node) => count + (node.kind === "group" ? 1 : 2),
@@ -108,6 +110,7 @@ export function importArtwork(
   for (const [index, node] of doc.nodes.entries()) {
     const parentId = node.parent === null ? root.id : parents.get(node.parent)!;
     const common = {
+      ...(node.mask ? { mask: storeMask(tx, node.mask, original, index) } : {}),
       id: randomUUID(),
       name: node.name,
       parentId,
@@ -157,11 +160,52 @@ export function importArtwork(
   };
 }
 
-function descriptor(change: Change): Asset | LayerGroup["document"] {
-  if (change.type === "addAsset") return change.after;
-  if (change.type === "addGroup" || change.type === "updateGroup")
-    return change.after.document;
-  return undefined;
+type Artwork = Asset | NonNullable<LayerGroup["document"]> | PixelMask;
+function sourceKey(value: Artwork): string {
+  if ("psdLayer" in value && !("pixels" in value)) {
+    const { source, psdLayer, width, height, defaultColor, coverage } = value;
+    return canonicalJson({
+      source,
+      psdLayer,
+      width,
+      height,
+      defaultColor,
+      coverage: coverage ?? null,
+    });
+  }
+  return canonicalJson(value);
+}
+function descriptors(change: Change): Artwork[] {
+  if (change.type === "addAsset") return [change.after];
+  const values: Artwork[] = [];
+  if (
+    (change.type === "addGroup" || change.type === "updateGroup") &&
+    change.after.document
+  )
+    values.push(change.after.document);
+  if (
+    (change.type === "addGroup" ||
+      change.type === "updateGroup" ||
+      change.type === "addDrawItem" ||
+      change.type === "updateDrawItem") &&
+    change.after.mask
+  )
+    values.push(change.after.mask);
+  return values;
+}
+function storeMask(
+  tx: ProjectTransaction,
+  mask: PsdPixelMask,
+  source: BlobRef,
+  psdLayer: number,
+): PixelMask {
+  const { coverage, ...placement } = mask;
+  return {
+    ...placement,
+    source,
+    psdLayer,
+    ...(coverage ? { coverage: tx.putBlob(coverage) } : {}),
+  };
 }
 function verifyPixels(
   asset: Asset,
@@ -185,29 +229,33 @@ function verifyPixels(
 }
 export function verifyArtwork(
   tx: ProjectTransaction,
+  base: ProjectModel,
   changes: Change[],
   oldChanges: Change[],
   imported: Change[],
   decodePsd: PsdDecoder,
 ) {
   const known = new Set<string>();
-  for (const change of [...oldChanges, ...imported]) {
-    const value = descriptor(change);
-    if (value) known.add(canonicalJson(value));
+  for (const node of [...(base.drawItems ?? []), ...(base.groups ?? [])])
+    if (node.mask) known.add(sourceKey(node.mask));
+  for (const change of [...oldChanges, ...imported])
+    for (const value of descriptors(change)) known.add(sourceKey(value));
+  const unchecked = new Map<string, Artwork>();
+  const references: BlobRef[] = [];
+  for (const change of changes) {
+    const values = descriptors(change);
+    let needsBlobs = values.length === 0;
+    for (const value of values) {
+      const key = sourceKey(value);
+      if (known.has(key)) continue;
+      unchecked.set(key, value);
+      needsBlobs = true;
+    }
+    if (needsBlobs) references.push(...changeBlobs([change]));
   }
-  const verify = changes.filter((change) => {
-    const value = descriptor(change);
-    return !value || !known.has(canonicalJson(value));
-  });
-  tx.requireBlobs(changeBlobs(verify));
-  type Document = NonNullable<LayerGroup["document"]>;
-  const documents = new Map<
-    string,
-    { source: BlobRef; entries: (Asset | Document)[] }
-  >();
-  for (const change of verify) {
-    const value = descriptor(change);
-    if (!value) continue;
+  tx.requireBlobs(references);
+  const documents = new Map<string, { source: BlobRef; entries: Artwork[] }>();
+  for (const value of unchecked.values()) {
     if ("pixels" in value && value.psdLayer === undefined) {
       const image = decodePng(tx.readBlob(value.source));
       verifyPixels(
@@ -219,8 +267,8 @@ export function verifyArtwork(
         image.pixels,
       );
     } else {
-      const key = value.source.hash.digest,
-        batch = documents.get(key) ?? { source: value.source, entries: [] };
+      const key = value.source.hash.digest;
+      const batch = documents.get(key) ?? { source: value.source, entries: [] };
       batch.entries.push(value);
       documents.set(key, batch);
     }
@@ -240,6 +288,22 @@ export function verifyArtwork(
           "assumed-srgb",
           node.pixels,
         );
+      } else if ("psdLayer" in value) {
+        const mask = doc.nodes[value.psdLayer]?.mask;
+        if (
+          !mask ||
+          value.width !== mask.width ||
+          value.height !== mask.height ||
+          value.defaultColor !== mask.defaultColor ||
+          value.coverage?.hash.digest !==
+            (mask.coverage &&
+              createHash("sha256").update(mask.coverage).digest("hex"))
+        )
+          throw new RiloomError(
+            "INVALID_INPUT",
+            "遮罩覆盖数据与原始 PSD 不一致",
+            { psdLayer: value.psdLayer },
+          );
       } else if (value.width !== doc.width || value.height !== doc.height)
         throw new RiloomError("INVALID_INPUT", "PSD 原始画框尺寸不符");
     }

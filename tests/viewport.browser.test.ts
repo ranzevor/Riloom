@@ -650,3 +650,126 @@ it("imports a layered PSD in Studio, toggles one layer and reopens the saved hie
     .poll(async () => (await lamp())[3])
     .toBeCloseTo((0.5 * 128) / 255, 2);
 });
+
+it("renders nested PSD masks once, retries a missing plane and restores the saved mask state", async () => {
+  const { page, projectId, client } = await setup();
+  await page.addInitScript(() => {
+    const draw = WebGL2RenderingContext.prototype.drawArrays;
+    WebGL2RenderingContext.prototype.drawArrays = function (
+      mode,
+      first,
+      count,
+    ) {
+      draw.call(this, mode, first, count);
+      if (this.getParameter(this.FRAMEBUFFER_BINDING) !== null) return;
+      const w = this.drawingBufferWidth,
+        h = this.drawingBufferHeight,
+        scale = Math.min(w, h) / 256;
+      const pixel = new Uint8Array(4);
+      this.readPixels(
+        Math.floor((w - 256 * scale) / 2 + 20.5 * scale),
+        h - 1 - Math.floor((h - 256 * scale) / 2 + 12.5 * scale),
+        1,
+        1,
+        this.RGBA,
+        this.UNSIGNED_BYTE,
+        pixel,
+      );
+      Reflect.set(window, "maskedWindowOutput", Array.from(pixel));
+    };
+  });
+  await openProject(page);
+  let leafReads = 0;
+  await page.route("**/api/v1/commands", async (route) => {
+    const command = route.request().postDataJSON();
+    if (
+      command.command === "riloom.asset.read" &&
+      command.arguments.blob.bytes === 31 * 20 &&
+      ++leafReads === 1
+    ) {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { code: "RESOURCE_BUSY", message: "遮罩读取稍后重试" },
+        }),
+      });
+    } else await route.continue();
+  });
+  await page
+    .getByLabel("PSD 或 PNG 文件", { exact: true })
+    .setInputFiles(path.resolve("tests/fixtures/masked-window.psd"));
+  const checkPixel = async (
+    x: number,
+    y: number,
+    alpha: number,
+    blue: number,
+  ) => {
+    const expected = [(1 - blue) * alpha, 0, blue * alpha, alpha];
+    await expect
+      .poll(() => samplePixel(page, x + 0.5, y + 0.5))
+      .toEqual(expected.map((v) => expect.closeTo(v, 2)));
+  };
+  const retry = page.getByRole("button", { name: "重新加载素材" });
+  await retry.waitFor();
+  const topAlpha = (128 * 192) / 255 ** 2,
+    partialBlue = (128 * 128) / 255 ** 2;
+  await checkPixel(20, 12, topAlpha, 0);
+  await retry.click();
+  await checkPixel(20, 12, topAlpha, partialBlue);
+  expect(leafReads).toBe(2);
+  const output = await page.evaluate(
+    () => Reflect.get(window, "maskedWindowOutput") as number[],
+  );
+  for (const [i, v] of [85, 0, 52, 96].entries())
+    expect(Math.abs(output[i]! - v)).toBeLessThanOrEqual(1);
+  await checkPixel(35, 22, (64 * 128 * 192) / 255 ** 3, 128 / 255);
+  await checkPixel(46, 22, (128 * 192) / 255 ** 2, 128 / 255);
+  await checkPixel(47, 22, (128 * 192) / 255 ** 2, 0);
+  await checkPixel(10, 32, 0, 0);
+  await checkPixel(53, 12, 0, 0);
+  const canvas = page.getByLabel("模型画布");
+  const pick = async (x: number, y: number, name: string) => {
+    const bounds = (await canvas.boundingBox())!,
+      scale = Math.min(bounds.width, bounds.height) / 256;
+    await canvas.click({
+      position: {
+        x: bounds.width / 2 + (x + 0.5 - 128) * scale,
+        y: bounds.height / 2 + (y + 0.5 - 128) * scale,
+      },
+    });
+    await expect
+      .poll(() => page.locator(".layer-row .selected").textContent())
+      .toBe(name);
+  };
+  await pick(47, 22, "底色");
+  await pick(20, 12, "蓝光");
+  const leaf = page.getByRole("checkbox", { name: "蓝光的像素遮罩" });
+  await leaf.uncheck();
+  await checkPixel(20, 12, topAlpha, 128 / 255);
+  await leaf.check();
+  await checkPixel(20, 12, topAlpha, partialBlue);
+  const outer = page.getByRole("checkbox", { name: "外窗的像素遮罩" });
+  await outer.uncheck();
+  await checkPixel(53, 12, 192 / 255, 0);
+  await page.getByRole("button", { name: "应用草稿", exact: true }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  await page.reload();
+  await outer.waitFor();
+  expect(await outer.isChecked()).toBe(false);
+  await checkPixel(53, 12, 192 / 255, 0);
+  const model = (
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState
+  ).model;
+  expect(model.formatVersion).toBe("1.3.0");
+  expect(model.groups!.find((g) => g.name === "外窗")!.mask?.disabled).toBe(
+    true,
+  );
+  await outer.check();
+  await checkPixel(53, 12, 0, 0);
+  await checkPixel(20, 12, topAlpha, partialBlue);
+});
