@@ -219,6 +219,9 @@ importers:
       "@types/pngjs":
         specifier: 6.0.5
         version: 6.0.5
+      ag-psd:
+        specifier: 34.2.5
+        version: 34.2.5
       eslint:
         specifier: 10.15.0
         version: 10.15.0

@@ -1,10 +1,17 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import { Editor, type Execute } from "../apps/studio/src/editor.js";
 import {
   RiloomError,
+  type Draft,
   type Parameter,
 } from "../packages/contracts/dist/index.js";
-import { fixture, parameter } from "./helpers.js";
+import { applyChanges } from "../packages/core/dist/index.js";
+import { fixture, parameter, request, success } from "./helpers.js";
+
+const paperBoat = readFileSync(
+  new URL("./fixtures/paper-boat.psd", import.meta.url),
+).toString("base64");
 
 function memoryStorage() {
   const values = new Map<string, string>();
@@ -37,7 +44,159 @@ function setup(execute?: (base: Execute) => Execute) {
   editors.push(editor);
   return { f, editor, storage, base };
 }
+async function savedBoatReorder() {
+  const { f, editor } = setup();
+  const { projectId } = f.create();
+  await editor.open(projectId);
+  await editor.importArtwork("纸舟", paperBoat, "psd");
+  await editor.apply();
+  const base = f.project(projectId).model;
+  const sail = base.drawItems!.find((item) => item.name === "船帆")!;
+  const lamp = base.groups!.find((group) => group.name === "船灯")!;
+  editor.moveDrawing(sail.id, 1);
+  await editor.save();
+  return { f, editor, projectId, sail, lamp };
+}
 describe("Studio editing", () => {
+  it("resumes, saves and applies a PSD draft whose drawings are all at the root", async () => {
+    const { f, editor } = setup();
+    const { projectId } = f.create();
+    const imported = success(
+      f.execute(
+        request(
+          "riloom.asset.importPsd",
+          { name: "纸舟", psdBase64: paperBoat },
+          { projectId, expectedDraftVersion: 0 },
+        ),
+      ),
+    ).result.draft as Draft;
+    const changes = imported.changes
+      .filter((change) => change.type !== "addGroup")
+      .map((change) => {
+        if (change.type !== "addDrawItem") return change;
+        const after = { ...change.after };
+        delete after.parentId;
+        return { ...change, after };
+      });
+    const saved = success(
+      f.save(
+        projectId,
+        changes,
+        { expectedDraftVersion: imported.draftVersion },
+        {
+          draftId: imported.draftId,
+          editorId: imported.editorId,
+          editGeneration: imported.editGeneration + 1,
+        },
+      ),
+    ).result.draft as Draft;
+    await editor.open(projectId, saved.draftId);
+    const drawing = editor.getSnapshot().drawItems[0]!;
+    editor.updateDrawing(drawing.id, { visible: !drawing.visible });
+    await editor.save();
+    expect(editor.getSnapshot().error).toBeNull();
+    await editor.apply();
+    const model = f.project(projectId).model;
+    expect(model.formatVersion).toBe("1.2.0");
+    expect(model.groups).toEqual([]);
+    expect(
+      model.assets?.filter((asset) => asset.psdLayer !== undefined),
+    ).toHaveLength(5);
+    expect(model.drawItems?.every((item) => item.parentId === undefined)).toBe(
+      true,
+    );
+    expect(
+      model.drawItems?.find((item) => item.id === drawing.id)?.visible,
+    ).toBe(!drawing.visible);
+  });
+
+  it("retains a format-only draft when the saved model has no groups or artwork", async () => {
+    const { f, editor } = setup();
+    const { projectId } = f.create();
+    const changedFormat = {
+      type: "setFormat",
+      before: "1.1.0",
+      after: "1.2.0",
+    } as const;
+    const draft = success(f.save(projectId, [changedFormat])).result
+      .draft as Draft;
+    await editor.open(projectId, draft.draftId);
+    expect(editor.changes()).toEqual([changedFormat]);
+    await editor.apply();
+    expect(f.project(projectId).model).toMatchObject({
+      formatVersion: "1.2.0",
+      groups: [],
+    });
+  });
+
+  it.each([false, true])(
+    "preserves a concurrent group visibility change when rebasing a reorder (order already applied: %s)",
+    async (alreadyMoved) => {
+      const { f, editor, projectId, sail, lamp } = await savedBoatReorder();
+      f.apply(projectId, [
+        {
+          type: "updateGroup",
+          before: lamp,
+          after: {
+            ...lamp,
+            visible: false,
+            drawOrder: alreadyMoved ? sail.drawOrder : lamp.drawOrder,
+          },
+        },
+      ]);
+      await editor.refreshCurrent();
+      await editor.rebase();
+      expect(editor.getSnapshot().error).toBeNull();
+      await editor.apply();
+      const model = f.project(projectId).model;
+      expect(model.groups!.find((group) => group.id === lamp.id)).toMatchObject(
+        {
+          drawOrder: sail.drawOrder,
+          visible: false,
+        },
+      );
+      expect(
+        model.drawItems!.find((item) => item.id === sail.id)?.drawOrder,
+      ).toBe(lamp.drawOrder);
+    },
+  );
+
+  it("keeps the local draft when the same group was moved to a different order", async () => {
+    const { f, editor, projectId, lamp } = await savedBoatReorder();
+    const local = editor.changes();
+    const remote = { ...lamp, drawOrder: lamp.drawOrder + 1 };
+    f.apply(projectId, [{ type: "updateGroup", before: lamp, after: remote }]);
+    await editor.refreshCurrent();
+    await editor.rebase();
+    expect(editor.getSnapshot().error).toContain("同一字段");
+    expect(editor.changes()).toEqual(local);
+    expect(
+      f.project(projectId).model.groups!.find((group) => group.id === lamp.id),
+    ).toEqual(remote);
+  });
+
+  it("replays artwork removals before a saved format downgrade", async () => {
+    const { f, editor } = setup();
+    const { projectId } = f.create();
+    const base = f.project(projectId).model;
+    await editor.open(projectId);
+    await editor.importArtwork("纸舟", paperBoat, "psd");
+    const { inverse } = applyChanges(base, editor.changes());
+    await editor.apply();
+    const draft = success(f.save(projectId, inverse)).result.draft as Draft;
+    await editor.open(projectId, draft.draftId);
+    const external = parameter("other-editor");
+    f.apply(projectId, [{ type: "addParameter", after: external }]);
+    await editor.refreshCurrent();
+    await editor.rebase();
+    expect(editor.getSnapshot().error).toBeNull();
+    await editor.apply();
+    expect(f.project(projectId).model).toEqual({
+      ...base,
+      parameters: [external],
+    });
+  });
+
   it("creates, saves a parameter, applies and restores after reopening", async () => {
     const { editor, f, storage, base } = setup();
     await editor.create("工作台工程", "studio.riloom");

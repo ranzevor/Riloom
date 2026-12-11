@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from "vitest";
+import { writePsdBuffer, type Layer } from "ag-psd";
 import { Editor } from "../apps/studio/src/editor.js";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -93,7 +94,7 @@ afterEach(() => test?.dispose());
 function setup() {
   test = fixture();
   const projectId = test.create().projectId;
-  const input = (bytes = boat) =>
+  const input = (bytes: Buffer = boat) =>
     request(
       "riloom.asset.importPsd",
       { name: "航行", psdBase64: bytes.toString("base64") },
@@ -482,4 +483,113 @@ it("preserves an empty-group deletion when Studio resumes a saved PSD draft", as
   } finally {
     editor.dispose();
   }
+});
+
+function whiteImage(alpha: number[]) {
+  return {
+    width: 2,
+    height: 2,
+    data: Uint8ClampedArray.from(alpha.flatMap((a) => [255, 255, 255, a])),
+  };
+}
+
+it("rejects a fourth spot-ink channel and preserves ordinary merged transparency", () => {
+  const { projectId, input, read } = setup();
+  const paper = whiteImage([255, 255, 255, 255]);
+  const spot = writePsdBuffer({
+    width: 2,
+    height: 2,
+    imageData: paper,
+    children: [{ name: "纸", imageData: paper }],
+    imageResources: {
+      alphaChannelNames: ["Spot ink"],
+      alphaChannelDisplayInfo: [
+        { kind: "spot", color: { r: 255, g: 0, b: 0 }, opacity: 1 },
+      ],
+    },
+  });
+  // The writer emits an RGB preview. Add the fourth plane described by DisplayInfo.
+  let preview = 26;
+  for (let i = 0; i < 3; i++) preview += 4 + spot.readUInt32BE(preview);
+  const layers = Buffer.from(spot.subarray(0, preview));
+  layers.writeUInt16BE(4, 12);
+  const withSpot = Buffer.concat([
+    layers,
+    Buffer.alloc(2),
+    Buffer.alloc(12, 255),
+    Buffer.from([0, 255, 0, 255]),
+  ]);
+  for (const file of [withSpot, layers])
+    expect(test.execute(input(file))).toMatchObject({
+      status: "failed",
+      error: {
+        code: "UNSUPPORTED_FEATURE",
+        message: expect.stringContaining("专色"),
+      },
+    });
+  test.store.openProject(projectId).read((tx) => {
+    expect(tx.drafts()).toHaveLength(0);
+    expect(tx.blobs()).toHaveLength(0);
+  });
+
+  const image = whiteImage([0, 128, 255, 255]);
+  const transparent = writePsdBuffer(
+    {
+      width: 2,
+      height: 2,
+      imageData: image,
+      children: [{ name: "透明度", imageData: image }],
+    },
+    { noBackground: true },
+  );
+  expect(transparent.readUInt16BE(12)).toBe(4);
+  const { assets } = success(test.execute(input(transparent))).result;
+  const pixels = read((assets as Asset[])[0]!.pixels);
+  expect([...pixels.filter((_, index) => index % 4 === 3)]).toEqual([
+    0, 128, 255, 255,
+  ]);
+});
+
+it.each(["empty", "raster"] as const)(
+  "accepts 32 project groups (%s leaf) and rejects a 33rd group",
+  (leaf) => {
+    const { input } = setup();
+    let children: Layer[] =
+      leaf === "empty"
+        ? []
+        : [{ name: "像素", imageData: whiteImage([255, 255, 255, 255]) }];
+    for (let i = 0; i < 31; i++) children = [{ name: "组 " + i, children }];
+    const makeFile = (layers: Layer[]) =>
+      writePsdBuffer({ width: 2, height: 2, children: layers });
+    const result = success(test.execute(input(makeFile(children)))).result;
+    const groups = result.groups as LayerGroup[];
+    expect(groups).toHaveLength(32);
+    for (let i = 1; i < groups.length; i++)
+      expect(groups[i]!.parentId).toBe(groups[i - 1]!.id);
+    if (leaf === "raster")
+      expect(result.drawings).toMatchObject([{ parentId: groups.at(-1)!.id }]);
+    else expect(result.drawings).toEqual([]);
+    expect(
+      test.execute(input(makeFile([{ name: "超限", children }]))),
+    ).toMatchObject({
+      status: "failed",
+      error: {
+        code: "INVALID_INPUT",
+        message: expect.stringContaining("嵌套"),
+      },
+    });
+  },
+);
+
+it("counts PSD names in Unicode code points at the project limit", () => {
+  const { input } = setup();
+  const makeFile = (name: string) =>
+    writePsdBuffer({ width: 2, height: 2, children: [{ name, children: [] }] });
+  const name = "部".repeat(119) + "🛶";
+  const result = success(test.execute(input(makeFile(name)))).result;
+  expect((result.groups as LayerGroup[]).at(-1)!.name).toBe(name);
+  expect(test.execute(input(makeFile(name + "舟")))).toMatchObject({
+    status: "failed",
+    error: { code: "INVALID_INPUT", message: expect.stringContaining("120") },
+  });
 });

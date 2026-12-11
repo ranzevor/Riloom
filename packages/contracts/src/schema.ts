@@ -1,6 +1,10 @@
 import type { FromSchema } from "json-schema-to-ts";
 import { maxSourceBytes } from "./artwork-limits.js";
-export { maxSourceBytes, maxImagePixels } from "./artwork-limits.js";
+export {
+  maxSourceBytes,
+  maxImagePixels,
+  maxGroupDepth,
+} from "./artwork-limits.js";
 const maxEncodedArtworkLength = 4 * Math.ceil(maxSourceBytes / 3);
 
 export type Json =

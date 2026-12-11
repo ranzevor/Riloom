@@ -283,11 +283,13 @@ function Workbench({ editor }: { editor: Editor }) {
             <Viewport
               key={state.project.model.projectId}
               model={{
-                ...state.project.model,
-                ...(state.groups.length ||
-                state.project.model.formatVersion === "1.2.0"
-                  ? { formatVersion: "1.2.0" as const, groups: state.groups }
-                  : { formatVersion: "1.1.0" as const }),
+                projectId: state.project.model.projectId,
+                name: state.project.model.name,
+                canvas: state.project.model.canvas,
+                formatVersion: state.formatVersion,
+                ...(state.formatVersion === "1.2.0"
+                  ? { groups: state.groups }
+                  : {}),
                 parameters: state.parameters,
                 assets: state.assets,
                 drawItems: state.drawItems,

@@ -1,7 +1,15 @@
 import { inflateSync } from "node:zlib";
 import { readPsd, type Layer, type LayerRawDataChannel } from "ag-psd";
-import { RiloomError, maxImagePixels, maxSourceBytes } from "@riloom/contracts";
+import {
+  RiloomError,
+  drawItemSchema,
+  maxGroupDepth,
+  maxImagePixels,
+  maxSourceBytes,
+} from "@riloom/contracts";
 import type { LayeredPsd } from "@riloom/application";
+
+const maxLayerNameLength = drawItemSchema.properties.name.maxLength;
 
 function invalid(message: string): never {
   throw new RiloomError("INVALID_INPUT", message);
@@ -192,7 +200,11 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
       skipCompositeImageData: true,
       skipThumbnail: true,
       skipLinkedFilesData: true,
-      imageResourcesWhitelist: ["iccProfile", "pixelAspectRatio"],
+      imageResourcesWhitelist: [
+        "iccProfile",
+        "pixelAspectRatio",
+        "alphaChannelDisplayInfo",
+      ],
       strict: true,
       throwForMissingFeatures: true,
       totalMemoryLimit: 64 * 1024 * 1024,
@@ -209,17 +221,26 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
     unsupported(
       "此 PSD 含嵌入的 ICC 配置，请先转换为 sRGB 并导出不嵌入配置的副本",
     );
+  if (
+    psd.imageResources?.alphaChannelDisplayInfo?.some(
+      (channel) => channel.kind === "spot",
+    )
+  )
+    unsupported("此 PSD 包含尚未支持的专色通道");
   if (!psd.children?.length) unsupported("此 PSD 没有可导入的分层记录");
   const nodes: LayeredPsd["nodes"] = [];
   let totalPixels = 0;
-  function visit(layers: Layer[], parent: number | null, depth: number) {
-    if (depth > 31) invalid("PSD 分组嵌套超过工程上限");
+  function visit(layers: Layer[], parent: number | null, parentDepth: number) {
     for (const [order, layer] of layers.entries()) {
       const name =
         layer.name ||
         (layer.children ? "分组" : "图层") + " " + (nodes.length + 1);
-      if (!name.trim() || name.length > 120)
-        invalid("PSD 图层名称为空或超过 120 个字符");
+      if (
+        !name.trim() ||
+        name.length > 2 * maxLayerNameLength ||
+        [...name].length > maxLayerNameLength
+      )
+        invalid(`PSD 图层名称为空或超过 ${maxLayerNameLength} 个字符`);
       if (nodes.length >= 255) invalid("PSD 图层与分组数量超过工程草稿上限");
       const props = {
         name,
@@ -282,13 +303,14 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
       )
         reject("使用自定义混合范围");
       if (layer.children) {
+        if (parentDepth >= maxGroupDepth) invalid("PSD 分组嵌套超过工程上限");
         const index = nodes.length;
         nodes.push({
           ...props,
           kind: "group",
           compositeMode: blend === "pass through" ? "pass-through" : "isolated",
         });
-        visit(layer.children, index, depth + 1);
+        visit(layer.children, index, parentDepth + 1);
       } else {
         const left = layer.left ?? 0,
           top = layer.top ?? 0;

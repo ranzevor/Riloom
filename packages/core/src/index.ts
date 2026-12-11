@@ -6,6 +6,7 @@ import {
   type Asset,
   type DrawItem,
   type LayerGroup,
+  maxGroupDepth,
   validateGroupShape,
   type BlobRef,
   validateAssetShape,
@@ -124,10 +125,10 @@ export function validateModel(model: ProjectModel): void {
     let parentId = group.parentId;
     while (parentId) {
       const parent = groups.get(parentId);
-      if (!parent || ancestors.has(parentId) || ancestors.size >= 32)
+      if (!parent || ancestors.has(parentId) || ancestors.size >= maxGroupDepth)
         throw new RiloomError(
           "INVALID_INPUT",
-          "分组父级缺失、循环或嵌套超过 32 层",
+          `分组父级缺失、循环或嵌套超过 ${maxGroupDepth} 层`,
         );
       ancestors.add(parentId);
       parentId = parent.parentId;

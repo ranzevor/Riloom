@@ -29,6 +29,7 @@ export interface EditorState {
     changes: number;
   }[];
   project: ProjectState | null;
+  formatVersion: ProjectModel["formatVersion"];
   parameters: Parameter[];
   assets: Asset[];
   groups: LayerGroup[];
@@ -51,6 +52,30 @@ const parameterFields = [
   "default",
   "value",
 ] as const;
+function rebaseGroup(
+  current: LayerGroup,
+  before: LayerGroup,
+  after: LayerGroup,
+): LayerGroup {
+  const merged = { ...current };
+  const fields = Object.keys({ ...before, ...after }) as (keyof LayerGroup)[];
+  for (const key of fields) {
+    const original = canonicalJson(before[key] ?? null);
+    const edited = canonicalJson(after[key] ?? null);
+    if (edited === original) continue;
+    const latest = canonicalJson(current[key] ?? null);
+    if (edited === latest) continue;
+    if (latest !== original)
+      throw new RiloomError("REVISION_CONFLICT", "分组的同一字段已被修改", {
+        groupId: current.id,
+        field: key,
+      });
+    if (after[key] === undefined) delete merged[key];
+    else Object.assign(merged, { [key]: after[key] });
+  }
+  return merged;
+}
+
 export type Execute = (request: CommandRequest) => Promise<Receipt>;
 export class Editor {
   private state: EditorState = {
@@ -60,6 +85,7 @@ export class Editor {
     backupMessage: null,
     recoverableDrafts: [],
     project: null,
+    formatVersion: "1.1.0",
     parameters: [],
     assets: [],
     groups: [],
@@ -276,6 +302,7 @@ export class Editor {
         this.storage.setItem("riloom.draft." + projectId, this.draftId);
         this.publish({
           project,
+          formatVersion: viewModel.formatVersion,
           parameters: structuredClone(parameters),
           assets: structuredClone(viewModel.assets ?? []),
           groups: structuredClone(viewModel.groups ?? []),
@@ -394,14 +421,6 @@ export class Editor {
     }
     const beforeAssets = this.base.assets ?? [],
       beforeDrawings = this.base.drawItems ?? [];
-    if (this.state.groups.length && this.base.formatVersion !== "1.2.0")
-      result.unshift({
-        type: "setFormat",
-        before: this.base.formatVersion,
-        after: "1.2.0",
-      });
-    else if (this.base.formatVersion === "1.0.0" && this.state.assets.length)
-      result.unshift({ type: "setFormat", before: "1.0.0", after: "1.1.0" });
     const oldGroups = new Map(
       this.base.groups?.map((group) => [group.id, group]),
     );
@@ -424,8 +443,15 @@ export class Editor {
     for (const after of this.state.drawItems)
       if (!beforeDrawings.some((item) => item.id === after.id))
         result.push({ type: "addDrawItem", after });
+    for (const before of beforeAssets)
+      if (!this.state.assets.some((asset) => asset.id === before.id))
+        result.push({ type: "removeAsset", before });
     for (const before of oldGroups.values())
       result.push({ type: "removeGroup", before });
+    const before = this.base.formatVersion,
+      after = this.state.formatVersion;
+    if (before < after) result.unshift({ type: "setFormat", before, after });
+    if (before > after) result.push({ type: "setFormat", before, after });
     return result;
   }
   selectDrawing(id: string) {
@@ -555,6 +581,7 @@ export class Editor {
       this.draftVersion = draft.draftVersion;
       this.pendingImport = null;
       this.publish({
+        formatVersion: model.formatVersion,
         parameters: model.parameters,
         assets: model.assets ?? [],
         groups: model.groups ?? [],
@@ -735,6 +762,7 @@ export class Editor {
     );
     this.publish({
       project,
+      formatVersion: project.model.formatVersion,
       parameters: structuredClone(project.model.parameters),
       assets: structuredClone(project.model.assets ?? []),
       groups: structuredClone(project.model.groups ?? []),
@@ -852,7 +880,7 @@ export class Editor {
         }
       }
       let rebased = { ...project.model, parameters };
-      const removedGroups: Change[] = [];
+      const removalsAndDowngrade: Change[] = [];
       for (const change of changes) {
         if (
           change.type === "addParameter" ||
@@ -861,7 +889,10 @@ export class Editor {
         )
           continue;
         if (change.type === "setFormat") {
-          if (rebased.formatVersion < change.after)
+          if (change.after < change.before) {
+            if (rebased.formatVersion !== change.after)
+              removalsAndDowngrade.push(change);
+          } else if (rebased.formatVersion < change.after)
             rebased = applyChanges(rebased, [
               { ...change, before: rebased.formatVersion },
             ]).model;
@@ -869,7 +900,23 @@ export class Editor {
         }
         if (change.type === "removeGroup") {
           if (rebased.groups?.some((group) => group.id === change.before.id))
-            removedGroups.push(change);
+            removalsAndDowngrade.push(change);
+          continue;
+        }
+        if (change.type === "updateGroup") {
+          const current = rebased.groups?.find(
+            (group) => group.id === change.before.id,
+          );
+          if (!current)
+            throw new RiloomError(
+              "REVISION_CONFLICT",
+              "本次编辑的分组已经删除",
+            );
+          const after = rebaseGroup(current, change.before, change.after);
+          if (canonicalJson(current) !== canonicalJson(after))
+            rebased = applyChanges(rebased, [
+              { ...change, before: current, after },
+            ]).model;
           continue;
         }
         if (change.type === "addGroup") {
@@ -930,10 +977,11 @@ export class Editor {
           rebased = applyChanges(rebased, [change]).model;
         }
       }
-      if (removedGroups.length)
-        rebased = applyChanges(rebased, removedGroups).model;
+      if (removalsAndDowngrade.length)
+        rebased = applyChanges(rebased, removalsAndDowngrade).model;
       this.acceptProject(project);
       this.publish({
+        formatVersion: rebased.formatVersion,
         parameters: rebased.parameters,
         assets: rebased.assets ?? [],
         groups: rebased.groups ?? [],

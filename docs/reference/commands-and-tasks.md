@@ -79,7 +79,7 @@ ChangeSet 增加 addAsset、removeAsset、addDrawItem、updateDrawItem 和 remov
 pnpm start -- asset import --workspace ./.local/workspace --project <project-id> --source tests/fixtures/paper-boat.psd
 ```
 
-当前支持方形像素、8 位 RGB、未嵌入色彩配置的分层 PSD。像素层须有正尺寸画框，工作像素采用 sRGB。原文件上限为 16 MiB，画框及累计解码图层各限 800 万像素。根分组、子分组、每个像素层的素材与绘画，以及必要的格式升级，计入草稿已有的 256 项上限。空分组随文档保存。普通分组支持局部透明度，完全不透明的穿透分组可容纳当前支持的普通图层。遮罩、剪贴、其他混合或图层效果会返回对应对象的诊断。嵌入 ICC 配置的输入返回 `UNSUPPORTED_FEATURE`。
+当前支持方形像素、8 位 RGB、未嵌入色彩配置的分层 PSD。像素层须有正尺寸画框，工作像素采用 sRGB。原文件上限为 16 MiB，画框及累计解码图层各限 800 万像素。根分组、子分组、每个像素层的素材与绘画，以及必要的格式升级，计入草稿已有的 256 项上限。空分组随文档保存。普通分组支持局部透明度，完全不透明的穿透分组可容纳当前支持的普通图层。遮罩、剪贴、其他混合或图层效果会返回对应对象的诊断。嵌入 ICC 配置或含专色通道的输入返回 `UNSUPPORTED_FEATURE`。含普通合成透明度的 RGB PSD 可导入。
 
 ### 工程备份命令
 
