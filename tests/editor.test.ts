@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { Editor, type Execute } from "../apps/studio/src/editor.js";
 import {
   RiloomError,
+  type Change,
   type Draft,
   type Parameter,
 } from "../packages/contracts/dist/index.js";
@@ -44,13 +45,17 @@ function setup(execute?: (base: Execute) => Execute) {
   editors.push(editor);
   return { f, editor, storage, base };
 }
-async function savedBoatReorder() {
+async function openPaperBoat() {
   const { f, editor } = setup();
   const { projectId } = f.create();
   await editor.open(projectId);
   await editor.importArtwork("纸舟", paperBoat, "psd");
   await editor.apply();
-  const base = f.project(projectId).model;
+  return { f, editor, projectId, base: f.project(projectId).model };
+}
+
+async function savedBoatReorder() {
+  const { f, editor, projectId, base } = await openPaperBoat();
   const sail = base.drawItems!.find((item) => item.name === "船帆")!;
   const lamp = base.groups!.find((group) => group.name === "船灯")!;
   editor.moveDrawing(sail.id, 1);
@@ -173,6 +178,134 @@ describe("Studio editing", () => {
     expect(
       f.project(projectId).model.groups!.find((group) => group.id === lamp.id),
     ).toEqual(remote);
+  });
+
+  it.each(["removed", "replaced"] as const)(
+    "rebases an asset deletion when the other client already %s the asset",
+    async (operation) => {
+      const { f, editor, projectId, base } = await openPaperBoat();
+      const ripple = base.drawItems!.find((item) => item.name === "水纹")!;
+      const sail = base.drawItems!.find((item) => item.name === "船帆")!;
+      const asset = base.assets!.find((item) => item.id === ripple.assetId)!;
+      f.apply(projectId, [{ type: "removeDrawItem", before: ripple }]);
+      const deletion = { type: "removeAsset", before: asset } as const;
+      const moved = { ...sail, x: sail.x + 10 };
+      const draft = success(
+        f.save(projectId, [
+          deletion,
+          { type: "updateDrawItem", before: sail, after: moved },
+        ]),
+      ).result.draft as Draft;
+      const external = parameter("other-editor");
+      const replacement = { ...asset, name: "新版水纹" };
+      const remote: Change[] = [
+        deletion,
+        { type: "addParameter", after: external },
+      ];
+      if (operation === "replaced")
+        remote.push({ type: "addAsset", after: replacement });
+      f.apply(projectId, remote);
+      await editor.open(projectId, draft.draftId);
+      const savedChanges = editor.changes();
+      await editor.rebase();
+      if (operation === "replaced") {
+        expect(editor.getSnapshot().error).toContain("对象已被修改");
+        expect(editor.changes()).toEqual(savedChanges);
+        expect(f.project(projectId).model.assets).toContainEqual(replacement);
+        expect(f.project(projectId).model.drawItems).toContainEqual(sail);
+      } else {
+        expect(editor.getSnapshot().error).toBeNull();
+        await editor.apply();
+        const model = f.project(projectId).model;
+        expect(model.drawItems).toContainEqual(moved);
+        expect(model.assets!.some((item) => item.id === asset.id)).toBe(false);
+        expect(model.parameters).toContainEqual(external);
+      }
+    },
+  );
+
+  it.each(["valid", "cycle"] as const)(
+    "validates a saved reparent and its new parent together (%s final tree)",
+    async (tree) => {
+      const { f, editor, projectId, base } = await openPaperBoat();
+      const lamp = base.groups!.find((item) => item.name === "船灯")!;
+      const sea = base.groups!.find((item) => item.name === "海面")!;
+      const parent = {
+        ...sea,
+        id: "new-parent",
+        name: "新父组",
+        orderToken: "new-parent-order",
+        parentId: sea.id,
+      };
+      const draft = success(
+        f.save(projectId, [
+          { type: "addGroup", after: parent },
+          {
+            type: "updateGroup",
+            before: lamp,
+            after: { ...lamp, parentId: parent.id },
+          },
+        ]),
+      ).result.draft as Draft;
+      const hidden = { ...lamp, visible: false };
+      const remote: Change[] = [
+        { type: "updateGroup", before: lamp, after: hidden },
+      ];
+      if (tree === "cycle")
+        remote.push({
+          type: "updateGroup",
+          before: sea,
+          after: { ...sea, parentId: lamp.id },
+        });
+      f.apply(projectId, remote);
+      await editor.open(projectId, draft.draftId);
+      const savedChanges = editor.changes();
+      await editor.rebase();
+      if (tree === "cycle") {
+        expect(editor.getSnapshot().error).toContain("循环");
+        expect(editor.changes()).toEqual(savedChanges);
+        expect(f.project(projectId).model.groups).toContainEqual(hidden);
+        expect(
+          f
+            .project(projectId)
+            .model.groups!.some((item) => item.id === parent.id),
+        ).toBe(false);
+      } else {
+        expect(editor.getSnapshot().error).toBeNull();
+        await editor.apply();
+        const model = f.project(projectId).model;
+        expect(model.groups).toContainEqual(parent);
+        expect(model.groups).toContainEqual({ ...hidden, parentId: parent.id });
+      }
+    },
+  );
+
+  it("retains a drawing's replacement asset when the same draft removes its former asset", async () => {
+    const { f, editor, projectId, base } = await openPaperBoat();
+    const sail = base.drawItems!.find((item) => item.name === "船帆")!;
+    const hull = base.drawItems!.find((item) => item.name === "船身")!;
+    const former = base.assets!.find((item) => item.id === sail.assetId)!;
+    const updated = {
+      ...sail,
+      assetId: hull.assetId,
+      orderToken: "replacement-order",
+    };
+    const draft = success(
+      f.save(projectId, [
+        { type: "updateDrawItem", before: sail, after: updated },
+        { type: "removeAsset", before: former },
+      ]),
+    ).result.draft as Draft;
+    f.apply(projectId, [
+      { type: "addParameter", after: parameter("other-editor") },
+    ]);
+    await editor.open(projectId, draft.draftId);
+    await editor.rebase();
+    expect(editor.getSnapshot().error).toBeNull();
+    await editor.apply();
+    const model = f.project(projectId).model;
+    expect(model.drawItems).toContainEqual(updated);
+    expect(model.assets!.some((asset) => asset.id === former.id)).toBe(false);
   });
 
   it("replays artwork removals before a saved format downgrade", async () => {

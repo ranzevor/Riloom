@@ -879,8 +879,8 @@ export class Editor {
           }
         }
       }
-      let rebased = { ...project.model, parameters };
-      const removalsAndDowngrade: Change[] = [];
+      const latest = { ...project.model, parameters };
+      const pending: Change[] = [];
       for (const change of changes) {
         if (
           change.type === "addParameter" ||
@@ -890,21 +890,52 @@ export class Editor {
           continue;
         if (change.type === "setFormat") {
           if (change.after < change.before) {
-            if (rebased.formatVersion !== change.after)
-              removalsAndDowngrade.push(change);
-          } else if (rebased.formatVersion < change.after)
-            rebased = applyChanges(rebased, [
-              { ...change, before: rebased.formatVersion },
-            ]).model;
+            if (latest.formatVersion !== change.after) pending.push(change);
+          } else if (latest.formatVersion < change.after)
+            pending.push({ ...change, before: latest.formatVersion });
           continue;
         }
-        if (change.type === "removeGroup") {
-          if (rebased.groups?.some((group) => group.id === change.before.id))
-            removalsAndDowngrade.push(change);
+        if (
+          change.type === "removeGroup" ||
+          change.type === "removeAsset" ||
+          change.type === "removeDrawItem"
+        ) {
+          const items =
+            change.type === "removeGroup"
+              ? latest.groups
+              : change.type === "removeAsset"
+                ? latest.assets
+                : latest.drawItems;
+          if (items?.some((item) => item.id === change.before.id))
+            pending.push(change);
+          continue;
+        }
+        if (
+          change.type === "addGroup" ||
+          change.type === "addAsset" ||
+          change.type === "addDrawItem"
+        ) {
+          const items =
+            change.type === "addGroup"
+              ? latest.groups
+              : change.type === "addAsset"
+                ? latest.assets
+                : latest.drawItems;
+          const current = items?.find((item) => item.id === change.after.id);
+          if (!current) pending.push(change);
+          else if (canonicalJson(current) !== canonicalJson(change.after))
+            throw new RiloomError(
+              "REVISION_CONFLICT",
+              "导入对象与当前工程冲突",
+              {
+                id: current.id,
+                name: change.after.name,
+              },
+            );
           continue;
         }
         if (change.type === "updateGroup") {
-          const current = rebased.groups?.find(
+          const current = latest.groups?.find(
             (group) => group.id === change.before.id,
           );
           if (!current)
@@ -914,71 +945,38 @@ export class Editor {
             );
           const after = rebaseGroup(current, change.before, change.after);
           if (canonicalJson(current) !== canonicalJson(after))
-            rebased = applyChanges(rebased, [
-              { ...change, before: current, after },
-            ]).model;
+            pending.push({ ...change, before: current, after });
           continue;
         }
-        if (change.type === "addGroup") {
-          const existing = rebased.groups?.find(
-            (group) => group.id === change.after.id,
-          );
-          if (existing) {
-            if (canonicalJson(existing) !== canonicalJson(change.after))
-              throw new RiloomError(
-                "REVISION_CONFLICT",
-                "导入分组与当前工程冲突",
-              );
-            continue;
-          }
+        const current = latest.drawItems?.find(
+          (item) => item.id === change.before.id,
+        );
+        if (!current)
+          throw new RiloomError("REVISION_CONFLICT", "本次编辑的绘画已经删除");
+        const after = { ...current };
+        for (const key of [
+          "name",
+          "assetId",
+          "x",
+          "y",
+          "visible",
+          "opacity",
+          "drawOrder",
+          "orderToken",
+        ] as const)
+          if (change.before[key] !== change.after[key])
+            Object.assign(after, { [key]: change.after[key] });
+        if (change.before.parentId !== change.after.parentId) {
+          if (change.after.parentId === undefined) delete after.parentId;
+          else after.parentId = change.after.parentId;
         }
-        if (change.type === "addAsset") {
-          const existing = rebased.assets?.find(
-            (asset) => asset.id === change.after.id,
-          );
-          if (existing) {
-            if (canonicalJson(existing) !== canonicalJson(change.after))
-              throw new RiloomError(
-                "REVISION_CONFLICT",
-                "导入素材与当前工程冲突",
-              );
-            continue;
-          }
-        }
-        if (change.type === "updateDrawItem") {
-          const current = rebased.drawItems?.find(
-            (item) => item.id === change.before.id,
-          );
-          if (!current)
-            throw new RiloomError(
-              "REVISION_CONFLICT",
-              "本次编辑的绘画已经删除",
-            );
-          const after = { ...current };
-          for (const key of [
-            "name",
-            "x",
-            "y",
-            "visible",
-            "opacity",
-            "drawOrder",
-          ] as const)
-            if (change.before[key] !== change.after[key])
-              Object.assign(after, { [key]: change.after[key] });
-          if (change.before.parentId !== change.after.parentId) {
-            if (change.after.parentId === undefined) delete after.parentId;
-            else after.parentId = change.after.parentId;
-          }
-          if (JSON.stringify(current) !== JSON.stringify(after))
-            rebased = applyChanges(rebased, [
-              { ...change, before: current, after },
-            ]).model;
-        } else {
-          rebased = applyChanges(rebased, [change]).model;
-        }
+        if (canonicalJson(current) !== canonicalJson(after))
+          pending.push({ ...change, before: current, after });
       }
-      if (removalsAndDowngrade.length)
-        rebased = applyChanges(rebased, removalsAndDowngrade).model;
+      // A saved draft may refer to groups or assets that it adds later in the same batch.
+      const rebased = pending.length
+        ? applyChanges(latest, pending).model
+        : latest;
       this.acceptProject(project);
       this.publish({
         formatVersion: rebased.formatVersion,
