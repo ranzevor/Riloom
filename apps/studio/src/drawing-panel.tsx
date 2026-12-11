@@ -1,8 +1,53 @@
 import { useRef } from "react";
-import { orderedDrawItems } from "@riloom/core";
+import { layerTree, type LayerNode } from "@riloom/core";
 import { RiloomError } from "@riloom/contracts";
 import type { Editor, EditorState } from "./editor.js";
 
+function LayerRows({
+  nodes,
+  editor,
+  selected,
+  busy,
+}: {
+  nodes: LayerNode[];
+  editor: Editor;
+  selected: string | null;
+  busy: boolean;
+}) {
+  return [...nodes].reverse().map((node) =>
+    "children" in node ? (
+      <details className="layer-group" key={node.id} open>
+        <summary>{node.name}</summary>
+        <div className="layer-children">
+          <LayerRows
+            nodes={node.children}
+            editor={editor}
+            selected={selected}
+            busy={busy}
+          />
+        </div>
+      </details>
+    ) : (
+      <div className="layer-row" key={node.id}>
+        <button
+          aria-label={(node.visible ? "隐藏 " : "显示 ") + node.name}
+          disabled={busy}
+          onClick={() =>
+            editor.updateDrawing(node.id, { visible: !node.visible })
+          }
+        >
+          {node.visible ? "◉" : "○"}
+        </button>
+        <button
+          className={selected === node.id ? "selected" : ""}
+          onClick={() => editor.selectDrawing(node.id)}
+        >
+          {node.name}
+        </button>
+      </div>
+    ),
+  );
+}
 export function DrawingPanel({
   editor,
   state,
@@ -18,7 +63,8 @@ export function DrawingPanel({
       <div className="panel-heading parameter-heading">
         <h2>图层</h2>
         <button
-          aria-label="导入 PNG"
+          aria-label="导入 PSD 或 PNG"
+          title="导入 PSD 或 PNG"
           disabled={!state.project || busy || editor.importPending}
           onClick={() => input.current?.click()}
         >
@@ -28,28 +74,32 @@ export function DrawingPanel({
       <input
         ref={input}
         type="file"
-        accept=".png,image/png"
-        aria-label="PNG 文件"
+        accept=".psd,.png,image/png,image/vnd.adobe.photoshop"
+        aria-label="PSD 或 PNG 文件"
         className="file-input"
         onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = "";
           if (!file) return;
           if (file.size > 16 * 1024 * 1024) {
-            editor.showError(new Error("PNG 文件须在 16 MiB 以内"));
+            editor.showError(new Error("图像文件须在 16 MiB 以内"));
             return;
           }
-          void editor.importPng(
-            file.name.replace(/\.png$/i, ""),
+          const psd =
+            /\.psd$/i.test(file.name) ||
+            file.type === "image/vnd.adobe.photoshop";
+          void editor.importArtwork(
+            file.name.replace(/\.(?:png|psd)$/i, ""),
             () =>
               new Promise<string>((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onerror = reader.onabort = () =>
-                  reject(new RiloomError("INVALID_INPUT", "PNG 文件读取失败"));
+                  reject(new RiloomError("INVALID_INPUT", "图像文件读取失败"));
                 reader.onload = () =>
                   resolve(String(reader.result).split(",")[1]!);
                 reader.readAsDataURL(file);
               }),
+            psd ? "psd" : "png",
           );
         }}
       />
@@ -67,27 +117,12 @@ export function DrawingPanel({
         </button>
       )}
       <nav aria-label="图层列表">
-        {orderedDrawItems(state.drawItems)
-          .reverse()
-          .map((item) => (
-            <div className="layer-row" key={item.id}>
-              <button
-                aria-label={(item.visible ? "隐藏 " : "显示 ") + item.name}
-                disabled={busy}
-                onClick={() =>
-                  editor.updateDrawing(item.id, { visible: !item.visible })
-                }
-              >
-                {item.visible ? "◉" : "○"}
-              </button>
-              <button
-                className={state.selectedDrawing === item.id ? "selected" : ""}
-                onClick={() => editor.selectDrawing(item.id)}
-              >
-                {item.name}
-              </button>
-            </div>
-          ))}
+        <LayerRows
+          nodes={layerTree(state.drawItems, state.groups)}
+          editor={editor}
+          selected={state.selectedDrawing}
+          busy={busy}
+        />
       </nav>
     </>
   );

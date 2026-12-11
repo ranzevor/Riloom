@@ -5,10 +5,12 @@ import {
   RiloomError,
   assetSchema,
   drawItemSchema,
+  groupSchema,
   type CommandRequest,
   type CommandName,
   type Asset,
   type DrawItem,
+  type LayerGroup,
 } from "./schema.js";
 export * from "./schema.js";
 const ajv = new Ajv2020({
@@ -44,6 +46,7 @@ export function isCommandName(name: string): name is CommandName {
 
 const assetValidator = ajv.compile(assetSchema);
 const drawingValidator = ajv.compile(drawItemSchema);
+const groupValidator = ajv.compile(groupSchema);
 export function validateAssetShape(value: unknown): asserts value is Asset {
   if (!assetValidator(value))
     throw new RiloomError("INVALID_INPUT", "素材字段无效");
@@ -53,4 +56,10 @@ export function validateDrawItemShape(
 ): asserts value is DrawItem {
   if (!drawingValidator(value))
     throw new RiloomError("INVALID_INPUT", "绘画字段无效");
+}
+export function validateGroupShape(
+  value: unknown,
+): asserts value is LayerGroup {
+  if (!groupValidator(value))
+    throw new RiloomError("INVALID_INPUT", "分组字段无效");
 }

@@ -279,12 +279,17 @@ function Workbench({ editor }: { editor: Editor }) {
           </span>
         </div>
         <section className="canvas" aria-label="工程工作区">
-          {state.project && state.assets.length ? (
+          {state.project && (state.assets.length || state.groups.length) ? (
             <Viewport
               key={state.project.model.projectId}
               model={{
-                ...state.project.model,
-                formatVersion: "1.1.0",
+                projectId: state.project.model.projectId,
+                name: state.project.model.name,
+                canvas: state.project.model.canvas,
+                formatVersion: state.formatVersion,
+                ...(state.formatVersion === "1.2.0"
+                  ? { groups: state.groups }
+                  : {}),
                 parameters: state.parameters,
                 assets: state.assets,
                 drawItems: state.drawItems,

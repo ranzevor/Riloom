@@ -167,7 +167,7 @@ export function Viewport({
             (((event.clientY - bounds.top) * view.height) / bounds.height -
               view.y) /
             view.scale;
-          const id = hitTest(model.drawItems ?? [], images, x, y);
+          const id = hitTest(model.drawItems ?? [], images, x, y, model.groups);
           if (id) editor.selectDrawing(id);
         }}
       />

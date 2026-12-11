@@ -1,4 +1,11 @@
 import type { FromSchema } from "json-schema-to-ts";
+import { maxSourceBytes } from "./artwork-limits.js";
+export {
+  maxSourceBytes,
+  maxImagePixels,
+  maxGroupDepth,
+} from "./artwork-limits.js";
+const maxEncodedArtworkLength = 4 * Math.ceil(maxSourceBytes / 3);
 
 export type Json =
   null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -65,6 +72,7 @@ export const assetSchema = {
     height: { type: "integer", minimum: 1, maximum: 32768 },
     bitDepth: { enum: [8, 16] },
     source: blobSchema,
+    psdLayer: { type: "integer", minimum: 0, maximum: 255 },
     pixels: blobSchema,
     colorSpace: { const: "srgb" },
     colorSource: { enum: ["assumed-srgb", "srgb-chunk"] },
@@ -89,6 +97,7 @@ export const drawItemSchema = {
     id,
     name: { type: "string", minLength: 1, maxLength: 120 },
     assetId: id,
+    parentId: id,
     x: { type: "number" },
     y: { type: "number" },
     visible: { type: "boolean" },
@@ -98,6 +107,40 @@ export const drawItemSchema = {
   },
 } as const;
 export type DrawItem = FromSchema<typeof drawItemSchema>;
+export const groupSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "id",
+    "name",
+    "visible",
+    "opacity",
+    "drawOrder",
+    "orderToken",
+    "compositeMode",
+  ],
+  properties: {
+    id,
+    parentId: id,
+    name: drawItemSchema.properties.name,
+    visible: drawItemSchema.properties.visible,
+    opacity: drawItemSchema.properties.opacity,
+    drawOrder: drawItemSchema.properties.drawOrder,
+    orderToken: id,
+    compositeMode: { enum: ["isolated", "pass-through"] },
+    document: {
+      type: "object",
+      additionalProperties: false,
+      required: ["source", "width", "height"],
+      properties: {
+        source: blobSchema,
+        width: assetSchema.properties.width,
+        height: assetSchema.properties.height,
+      },
+    },
+  },
+} as const;
+export type LayerGroup = FromSchema<typeof groupSchema>;
 const addChange = <T extends string, S>(type: T, schema: S) =>
   ({
     type: "object",
@@ -133,19 +176,23 @@ export const changeSchema = {
     addChange("addDrawItem", drawItemSchema),
     removeChange("removeDrawItem", drawItemSchema),
     updateChange("updateDrawItem", drawItemSchema),
-    updateChange("setFormat", { enum: ["1.0.0", "1.1.0"] } as const),
+    addChange("addGroup", groupSchema),
+    removeChange("removeGroup", groupSchema),
+    updateChange("updateGroup", groupSchema),
+    updateChange("setFormat", { enum: ["1.0.0", "1.1.0", "1.2.0"] } as const),
   ],
 } as const;
 export type Change = FromSchema<typeof changeSchema>;
 export type Canvas = { width: number; height: number };
 export interface ProjectModel {
   projectId: string;
-  formatVersion: "1.0.0" | "1.1.0";
+  formatVersion: "1.0.0" | "1.1.0" | "1.2.0";
   name: string;
   canvas: Canvas;
   parameters: Parameter[];
   assets?: Asset[];
   drawItems?: DrawItem[];
+  groups?: LayerGroup[];
 }
 export interface ProjectState {
   model: ProjectModel;
@@ -296,10 +343,11 @@ const listArguments = object(
   },
   [],
 );
+export const maxDraftChanges = 256;
 const changes = {
   type: "array",
   minItems: 0,
-  maxItems: 256,
+  maxItems: maxDraftChanges,
   items: changeSchema,
 };
 export const commands = {
@@ -310,13 +358,37 @@ export const commands = {
     schema: object(
       {
         name: { type: "string", minLength: 1, maxLength: 120 },
-        pngBase64: { type: "string", minLength: 12, maxLength: 22369624 },
+        pngBase64: {
+          type: "string",
+          minLength: 12,
+          maxLength: maxEncodedArtworkLength,
+        },
         draftId: id,
         editorId: id,
         baseRevision: integer,
         baseStateHash: hash,
       },
       ["name", "pngBase64"],
+    ),
+  },
+  "riloom.asset.importPsd": {
+    scope: "project",
+    kind: "prepare",
+    description: "导入分层 PSD 并准备工程草稿",
+    schema: object(
+      {
+        name: { type: "string", minLength: 1, maxLength: 120 },
+        psdBase64: {
+          type: "string",
+          minLength: 36,
+          maxLength: maxEncodedArtworkLength,
+        },
+        draftId: id,
+        editorId: id,
+        baseRevision: integer,
+        baseStateHash: hash,
+      },
+      ["name", "psdBase64"],
     ),
   },
   "riloom.asset.read": {
@@ -498,6 +570,7 @@ export const requestSchema = (command: CommandName) => {
     [
       "riloom.project.saveDraft",
       "riloom.asset.import",
+      "riloom.asset.importPsd",
       "riloom.project.discardDraft",
       "riloom.project.prepareDraft",
       "riloom.project.apply",

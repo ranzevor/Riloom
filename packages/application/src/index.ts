@@ -8,6 +8,7 @@ import {
   commands,
   RiloomError,
   validateRequest,
+  maxDraftChanges,
   version,
   type Candidate,
   type Change,
@@ -15,8 +16,6 @@ import {
   type Draft,
   type Receipt,
   type StateHash,
-  type Asset,
-  type DrawItem,
   type BlobRef,
 } from "@riloom/contracts";
 import {
@@ -24,10 +23,13 @@ import {
   asJson,
   canonicalJson,
   validateModel,
-  changeBlobs,
 } from "@riloom/core";
-import type { ProjectTransaction, WorkspacePersistence } from "./ports.js";
-import { decodePng } from "@riloom/image";
+import type {
+  ProjectTransaction,
+  WorkspacePersistence,
+  PsdDecoder,
+} from "./ports.js";
+import { importArtwork, verifyArtwork } from "./artwork.js";
 export * from "./ports.js";
 
 export function hashValue(value: unknown): StateHash {
@@ -68,6 +70,12 @@ export class Application {
     readonly workspace: WorkspacePersistence,
     private readonly generation: string,
     private readonly cursorSecret: string,
+    private readonly decodePsd: PsdDecoder = () => {
+      throw new RiloomError(
+        "UNSUPPORTED_FEATURE",
+        "此应用实例未配置 PSD 导入器",
+      );
+    },
   ) {}
   execute(value: unknown): Receipt {
     const request = validateRequest(value);
@@ -295,9 +303,13 @@ export class Application {
     tx: ProjectTransaction,
     request: CommandRequest,
     operationId: string,
+    imported: Change[] = [],
   ): Record<string, unknown> {
     const args = request.arguments;
-    if (request.command === "riloom.asset.import") {
+    if (
+      request.command === "riloom.asset.import" ||
+      request.command === "riloom.asset.importPsd"
+    ) {
       const state = tx.state();
       const draftId = (args.draftId as string | undefined) ?? randomUUID();
       const previous = tx.draft(draftId);
@@ -312,53 +324,40 @@ export class Application {
         (args.baseStateHash as StateHash | undefined) ??
         previous?.baseStateHash ??
         state.stateHash;
+      if (
+        previous &&
+        (previous.baseRevision !== baseRevision ||
+          !sameHash(previous.baseStateHash, baseStateHash) ||
+          (args.editorId !== undefined && args.editorId !== previous.editorId))
+      )
+        throw new RiloomError(
+          "INVALID_INPUT",
+          "草稿身份和基线在创建后保持固定",
+        );
       const base = tx.modelAt(baseRevision);
       if (!sameHash(hashValue(base), baseStateHash))
         throw new RiloomError("REVISION_CONFLICT", "导入来源与工程记录不符");
-      const encoded = args.pngBase64 as string,
-        source = Buffer.from(encoded, "base64");
+      const psd = request.command === "riloom.asset.importPsd";
+      const encoded = (psd ? args.psdBase64 : args.pngBase64) as string;
+      const source = Buffer.from(encoded, "base64");
       if (source.toString("base64") !== encoded)
-        throw new RiloomError("INVALID_INPUT", "PNG 编码无效");
-      const image = decodePng(source);
-      const sourceRef = tx.putBlob(source),
-        pixelsRef = tx.putBlob(image.pixels);
-      const asset: Asset = {
-        id: randomUUID(),
-        name: args.name as string,
-        width: image.width,
-        height: image.height,
-        bitDepth: image.bitDepth,
-        source: sourceRef,
-        pixels: pixelsRef,
-        colorSpace: "srgb",
-        colorSource: image.colorSource,
-      };
+        throw new RiloomError(
+          "INVALID_INPUT",
+          psd ? "PSD 编码无效" : "PNG 编码无效",
+        );
       const current = previous?.changes.length
         ? applyChanges(base, previous.changes).model
         : base;
-      const drawOrder =
-        Math.max(
-          -1,
-          ...(current.drawItems ?? []).map((item) => item.drawOrder),
-        ) + 1;
-      const drawing: DrawItem = {
-        id: randomUUID(),
-        name: asset.name,
-        assetId: asset.id,
-        x: (base.canvas.width - asset.width) / 2,
-        y: (base.canvas.height - asset.height) / 2,
-        visible: true,
-        opacity: 1,
-        drawOrder,
-        orderToken: randomUUID(),
-      };
-      const changes: Change[] = [...(previous?.changes ?? [])];
-      if (current.formatVersion === "1.0.0")
-        changes.push({ type: "setFormat", before: "1.0.0", after: "1.1.0" });
-      changes.push(
-        { type: "addAsset", after: asset },
-        { type: "addDrawItem", after: drawing },
+      const artwork = importArtwork(
+        tx,
+        current,
+        args.name as string,
+        source,
+        psd ? "psd" : "png",
+        maxDraftChanges - (previous?.changes.length ?? 0),
+        this.decodePsd,
       );
+      const changes = [...(previous?.changes ?? []), ...artwork.changes];
       const saved = this.edit(
         tx,
         validateRequest({
@@ -377,6 +376,7 @@ export class Application {
           },
         }),
         operationId,
+        artwork.changes,
       );
       const draft = saved.draft as Draft;
       const prepared = this.edit(
@@ -389,7 +389,7 @@ export class Application {
         },
         operationId,
       );
-      return { ...prepared, asset, drawing, draft, analysis: image.analysis };
+      return { ...prepared, ...artwork.result, draft };
     }
     if (request.command === "riloom.project.saveDraft") {
       const fields = args as unknown as {
@@ -419,31 +419,13 @@ export class Application {
       const base = tx.modelAt(fields.baseRevision);
       if (!sameHash(hashValue(base), fields.baseStateHash))
         throw new RiloomError("REVISION_CONFLICT", "草稿基线与工程记录不符");
-      const validated = new Set(
-        old?.changes.flatMap((change) =>
-          change.type === "addAsset" ? [canonicalJson(change.after)] : [],
-        ),
+      verifyArtwork(
+        tx,
+        fields.changes,
+        old?.changes ?? [],
+        imported,
+        this.decodePsd,
       );
-      const unchecked = fields.changes.filter(
-        (change) =>
-          change.type !== "addAsset" ||
-          !validated.has(canonicalJson(change.after)),
-      );
-      tx.requireBlobs(changeBlobs(unchecked));
-      for (const change of unchecked) {
-        if (change.type !== "addAsset") continue;
-        const asset = change.after;
-        const image = decodePng(tx.readBlob(asset.source));
-        const digest = createHash("sha256").update(image.pixels).digest("hex");
-        if (
-          image.width !== asset.width ||
-          image.height !== asset.height ||
-          image.bitDepth !== asset.bitDepth ||
-          image.colorSource !== asset.colorSource ||
-          digest !== asset.pixels.hash.digest
-        )
-          throw new RiloomError("INVALID_INPUT", "素材描述与原始图像不一致");
-      }
       const calculated = fields.changes.length
         ? applyChanges(base, fields.changes)
         : { model: base, inverse: [] };

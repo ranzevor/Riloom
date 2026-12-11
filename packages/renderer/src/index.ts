@@ -1,5 +1,10 @@
-import type { Asset, DrawItem, ProjectModel } from "@riloom/contracts";
-import { orderedDrawItems } from "@riloom/core";
+import type {
+  Asset,
+  DrawItem,
+  LayerGroup,
+  ProjectModel,
+} from "@riloom/contracts";
+import { layerTree, type LayerNode } from "@riloom/core";
 
 export interface PixelSource {
   asset: Asset;
@@ -24,61 +29,86 @@ function srgb(value: number): number {
     ? value * 12.92
     : 1.055 * value ** (1 / 2.4) - 0.055;
 }
+function pixelIndex(item: DrawItem, source: PixelSource, x: number, y: number) {
+  const px = Math.floor(x - item.x),
+    py = Math.floor(y - item.y);
+  return px < 0 ||
+    py < 0 ||
+    px >= source.asset.width ||
+    py >= source.asset.height
+    ? -1
+    : (py * source.asset.width + px) * 4;
+}
 export function hitTest(
   items: readonly DrawItem[],
   sources: ScenePixels,
   x: number,
   y: number,
+  groups: readonly LayerGroup[] = [],
 ): string | null {
-  for (const item of orderedDrawItems(items).reverse()) {
-    const source = sources.get(item.assetId);
-    if (!item.visible || !item.opacity || !source) continue;
-    const px = Math.floor(x - item.x),
-      py = Math.floor(y - item.y);
-    if (
-      px >= 0 &&
-      py >= 0 &&
-      px < source.asset.width &&
-      py < source.asset.height &&
-      channelAt(source, (py * source.asset.width + px) * 4 + 3) > 0
-    )
-      return item.id;
+  function visit(nodes: LayerNode[]): string | null {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i]!;
+      if (!node.visible || !node.opacity) continue;
+      if ("children" in node) {
+        const hit = visit(node.children);
+        if (hit) return hit;
+      } else {
+        const source = sources.get(node.assetId);
+        if (!source) continue;
+        const at = pixelIndex(node, source, x, y);
+        if (at >= 0 && channelAt(source, at + 3) > 0) return node.id;
+      }
+    }
+    return null;
   }
-  return null;
+  return visit(layerTree(items, groups));
 }
+type Rgba = [number, number, number, number];
 export function sampleComposite(
   items: readonly DrawItem[],
   sources: ScenePixels,
   x: number,
   y: number,
-): [number, number, number, number] {
-  let red = 0,
-    green = 0,
-    blue = 0,
-    alpha = 0;
-  for (const item of orderedDrawItems(items)) {
-    const source = sources.get(item.assetId);
-    if (!source || !item.visible) continue;
-    const px = Math.floor(x - item.x),
-      py = Math.floor(y - item.y);
-    if (
-      px < 0 ||
-      py < 0 ||
-      px >= source.asset.width ||
-      py >= source.asset.height
-    )
-      continue;
-    const at = (py * source.asset.width + px) * 4;
-    const coverage = channelAt(source, at + 3) * item.opacity;
-    red = linear(channelAt(source, at)) * coverage + red * (1 - coverage);
-    green =
-      linear(channelAt(source, at + 1)) * coverage + green * (1 - coverage);
-    blue = linear(channelAt(source, at + 2)) * coverage + blue * (1 - coverage);
-    alpha = coverage + alpha * (1 - coverage);
+  groups: readonly LayerGroup[] = [],
+): Rgba {
+  function sample(nodes: LayerNode[]): Rgba {
+    const result: Rgba = [0, 0, 0, 0];
+    for (const node of nodes) {
+      if (!node.visible || !node.opacity) continue;
+      let pixel: Rgba;
+      if ("children" in node) pixel = sample(node.children);
+      else {
+        const source = sources.get(node.assetId);
+        if (!source) continue;
+        const at = pixelIndex(node, source, x, y);
+        if (at < 0) continue;
+        const a = channelAt(source, at + 3);
+        pixel = [
+          linear(channelAt(source, at)) * a,
+          linear(channelAt(source, at + 1)) * a,
+          linear(channelAt(source, at + 2)) * a,
+          a,
+        ];
+      }
+      const uncovered = 1 - pixel[3] * node.opacity;
+      for (const i of [0, 1, 2, 3] as const)
+        result[i] = pixel[i] * node.opacity + result[i] * uncovered;
+    }
+    return result;
   }
-  return alpha
-    ? [srgb(red / alpha), srgb(green / alpha), srgb(blue / alpha), alpha]
-    : [0, 0, 0, 0];
+  const [r, g, b, a] = sample(layerTree(items, groups));
+  return a ? [srgb(r / a), srgb(g / a), srgb(b / a), a] : [0, 0, 0, 0];
+}
+function isolationDepth(nodes: LayerNode[]): number {
+  let max = 0;
+  for (const node of nodes)
+    if ("children" in node && node.visible && node.opacity > 0)
+      max = Math.max(
+        max,
+        (node.opacity < 1 ? 1 : 0) + isolationDepth(node.children),
+      );
+  return max;
 }
 const vertex = `#version 300 es
 in vec2 corner;
@@ -109,6 +139,13 @@ const outputVertex = `#version 300 es
 in vec2 corner;
 out vec2 uv;
 void main() { gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0); uv = corner; }`;
+const groupFragment = `#version 300 es
+precision highp float;
+uniform sampler2D image;
+uniform float opacity;
+in vec2 uv;
+out vec4 color;
+void main() { color = texture(image, uv) * opacity; }`;
 const outputFragment = `#version 300 es
 precision highp float;
 uniform sampler2D image;
@@ -132,6 +169,11 @@ export class SceneRenderer {
   private readonly maxTextureSize: number;
   private readonly layers: WebGLProgram;
   private readonly output: WebGLProgram;
+  private readonly groupProgram: WebGLProgram;
+  private readonly groupTargets: {
+    texture: WebGLTexture;
+    framebuffer: WebGLFramebuffer;
+  }[] = [];
   private readonly corners: WebGLBuffer;
   private readonly framebuffer: WebGLFramebuffer;
   private readonly composite: WebGLTexture;
@@ -150,6 +192,7 @@ export class SceneRenderer {
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
     this.layers = this.program(vertex, fragment);
     this.output = this.program(outputVertex, outputFragment);
+    this.groupProgram = this.program(outputVertex, groupFragment);
     this.corners = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.corners);
     gl.bufferData(
@@ -203,6 +246,62 @@ export class SceneRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
+  private allocateTarget(
+    texture: WebGLTexture,
+    framebuffer: WebGLFramebuffer,
+    width: number,
+    height: number,
+  ) {
+    const gl = this.gl;
+    this.sampling(texture);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA16F,
+      width,
+      height,
+      0,
+      gl.RGBA,
+      gl.HALF_FLOAT,
+      null,
+    );
+    if (gl.getError() !== gl.NO_ERROR)
+      throw new Error("视口合成缓冲区分配失败，请缩小视口后重试");
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      texture,
+      0,
+    );
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+      throw new Error("视口合成缓冲区创建失败");
+  }
+  private trimGroups(count: number) {
+    for (const target of this.groupTargets.splice(count)) {
+      this.gl.deleteTexture(target.texture);
+      this.gl.deleteFramebuffer(target.framebuffer);
+    }
+  }
+  private groupTarget(depth: number) {
+    const existing = this.groupTargets[depth];
+    if (existing) return existing;
+    const gl = this.gl,
+      texture = gl.createTexture(),
+      framebuffer = gl.createFramebuffer();
+    try {
+      if (!texture || !framebuffer) throw new Error("分组缓冲区创建失败");
+      this.allocateTarget(texture, framebuffer, this.width, this.height);
+      const target = { texture, framebuffer };
+      this.groupTargets.push(target);
+      return target;
+    } catch (error) {
+      gl.deleteTexture(texture);
+      gl.deleteFramebuffer(framebuffer);
+      throw error;
+    }
+  }
   draw(model: ProjectModel, sources: ScenePixels, zoom = 1): ViewTransform {
     const gl = this.gl,
       canvas = this.canvas;
@@ -215,41 +314,22 @@ export class SceneRenderer {
       1,
       Math.round(canvas.clientHeight * ratio || canvas.height),
     );
+    const tree = layerTree(model.drawItems ?? [], model.groups);
+    const depth = isolationDepth(tree);
+    this.trimGroups(depth);
     const reduction = Math.min(
       1,
       Math.min(4096, this.maxTextureSize) / width,
       Math.min(4096, this.maxTextureSize) / height,
-      Math.sqrt(8_000_000 / (width * height)),
+      Math.sqrt(8_000_000 / (width * height * (depth + 1))),
     );
     width = Math.max(1, Math.round(width * reduction));
     height = Math.max(1, Math.round(height * reduction));
     if (width !== this.width || height !== this.height) {
       canvas.width = width;
       canvas.height = height;
-      this.sampling(this.composite);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA16F,
-        width,
-        height,
-        0,
-        gl.RGBA,
-        gl.HALF_FLOAT,
-        null,
-      );
-      if (gl.getError() !== gl.NO_ERROR)
-        throw new Error("视口合成缓冲区分配失败，请缩小视口后重试");
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0,
-        gl.TEXTURE_2D,
-        this.composite,
-        0,
-      );
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
-        throw new Error("视口合成缓冲区创建失败");
+      this.trimGroups(0);
+      this.allocateTarget(this.composite, this.framebuffer, width, height);
       this.width = width;
       this.height = height;
     }
@@ -271,9 +351,9 @@ export class SceneRenderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     this.bind(this.layers);
     gl.uniform2f(gl.getUniformLocation(this.layers, "viewport"), width, height);
-    for (const item of orderedDrawItems(model.drawItems ?? [])) {
+    const drawLayer = (item: DrawItem) => {
       const source = sources.get(item.assetId);
-      if (!item.visible || !item.opacity || !source) continue;
+      if (!source) return;
       if (
         source.asset.width > this.maxTextureSize ||
         source.asset.height > this.maxTextureSize
@@ -348,7 +428,34 @@ export class SceneRenderer {
       );
       gl.uniform1f(gl.getUniformLocation(this.layers, "opacity"), item.opacity);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
-    }
+    };
+    const drawNodes = (
+      nodes: LayerNode[],
+      parent: WebGLFramebuffer,
+      level: number,
+    ) => {
+      for (const node of nodes) {
+        if (!node.visible || !node.opacity) continue;
+        if (!("children" in node)) drawLayer(node);
+        else if (node.opacity === 1) drawNodes(node.children, parent, level);
+        else {
+          const child = this.groupTarget(level);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, child.framebuffer);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          drawNodes(node.children, child.framebuffer, level + 1);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, parent);
+          this.bind(this.groupProgram);
+          this.sampling(child.texture);
+          gl.uniform1f(
+            gl.getUniformLocation(this.groupProgram, "opacity"),
+            node.opacity,
+          );
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          this.bind(this.layers);
+        }
+      }
+    };
+    drawNodes(tree, this.framebuffer, 0);
     for (const [key, texture] of this.textures)
       if (!used.has(key)) {
         gl.deleteTexture(texture);
@@ -365,6 +472,8 @@ export class SceneRenderer {
     const gl = this.gl;
     for (const texture of this.textures.values()) gl.deleteTexture(texture);
     this.textures.clear();
+    this.trimGroups(0);
+    gl.deleteProgram(this.groupProgram);
     gl.deleteTexture(this.composite);
     gl.deleteFramebuffer(this.framebuffer);
     gl.deleteBuffer(this.corners);

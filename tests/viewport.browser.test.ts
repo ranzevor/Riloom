@@ -122,10 +122,12 @@ it("imports PNG through Studio and renders real WebGL layers with linear alpha",
   }
   await expect
     .poll(() =>
-      page.getByRole("button", { name: "导入 PNG", exact: true }).isEnabled(),
+      page
+        .getByRole("button", { name: "导入 PSD 或 PNG", exact: true })
+        .isEnabled(),
     )
     .toBe(true);
-  await page.getByLabel("PNG 文件", { exact: true }).setInputFiles({
+  await page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
     name: "红色.png",
     mimeType: "image/png",
     buffer: image(255, 0, 0, 255),
@@ -143,7 +145,7 @@ it("imports PNG through Studio and renders real WebGL layers with linear alpha",
   await page.waitForFunction(
     () => document.querySelector(".save-state")?.textContent === "工程已保存",
   );
-  await page.getByLabel("PNG 文件", { exact: true }).setInputFiles({
+  await page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
     name: "蓝色.png",
     mimeType: "image/png",
     buffer: image(0, 0, 255, 128),
@@ -210,12 +212,14 @@ async function openProject(page: Page) {
   await page.getByRole("button", { name: "画布", exact: false }).click();
   await expect
     .poll(() =>
-      page.getByRole("button", { name: "导入 PNG", exact: true }).isEnabled(),
+      page
+        .getByRole("button", { name: "导入 PSD 或 PNG", exact: true })
+        .isEnabled(),
     )
     .toBe(true);
 }
 async function importImage(page: Page, name: string, buffer: Buffer) {
-  await page.getByLabel("PNG 文件", { exact: true }).setInputFiles({
+  await page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
     name: name + ".png",
     mimeType: "image/png",
     buffer,
@@ -565,3 +569,84 @@ it.each([8, 16] as const)(
     ).toBe(2);
   },
 );
+it("imports a layered PSD in Studio, toggles one layer and reopens the saved hierarchy", async () => {
+  const { page, projectId, client } = await setup();
+  await openProject(page);
+  await page
+    .getByLabel("PSD 或 PNG 文件", { exact: true })
+    .setInputFiles(path.resolve("tests/fixtures/paper-boat.psd"));
+  const hull = page.getByRole("button", { name: "船身", exact: true });
+  await hull.waitFor();
+  const ship = page.getByText("纸舟", { exact: true });
+  await ship.click();
+  expect(await hull.isVisible()).toBe(false);
+  await ship.click();
+  expect(await hull.isVisible()).toBe(true);
+  expect(await page.getByText("备用", { exact: true }).count()).toBe(1);
+  const lamp = () => samplePixel(page, 175, 85);
+  await expect.poll(async () => (await lamp())[3]).toBeCloseTo(128 / 255, 2);
+  const bright = (await lamp())[2]!;
+  await page.getByRole("button", { name: "隐藏 灯芯", exact: true }).click();
+  await expect.poll(async () => (await lamp())[2]!).toBeLessThan(bright / 2);
+  await page.getByRole("button", { name: "应用草稿", exact: true }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "显示 灯芯", exact: true }).waitFor();
+  expect(await page.getByText("备用", { exact: true }).count()).toBe(1);
+  await expect.poll(async () => (await lamp())[3]).toBeCloseTo(128 / 255, 2);
+  expect((await lamp())[2]!).toBeLessThan(bright / 2);
+  const state = success(
+    await client.execute(request("riloom.project.get", {}, { projectId })),
+  ).result.project as ProjectState;
+  const paper = state.model.groups!.find((g) => g.name === "纸舟")!;
+  const saved = success(
+    await client.execute(
+      request(
+        "riloom.project.saveDraft",
+        {
+          draftId: "outer-opacity",
+          editorId: "second-editor",
+          baseRevision: state.revision,
+          baseStateHash: state.stateHash,
+          editGeneration: 1,
+          changes: [
+            {
+              type: "updateGroup",
+              before: paper,
+              after: { ...paper, opacity: 0.5 },
+            },
+          ],
+        },
+        { projectId, expectedDraftVersion: 0 },
+      ),
+    ),
+  ).result.draft as Draft;
+  const { candidateId } = success(
+    await client.execute(
+      request(
+        "riloom.project.prepareDraft",
+        { draftId: saved.draftId },
+        { projectId, expectedDraftVersion: saved.draftVersion },
+      ),
+    ),
+  ).result.candidate as Candidate;
+  success(
+    await client.execute(
+      request(
+        "riloom.project.apply",
+        { candidateId, draftId: saved.draftId },
+        {
+          projectId,
+          expectedRevision: state.revision,
+          expectedStateHash: state.stateHash,
+          expectedDraftVersion: saved.draftVersion,
+        },
+      ),
+    ),
+  );
+  await expect
+    .poll(async () => (await lamp())[3])
+    .toBeCloseTo((0.5 * 128) / 255, 2);
+});
