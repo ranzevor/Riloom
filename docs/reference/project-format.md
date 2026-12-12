@@ -50,6 +50,8 @@ sRGB 素材沿用原通道与精度，几何和分层操作以实际工作副本
 
 由 PNG 的 cICP 或 cHRM 与 gAMA 构造的配置采用 [ICC 4.3 显示配置格式](https://www.color.org/specification/ICC1v43_2010-12.pdf)。`desc` 记录所用颜色块和参数，`cprt` 使用空文本记录，`chad` 保存从源白点到 D50 的色适应矩阵。嵌入的 ICC 保留原始字节。可通过 `riloom.asset.read` 读取 `working.profile` 或 PSD 的 `document.profile`。
 
+选定的 ICC 含有 `wtpt` 或 `chad` 时，导入先检查白点的 XYZ 三分量和色适应矩阵的九个定点分量。标签类型、长度或保留字段错误、白点分量非正或矩阵不可逆时返回 `INVALID_INPUT`。灰度、查找表和 sRGB 原通道保留路径使用相同的检查。
+
 RGB 矩阵配置使用 XYZ 连接空间，三原色矩阵须可逆。灰度和 RGB 的曲线检查有效参数及端点，允许共享曲线与恒等曲线。使用查找表的配置按对应的输入变换读取。损坏的变换返回 `INVALID_INPUT`，选择裁切也不跳过校验。
 
 | Asset.working 字段 | 语义 |

@@ -826,6 +826,57 @@ describe("ICC provenance and transactions", () => {
 
 describe("PNG and PSD profile selection", () => {
   it.each(["png", "psd"] as const)(
+    "rejects corrupt ICC white points and adaptation matrices before registering %s data",
+    (format) => {
+      const { test, projectId, command } = setup();
+      const display = png(
+        colorPng(raw8, [chunk("cICP", Buffer.from([12, 13, 0, 1]))]),
+      ).profile!.bytes;
+      for (const key of ["wtpt", "chad"]) {
+        for (const damage of ["type", "length", "reserved", "zero"]) {
+          const bytes = Buffer.from(display);
+          const { entry, data } = iccTags(bytes).get(key)!;
+          if (damage === "type") data.write("lost");
+          if (damage === "length")
+            bytes.writeUInt32BE(data.length - 1, entry + 8);
+          if (damage === "reserved") data[7] = 1;
+          if (damage === "zero") data.fill(0, 8);
+          const source =
+            format === "png" ? colorPng(raw8, [iccp(bytes)]) : colorPsd(bytes);
+          for (const clip of [false, true]) {
+            const result = test.execute(command(source, format, clip));
+            expect(result.error?.code, key + " " + damage).toBe(
+              "INVALID_INPUT",
+            );
+            expect(result.error?.message).toContain(key);
+            expect(result.result).toEqual({});
+          }
+        }
+      }
+      expect(
+        test.store
+          .openProject(projectId)
+          .read((tx) => [tx.blobs(), tx.drafts()]),
+      ).toEqual([[], []]);
+    },
+  );
+  it("checks media white before selecting a gray curve or a LUT and skips private tags", () => {
+    for (const [bytes, gray] of [
+      [profile("gray"), true],
+      [lutProfile(), false],
+    ] as const) {
+      iccTags(bytes).get("wtpt")!.data.write("lost");
+      expect(() =>
+        png(colorPng(gray ? [80, 1] : raw8, [iccp(bytes)], 8, gray ? 4 : 6)),
+      ).toThrow(/wtpt/);
+    }
+    const legacy = profile("srgb-v2");
+    legacy.write("priv", iccTags(legacy).get("wtpt")!.entry);
+    expect(png(colorPng(raw8, [iccp(legacy)])).colors!.get(0)!.mode).toBe(
+      "preserve",
+    );
+  });
+  it.each(["png", "psd"] as const)(
     "rejects degenerate ICC transforms in %s without publishing any artwork",
     (format) => {
       const { test, projectId, command } = setup();

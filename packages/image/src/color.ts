@@ -82,6 +82,55 @@ function usesInputLut(tags: Map<string, Buffer>) {
   return tags.has("D2B1") || tags.has("A2B1") || tags.has("A2B0");
 }
 
+function triple(tag: Buffer, offset = 8) {
+  return [
+    BigInt(tag.readInt32BE(offset)),
+    BigInt(tag.readInt32BE(offset + 4)),
+    BigInt(tag.readInt32BE(offset + 8)),
+  ] as const;
+}
+
+// Singularity is independent of transposition. Keep the original signed
+// fixed-point integers for both the primary columns and the adaptation rows.
+function checkMatrix(
+  name: string,
+  [a, b, c]: ReturnType<typeof triple>,
+  [d, e, f]: ReturnType<typeof triple>,
+  [g, h, i]: ReturnType<typeof triple>,
+) {
+  if (a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g) === 0n)
+    invalid(name + "矩阵不可逆");
+}
+
+// A relative-colorimetric transform can succeed without reading these tags.
+function checkWhitePoint(tags: Map<string, Buffer>) {
+  const white = tags.get("wtpt");
+  if (white) {
+    if (
+      white.length !== 20 ||
+      white.toString("latin1", 0, 4) !== "XYZ " ||
+      white.readUInt32BE(4) !== 0 ||
+      triple(white).some((v) => v <= 0n)
+    )
+      invalid("wtpt 白点需要有效的 XYZ 三分量");
+  }
+  const adaptation = tags.get("chad");
+  if (adaptation) {
+    if (
+      adaptation.length !== 44 ||
+      adaptation.toString("latin1", 0, 4) !== "sf32" ||
+      adaptation.readUInt32BE(4) !== 0
+    )
+      invalid("chad 色适应矩阵需要九个定点分量");
+    checkMatrix(
+      "chad 色适应",
+      triple(adaptation),
+      triple(adaptation, 20),
+      triple(adaptation, 32),
+    );
+  }
+}
+
 function checkInputTransform(
   tags: Map<string, Buffer>,
   gray: boolean,
@@ -98,18 +147,9 @@ function checkInputTransform(
     const tag = tags.get(channel + "XYZ");
     if (!tag || tag.length < 20 || tag.toString("latin1", 0, 4) !== "XYZ ")
       invalid(channel + "XYZ 色度列不完整");
-    // Test singularity exactly in the signed fixed-point representation.
-    return [
-      BigInt(tag.readInt32BE(8)),
-      BigInt(tag.readInt32BE(12)),
-      BigInt(tag.readInt32BE(16)),
-    ] as const;
+    return triple(tag);
   };
-  const [a, d, g] = column("r"),
-    [b, e, h] = column("g"),
-    [c, f, i] = column("b");
-  if (a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g) === 0n)
-    invalid("三原色色度矩阵不可逆");
+  checkMatrix("三原色色度", column("r"), column("g"), column("b"));
 }
 function checkProfile(profile: SourceProfile) {
   const data = Buffer.from(
@@ -153,6 +193,7 @@ function checkProfile(profile: SourceProfile) {
       invalid("标签位置、长度或标识不符");
     tags.set(key, data.subarray(offset, offset + size));
   }
+  checkWhitePoint(tags);
   checkInputTransform(tags, profile.gray, sig(20));
   return tags;
 }
