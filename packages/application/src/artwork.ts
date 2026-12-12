@@ -13,6 +13,12 @@ import {
 } from "@riloom/contracts";
 import { canonicalJson, changeBlobs } from "@riloom/core";
 import {
+  computePaint,
+  type PaintWork,
+  type PaintWorkResult,
+  type ImageProvider,
+} from "./paint-work.js";
+import {
   convertColors,
   decodePng,
   matchesLegacyPngProfile,
@@ -41,9 +47,10 @@ function psdProfile(doc: LayeredPsd): SourceProfile | undefined {
 interface VerificationInput extends Omit<ArtworkInput, "gamutPolicy"> {
   entries: Artwork[];
 }
-export type ArtworkJob = ArtworkInput | VerificationInput;
+export type ArtworkJob = ArtworkInput | VerificationInput | PaintWork;
 export type PreparedArtwork = ReturnType<typeof decodeArtwork>;
-export type ArtworkResult = PreparedArtwork | { legacyKeys: string[] };
+export type ArtworkResult =
+  PreparedArtwork | { legacyKeys: string[] } | PaintWorkResult;
 
 export function prepareArtwork(
   input: ArtworkInput,
@@ -52,12 +59,15 @@ export function prepareArtwork(
 export function prepareArtwork(
   input: ArtworkJob,
   decodePsd: PsdDecoder,
+  provide?: ImageProvider,
 ): ArtworkResult;
 export function prepareArtwork(
   input: ArtworkJob,
   decodePsd: PsdDecoder,
+  provide?: ImageProvider,
 ): ArtworkResult {
   try {
+    if (input.format === "paint") return computePaint(input, provide);
     return "entries" in input
       ? verifySource(input, decodePsd)
       : decodeArtwork(input, decodePsd);
@@ -396,6 +406,11 @@ export function artworkChecks(
     for (const value of values) {
       const key = sourceKey(value);
       if (known.has(key)) continue;
+      if ("pixels" in value && value.paint)
+        throw new RiloomError(
+          "INVALID_INPUT",
+          "补画派生素材只能通过回导候选创建",
+        );
       unchecked.set(key, value);
       needsBlobs = true;
     }

@@ -13,7 +13,7 @@ import {
   startService,
   type RunningService,
 } from "../apps/service/dist/index.js";
-import { RiloomClient } from "../packages/sdk/dist/index.js";
+import { RiloomClient, readArtifact } from "../packages/sdk/dist/index.js";
 import type {
   Asset,
   Candidate,
@@ -146,6 +146,334 @@ async function setup() {
   return { page, projectId, client };
 }
 
+async function startPaint() {
+  const { page, projectId, client } = await setup();
+  const dialog = page.getByRole("dialog", { name: "全画框补画" });
+  const button = (name: string) =>
+    dialog.getByRole("button", { name, exact: true });
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  const raw = Buffer.from(Array.from({ length: 48 }, (_, i) => i + 2));
+  raw.set([200, 30, 90, 1], 24);
+  raw.set([70, 80, 90, 0], 32);
+  const png = (data: Buffer, width = 4) =>
+    PNG.sync.write(
+      Object.assign(new PNG(), { width, height: 3, data, gamma: 0 }),
+    );
+  const red = Buffer.alloc(48, Buffer.from([255, 0, 0, 255]));
+  const open = async () => {
+    await page.getByRole("button", { name: "补画", exact: true }).click();
+    await dialog.waitFor();
+  };
+  await page.goto(await client.browserLink());
+  await page.getByRole("button", { name: "画布" }).click();
+  await page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
+    name: "绣片.png",
+    mimeType: "image/png",
+    buffer: png(raw),
+  });
+  await page.getByRole("button", { name: "绣片", exact: true }).waitFor();
+  await open();
+  await button("应用草稿").click();
+  await button("准备补画").waitFor();
+  const upload = async (bytes: Buffer) =>
+    dialog.getByLabel("补画返回文件", { exact: true }).setInputFiles({
+      name: "补画.png",
+      mimeType: "image/png",
+      buffer: bytes,
+    });
+  return {
+    page,
+    projectId,
+    client,
+    dialog,
+    button,
+    open,
+    upload,
+    read,
+    raw,
+    red,
+    png,
+    errors,
+  };
+}
+it("prepares a full-frame PNG, downloads, reopens and compares protected paint before applying and undoing", async () => {
+  const {
+    page,
+    client,
+    projectId,
+    dialog,
+    button,
+    open,
+    upload,
+    read,
+    raw,
+    red,
+    png,
+    errors,
+  } = await startPaint();
+  const source = await read();
+  const shape = async (x: number, y: number, width: number, height: number) => {
+    for (const [key, n] of Object.entries({
+      X: x,
+      Y: y,
+      宽: width,
+      高: height,
+    }))
+      await dialog.getByLabel("矩形" + key, { exact: true }).fill(String(n));
+    await button("添加矩形").click();
+  };
+  await shape(1, 1, 2, 1);
+  await shape(2, 2, 1, 1);
+  await button("保护区").click();
+  const area = dialog.getByRole("group", { name: /补画画布/ });
+  const box = (await area.boundingBox())!;
+  await page.mouse.click(
+    box.x + (box.width * 2.5) / 4,
+    box.y + (box.height * 1.5) / 3,
+  );
+  await expect
+    .poll(() => dialog.locator(".paint-legend").innerText())
+    .toMatch(/可编辑\s+2\s*受保护\s+1/);
+  await button("准备补画").click();
+  await button("下载编辑副本").waitFor();
+  const download = async (name: string) => {
+    const downloading = page.waitForEvent("download");
+    await button(name).click();
+    const file = await downloading;
+    const chunks: Buffer[] = [];
+    for await (const chunk of await file.createReadStream()) chunks.push(chunk);
+    await file.delete();
+    return PNG.sync.read(Buffer.concat(chunks));
+  };
+  const edit = await download("下载编辑副本"),
+    mask = await download("下载选区预览");
+  expect(edit.data).toEqual(raw);
+  expect(mask.data[23]).toBe(255);
+  expect(mask.data[3]).toBe(0);
+  await upload(png(red.subarray(0, 36), 3));
+  await dialog.getByRole("alert").filter({ hasText: /3 × 3/ }).waitFor();
+  expect(await button("应用补画候选").isDisabled()).toBe(true);
+  await upload(png(red));
+  await dialog.getByText("回导差异").waitFor();
+  expect((await read()).revision).toBe(source.revision);
+  await page.reload();
+  await open();
+  await dialog.getByText("回导差异").waitFor();
+  const ready = (mode: "difference" | "final") =>
+    dialog.locator(".paint-image." + mode + '[aria-busy="false"]');
+  await ready("final").waitFor();
+  const draftId = await dialog
+    .getByLabel("补画草稿", { exact: true })
+    .inputValue();
+  const draft = success(
+    await client.execute(
+      request("riloom.project.getDraft", { draftId }, { projectId }),
+    ),
+  ).result.draft as Draft;
+  const difference = draft.paintResult!.differenceRef.hash.digest;
+  let release!: () => void, markRequested!: () => void;
+  const requested = new Promise<void>((resolve) => {
+    markRequested = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/v1/commands", async (route) => {
+    const input = route.request().postDataJSON();
+    if (
+      input.command === "riloom.asset.read" &&
+      input.arguments.blob.hash.digest === difference
+    ) {
+      markRequested();
+      await gate;
+    }
+    await route.continue();
+  });
+  try {
+    await button("差异").click();
+    await requested;
+    await dialog.locator('.paint-image.difference[aria-busy="true"]').waitFor();
+    expect(
+      await dialog.getByLabel("已登记的返回图").locator("option").count(),
+    ).toBe(2);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  const colors = await ready("difference")
+    .locator(".paint-overlay")
+    .evaluate((element) => {
+      const g = (element as HTMLCanvasElement).getContext("2d")!;
+      const data = g.getImageData(0, 0, 4, 3).data;
+      const channel = (x: number, y: number, index: number) =>
+        data[(y * 4 + x) * 4 + index];
+      return [channel(1, 1, 1), channel(2, 1, 0), channel(0, 2, 2)];
+    });
+  expect(colors).toEqual([174, 246, 129]);
+  expect(await dialog.locator(".paint-legend").innerText()).toMatch(
+    /实际修改\s+2\s*保护区变化\s+1\s*选区外变化\s+9/,
+  );
+  await button("最终画面").click();
+  const finalPixels = await ready("final").evaluate((element) => {
+    const pixel = (selector: string) =>
+      Array.from(
+        element
+          .querySelector<HTMLCanvasElement>(selector)!
+          .getContext("2d")!
+          .getImageData(1, 1, 1, 1).data,
+      );
+    return { base: pixel(".paint-original"), overlay: pixel(".paint-overlay") };
+  });
+  expect(finalPixels).toEqual({
+    base: [255, 0, 0, 255],
+    overlay: [0, 0, 0, 0],
+  });
+  await button("应用补画候选").click();
+  await dialog.waitFor({ state: "hidden" });
+  const next = await read();
+  const output = next.model.assets!.find(
+    (a) => a.id === next.model.drawItems![0]!.assetId,
+  )!;
+  const expected = Buffer.from(raw);
+  expected.set([255, 0, 0, 255], 20);
+  expected.set([255, 0, 0, 255], 40);
+  expect(await readArtifact(client, projectId, output.pixels)).toEqual(
+    expected,
+  );
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect.poll(async () => (await read()).model).toEqual(source.model);
+  expect(errors).toEqual([]);
+});
+
+it("prepares paint with the keyboard, opts in to a local provider and recovers against another client's revision", async () => {
+  const { page, client, projectId, dialog, button, read, errors } =
+    await startPaint();
+  const before = await read();
+  const area = dialog.getByRole("group", { name: /补画画布/ });
+  await area.focus();
+  for (const key of ["ArrowDown", "ArrowRight", "Space", "ArrowRight", "Space"])
+    await area.press(key);
+  await button("保护区").click();
+  await area.press("Space");
+  await expect
+    .poll(() => dialog.locator(".paint-legend").innerText())
+    .toMatch(/可编辑\s+1\s*受保护\s+1/);
+  await button("准备补画").click();
+  await button("图像提供方").click();
+  expect(await button("生成补画结果").isDisabled()).toBe(true);
+  await dialog.getByRole("checkbox", { name: "允许本次使用编辑副本" }).check();
+  await button("生成补画结果").click();
+  await dialog.getByText("回导差异").waitFor();
+  expect(await dialog.locator(".paint-result").innerText()).toMatch(
+    /实际修改\s+1\s*保护区变化\s+1\s*选区外变化\s+10/,
+  );
+  const fields = {
+    projectId,
+    expectedDraftVersion: 0,
+    expectedStorageGeneration: before.storageGeneration,
+  };
+  const other = success(
+    await client.execute(
+      request(
+        "riloom.asset.import",
+        {
+          name: "另一个入口",
+          pngBase64: image(52, 73, 95, 255).toString("base64"),
+        },
+        fields,
+      ),
+    ),
+  ).result;
+  const otherDraft = other.draft as Draft;
+  const update = success(
+    await client.execute(
+      request(
+        "riloom.project.apply",
+        {
+          draftId: otherDraft.draftId,
+          candidateId: (other.candidate as Candidate).candidateId,
+        },
+        {
+          ...fields,
+          expectedDraftVersion: otherDraft.draftVersion,
+          expectedRevision: before.revision,
+          expectedStateHash: before.stateHash,
+        },
+      ),
+    ),
+  ).result.project as ProjectState;
+  await button("复用返回图并重新准备").click();
+  await button("应用补画候选").click();
+  await dialog.waitFor({ state: "hidden" });
+  const after = await read();
+  expect(after.revision).toBe(update.revision + 1);
+  expect(after.model.drawItems!.at(-1)).toEqual(update.model.drawItems!.at(-1));
+  await page.getByRole("button", { name: "补画", exact: true }).click();
+  const saved = dialog.getByLabel("补画草稿", { exact: true });
+  await expect.poll(() => saved.locator("option").count()).toBe(2);
+  await saved.selectOption({ index: 1 });
+  await button("按当前绘画重新选区").waitFor();
+  expect(await button("应用补画候选").isDisabled()).toBe(true);
+  expect(await button("复用返回图并重新准备").count()).toBe(0);
+  await button("丢弃草稿").click();
+  await button("确认丢弃").click();
+  await button("准备补画").waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  expect(
+    await page
+      .getByRole("button", { name: "补画", exact: true })
+      .evaluate((button) => document.activeElement === button),
+  ).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+it("uses a narrow paint workspace and keeps the old draft intact on a failed reimport", async () => {
+  const { page, dialog, button, upload, read, png, red, errors } =
+    await startPaint();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const width = () => dialog.evaluate((el) => el.scrollWidth - el.clientWidth);
+  await expect.poll(width).toBe(0);
+  await button("全画框可编辑").click();
+  await button("保护区").click();
+  await button("多边形").click();
+  const area = dialog.getByRole("group", { name: /补画画布/ });
+  await area.scrollIntoViewIfNeeded();
+  const box = (await area.boundingBox())!;
+  for (const [x, y] of [
+    [0, 0],
+    [1, 0],
+    [0, 1],
+  ] as const)
+    await page.mouse.click(
+      box.x + (box.width * (x + 0.5)) / 4,
+      box.y + (box.height * (y + 0.5)) / 3,
+    );
+  await dialog.getByRole("button", { name: /闭合多边形/ }).click();
+  await expect
+    .poll(() => dialog.locator(".paint-legend").innerText())
+    .toMatch(/受保护\s+3/);
+  await button("准备补画").click();
+  await button("导入补画结果").waitFor();
+  await upload(png(red));
+  await dialog.getByText("回导差异").waitFor();
+  await expect.poll(width).toBe(0);
+  const before = await read();
+  await upload(png(red.subarray(0, 36), 3));
+  await dialog.getByRole("alert").filter({ hasText: /3 × 3/ }).waitFor();
+  expect((await read()).revision).toBe(before.revision);
+  expect(await button("应用上次候选").isEnabled()).toBe(true);
+  await expect.poll(width).toBe(0);
+  await button("应用上次候选").click();
+  await dialog.waitFor({ state: "hidden" });
+  expect((await read()).revision).toBe(before.revision + 1);
+  expect(errors).toEqual([]);
+});
 it("imports PNG through Studio and renders real WebGL layers with linear alpha", async () => {
   const { page, projectId, client } = await setup();
   const errors: string[] = [];

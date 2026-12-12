@@ -85,10 +85,18 @@
         "docs/design/studio.md"
       ],
       "plannedModules": [
+        "contracts",
+        "core",
+        "image",
         "authoring",
         "adapters/image-provider",
         "application",
-        "storage"
+        "storage",
+        "apps/service",
+        "apps/studio",
+        "apps/cli",
+        "apps/mcp",
+        "sdk"
       ],
       "acceptanceIds": [
         "T02"

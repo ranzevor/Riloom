@@ -9,6 +9,7 @@ import { Editor } from "./editor.js";
 import { Viewport } from "./viewport.js";
 import { DrawingPanel, DrawingProperties } from "./drawing-panel.js";
 import { BackupPanel } from "./backup-panel.js";
+import { PaintButton } from "./paint-panel.js";
 import "./style.css";
 
 function Workbench({ editor }: { editor: Editor }) {
@@ -271,6 +272,18 @@ function Workbench({ editor }: { editor: Editor }) {
         )}
         <div className="canvas-toolbar">
           <span>{state.project ? "模型制作" : "工作区"}</span>
+          {state.project && (
+            <PaintButton
+              key={
+                state.project.model.projectId +
+                ":" +
+                state.project.storageGeneration
+              }
+              editor={editor}
+              state={state}
+              busy={busy}
+            />
+          )}
           <span>
             {state.project
               ? state.project.model.canvas.width +

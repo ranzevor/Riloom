@@ -9,6 +9,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@riloom/authoring": "workspace:*",
     "@riloom/contracts": "workspace:*",
     "react": "19.3.1",
     "react-dom": "19.3.1",

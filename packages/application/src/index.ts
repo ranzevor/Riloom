@@ -1,9 +1,4 @@
-import {
-  createHash,
-  createHmac,
-  randomUUID,
-  timingSafeEqual,
-} from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   commands,
   RiloomError,
@@ -18,12 +13,7 @@ import {
   type StateHash,
   type BlobRef,
 } from "@riloom/contracts";
-import {
-  applyChanges,
-  asJson,
-  canonicalJson,
-  validateModel,
-} from "@riloom/core";
+import { applyChanges, asJson, validateModel } from "@riloom/core";
 import type {
   ProjectTransaction,
   WorkspacePersistence,
@@ -46,6 +36,26 @@ export {
   type PreparedArtwork,
 } from "./artwork.js";
 export * from "./ports.js";
+export { hashValue, sameHash } from "./preconditions.js";
+import { hashValue, sameHash, requireDraft } from "./preconditions.js";
+import {
+  currentPaintCandidate,
+  paintInfo,
+  paintWork,
+  preparePaint,
+  receivePaint,
+  registerPaintReturn,
+  type PaintPublication,
+} from "./paint.js";
+import {
+  acceptPaintJob,
+  cancelDraftJobs,
+  controlPaintJob,
+  readJob,
+} from "./paint-jobs.js";
+export { dispatchPaintJob, pendingJob } from "./paint-jobs.js";
+export { validatePreparation, validatePaintCandidate } from "./paint.js";
+export type { PaintWork, PaintAssembly } from "./paint-work.js";
 
 interface ArtworkPlan {
   key: string;
@@ -78,38 +88,10 @@ interface ImportResult extends ImportBase {
   result: PreparedArtwork;
 }
 
-export function hashValue(value: unknown): StateHash {
-  return {
-    algorithm: "sha256",
-    digest: createHash("sha256").update(canonicalJson(value)).digest("hex"),
-  };
-}
-export function sameHash(a: StateHash, b: StateHash): boolean {
-  return (
-    a?.algorithm === "sha256" &&
-    b?.algorithm === "sha256" &&
-    a.digest === b.digest
-  );
-}
 function rejectReuse(receipt: Receipt, inputHash: StateHash): Receipt {
   if (!sameHash(receipt.inputHash, inputHash))
     throw new RiloomError("REQUEST_ID_REUSED", "请求标识已用于另一组输入");
   return receipt;
-}
-function requireDraft(
-  tx: ProjectTransaction,
-  id: string,
-  expected: number | undefined,
-): Draft {
-  const draft = tx.draft(id);
-  if (!draft) throw new RiloomError("NOT_FOUND", "草稿不存在");
-  if (draft.draftStatus !== "editing" || draft.draftVersion !== expected)
-    throw new RiloomError("REVISION_CONFLICT", "草稿版本已变化", {
-      draftId: id,
-      draftVersion: draft.draftVersion,
-      draftStatus: draft.draftStatus,
-    });
-  return draft;
 }
 function requireStorage(
   tx: ProjectTransaction,
@@ -140,6 +122,8 @@ function importBase(
 ) {
   const args = request.arguments;
   const previous = args.draftId ? tx.draft(args.draftId as string) : null;
+  if (previous?.kind === "paint")
+    throw new RiloomError("INVALID_INPUT", "请使用补画回导命令更新补画草稿");
   if (previous)
     requireDraft(tx, previous.draftId, request.expectedDraftVersion);
   else if (request.expectedDraftVersion !== 0)
@@ -177,6 +161,8 @@ function draftBase(tx: ProjectTransaction, request: CommandRequest) {
   const old = tx.draft(fields.draftId);
   if (old) {
     requireDraft(tx, fields.draftId, request.expectedDraftVersion);
+    if (old.kind === "paint")
+      throw new RiloomError("INVALID_INPUT", "补画准备与草稿种类在创建后固定");
     if (
       old.editorId !== fields.editorId ||
       old.baseRevision !== fields.baseRevision ||
@@ -261,6 +247,7 @@ export class Application {
     const input = validateRequest(value);
     const request =
       input.command === "riloom.project.saveDraft" ||
+      input.command.startsWith("riloom.authoring.paint.") ||
       input.command.startsWith("riloom.asset.import")
         ? structuredClone(input)
         : input;
@@ -370,6 +357,9 @@ export class Application {
       return store.read((tx) => {
         let result: Record<string, unknown>;
         switch (request.command) {
+          case "riloom.job.get":
+            result = { job: readJob(tx, request.arguments.jobId as string) };
+            break;
           case "riloom.asset.read": {
             const data = tx.readBlob(request.arguments.blob as BlobRef);
             const offset =
@@ -400,7 +390,8 @@ export class Application {
           case "riloom.project.getDraft": {
             const draft = tx.draft(request.arguments.draftId as string);
             if (!draft) throw new RiloomError("NOT_FOUND", "草稿不存在");
-            result = { draft, base: tx.modelAt(draft.baseRevision) };
+            const base = tx.modelAt(draft.baseRevision);
+            result = { draft, base, ...paintInfo(tx, draft, base) };
             break;
           }
           case "riloom.project.listDrafts":
@@ -425,6 +416,44 @@ export class Application {
     const active = this.activeArtwork.get(key);
     if (active && !sameHash(active.inputHash, inputHash))
       throw new RiloomError("REQUEST_ID_REUSED", "请求标识已用于另一组输入");
+    if (
+      (request.command === "riloom.authoring.paint.prepare" &&
+        !request.arguments.reuse) ||
+      request.command === "riloom.authoring.paint.receive"
+    ) {
+      const initial = store.read(
+        (tx) => tx.receipt(request.requestId) ?? tx.state().storageGeneration,
+      );
+      if (typeof initial !== "string") return rejectReuse(initial, inputHash);
+      this.requireVersion(request);
+      return {
+        key,
+        inputHash,
+        jobs: [
+          () =>
+            this.workspace.openProject(request.projectId!).read((tx) => {
+              const { storageGeneration } = tx.state();
+              if (storageGeneration !== initial)
+                throw new RiloomError(
+                  "PERMISSION_DENIED",
+                  "补画期间工程存储已变化",
+                );
+              requireStorage(tx, request, storageGeneration);
+              return paintWork(tx, request);
+            }),
+        ],
+        finish: (result) => {
+          if (result instanceof RiloomError)
+            return this.writeProject(request, inputHash, result);
+          if (!("kind" in result))
+            throw new RiloomError("INTERNAL_ERROR", "缺少补画结果");
+          return this.writeProject(request, inputHash, {
+            storageGeneration: initial,
+            paint: result,
+          });
+        },
+      };
+    }
     const saving = request.command === "riloom.project.saveDraft";
     if (
       saving ||
@@ -499,7 +528,7 @@ export class Application {
       const encoded = (psd ? args.psdBase64 : args.pngBase64) as string;
       const source = Buffer.from(encoded, "base64");
       const finish = (result: ArtworkResult | RiloomError) => {
-        if ("legacyKeys" in result)
+        if ("legacyKeys" in result || "kind" in result)
           throw new RiloomError("INTERNAL_ERROR", "缺少素材导入结果");
         return this.writeProject(
           request,
@@ -536,7 +565,7 @@ export class Application {
   private writeProject(
     request: CommandRequest,
     inputHash: StateHash,
-    artwork?: ImportResult | VerifiedDraft | RiloomError,
+    artwork?: ImportResult | VerifiedDraft | PaintPublication | RiloomError,
   ): Receipt {
     const spec = commands[request.command as keyof typeof commands];
     const store = this.workspace.openProject(request.projectId!);
@@ -570,6 +599,20 @@ export class Application {
             output.afterRevision = after.revision;
             output.stateHash = after.stateHash;
           }
+          if (request.command === "riloom.authoring.paint.run")
+            output.status = "accepted";
+          if (request.command.startsWith("riloom.authoring.paint.")) {
+            for (const field of [
+              "editImageRef",
+              "selectionPreviewRef",
+              "returnAssetRef",
+              "finalImageRef",
+              "differenceRef",
+            ]) {
+              if (result[field])
+                output.artifactRefs.push(result[field] as BlobRef);
+            }
+          }
           return output;
         });
       } catch (error) {
@@ -597,9 +640,24 @@ export class Application {
     request: CommandRequest,
     operationId: string,
     imported: Change[] = [],
-    preparation?: ImportResult | VerifiedDraft,
+    preparation?: ImportResult | VerifiedDraft | PaintPublication,
   ): Record<string, unknown> {
     const args = request.arguments;
+    const paint =
+      preparation && "paint" in preparation ? preparation.paint : undefined;
+    switch (request.command) {
+      case "riloom.authoring.paint.prepare":
+        return preparePaint(tx, request, operationId, paint);
+      case "riloom.authoring.paint.register":
+        return registerPaintReturn(tx, request, operationId);
+      case "riloom.authoring.paint.receive":
+        return receivePaint(tx, request, operationId, paint);
+      case "riloom.authoring.paint.run":
+        return acceptPaintJob(tx, request, operationId, hashValue(request));
+      case "riloom.job.cancel":
+      case "riloom.job.resume":
+        return controlPaintJob(tx, request, operationId);
+    }
     if (
       request.command === "riloom.asset.import" ||
       request.command === "riloom.asset.importPsd"
@@ -703,6 +761,8 @@ export class Application {
         args.draftId as string,
         request.expectedDraftVersion,
       );
+      if (draft.kind === "paint")
+        cancelDraftJobs(tx, draft.draftId, operationId);
       draft.draftStatus = "discarded";
       draft.draftVersion++;
       tx.saveDraft(draft);
@@ -715,6 +775,8 @@ export class Application {
         args.draftId as string,
         request.expectedDraftVersion,
       );
+      if (draft.kind === "paint")
+        return { candidate: currentPaintCandidate(tx, draft) };
       const base = tx.modelAt(draft.baseRevision);
       if (!sameHash(hashValue(base), draft.baseStateHash))
         throw new RiloomError("DATA_CORRUPT", "草稿基线记录损坏");
@@ -764,6 +826,13 @@ export class Application {
           "REVISION_CONFLICT",
           "候选与当前工程或草稿版本不符",
         );
+      if (draft.kind === "paint") {
+        if (
+          currentPaintCandidate(tx, draft).candidateId !== candidate.candidateId
+        )
+          throw new RiloomError("REVISION_CONFLICT", "补画候选已更新");
+        cancelDraftJobs(tx, draft.draftId, operationId);
+      }
       const calculated = applyChanges(state.model, candidate.changes);
       const project = tx.apply(
         calculated.model,

@@ -64,6 +64,120 @@ async function savedBoatReorder() {
   return { f, editor, projectId, sail, lamp };
 }
 describe("Studio editing", () => {
+  it("recovers interrupted paint preparation, registration, return and application with the original request identities", async () => {
+    const pending = new Map<string, string>();
+    const calls = new Map<string, string[]>();
+    const { f, editor, storage } = setup((base) => async (input) => {
+      const response = await base(input);
+      if (!pending.has(input.command)) return response;
+      const all = calls.get(input.command) ?? [];
+      all.push(input.requestId);
+      calls.set(input.command, all);
+      if (!pending.get(input.command)) {
+        pending.set(input.command, input.requestId);
+        throw new RiloomError("EFFECT_UNRESOLVED", "response lost");
+      }
+      return response;
+    });
+    const { projectId } = f.create();
+    await editor.open(projectId);
+    await editor.importPng(
+      "绣片",
+      colorPng([2, 2, 3, 1, 0, 7, 6, 0], []).toString("base64"),
+    );
+    await editor.apply();
+    const item = f.project(projectId).model.drawItems![0]!;
+    editor.selectDrawing(item.id);
+    const paint = editor.paintSession();
+    await paint.open();
+    const direct = storage.getItem("riloom.draft." + projectId);
+    for (const name of [
+      "authoring.paint.prepare",
+      "authoring.paint.register",
+      "authoring.paint.receive",
+      "project.apply",
+    ])
+      pending.set("riloom." + name, "");
+    await paint.prepare({
+      editable: [
+        [
+          { x: 0, y: 0 },
+          { x: 2, y: 0 },
+          { x: 2, y: 1 },
+          { x: 0, y: 1 },
+        ],
+      ],
+      protected: [],
+    });
+    expect(paint.getSnapshot().retry).toBe(true);
+    await paint.retry();
+    const draft = paint.getSnapshot().detail!.draft;
+    expect(draft.draftVersion).toBe(1);
+    expect(storage.getItem("riloom.draft." + projectId)).toBe(direct);
+    const bytes = colorPng([18, 20, 235, 1, 55, 66, 77, 0], []);
+    await paint.importFile(
+      new File([Uint8Array.from(bytes)], "repaint.png", { type: "image/png" }),
+    );
+    expect(paint.getSnapshot().retry).toBe(true);
+    await paint.retry();
+    expect(paint.getSnapshot().retry).toBe(true);
+    await paint.retry();
+    expect(paint.getSnapshot().detail!.draft.draftVersion).toBe(2);
+    await paint.apply();
+    expect(paint.getSnapshot().retry).toBe(true);
+    await paint.retry();
+    expect(paint.getSnapshot().applied).toBe(true);
+    expect(f.project(projectId).revision).toBe(2);
+    expect(f.project(projectId).model.assets).toHaveLength(2);
+    expect(calls.size).toBe(4);
+    for (const [name, ids] of calls)
+      expect(ids).toEqual([pending.get(name), pending.get(name)]);
+    paint.dispose();
+  });
+  it("keeps ordinary edits independent and requires applied frame changes before paint preparation", async () => {
+    const { f, editor, projectId, base } = await openPaperBoat();
+    const drawing = base.drawItems![0]!;
+    editor.selectDrawing(drawing.id);
+    editor.updateDrawing(drawing.id, { x: -2.25, y: 5.5 });
+    const session = editor.paintSession();
+    await session.open();
+    const selection = {
+      editable: [
+        [
+          { x: 0, y: 0 },
+          { x: 1, y: 0 },
+          { x: 1, y: 1 },
+          { x: 0, y: 1 },
+        ],
+      ],
+      protected: [],
+    };
+    await session.prepare(selection);
+    expect(session.getSnapshot().error).toContain("先应用");
+    await session.applyDirect();
+    editor.addParameter();
+    await editor.save();
+    const id = editor.getSnapshot().parameters[0]!.id;
+    await session.prepare(selection);
+    const draft = session.getSnapshot().detail!.draft;
+    expect(draft.paintPreparation?.frame).toMatchObject({ x: -2.25, y: 5.5 });
+    const data = await session.readBytes(draft.paintPreparation!.editImageRef);
+    await session.importFile(
+      new File([data], "unchanged.png", { type: "image/png" }),
+    );
+    await session.apply();
+    expect(editor.getSnapshot().parameters[0]!.id).toBe(id);
+    expect(f.project(projectId).model.parameters).toEqual([]);
+    expect(editor.getSnapshot().error).toContain("已保留");
+    await editor.rebase();
+    await editor.apply();
+    expect(f.project(projectId).model.parameters[0]!.id).toBe(id);
+    expect(f.project(projectId).model.drawItems![0]!.assetId).not.toBe(
+      drawing.assetId,
+    );
+    expect(f.project(projectId).model.formatVersion).toBe("1.5.0");
+    session.dispose();
+  });
   it.each([
     ["1.0.0", "png", "1.1.0"],
     ["1.1.0", "png", "1.1.0"],

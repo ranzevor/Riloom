@@ -46,7 +46,7 @@ sRGB 素材沿用原通道与精度，几何和分层操作以实际工作副本
 
 #### 工程 1.4.0 的颜色引用
 
-带源 ICC 或根据 PNG 色彩参数构造 ICC 时，工程使用 1.4.0。保留原来的 `source`、`pixels`、`bitDepth` 和 `psdLayer` 语义。`colorSource` 区分 `icc`、`png-cicp` 和 `png-chrm-gama`，`colorSpace` 表示工作色域。PSD 根分组用 `document.profile` 保留配置，即使文档只有空分组也可读回。各像素层共享该配置，独立存储通道，灰度遮罩不参与颜色变换。
+带源 ICC 或根据 PNG 色彩参数构造 ICC 时，工程最低需要 1.4.0。保留原来的 `source`、`pixels`、`bitDepth` 和 `psdLayer` 语义。`colorSource` 区分 `icc`、`png-cicp` 和 `png-chrm-gama`，`colorSpace` 表示工作色域。PSD 根分组用 `document.profile` 保留配置，即使文档只有空分组也可读回。各像素层共享该配置，独立存储通道，灰度遮罩不参与颜色变换。
 
 由 PNG 的 cICP 或 cHRM 与 gAMA 构造的配置采用 [ICC 4.3 显示配置格式](https://www.color.org/specification/ICC1v43_2010-12.pdf)。`desc` 记录所用颜色块和参数，`cprt` 使用空文本记录，`chad` 保存从源白点到 D50 的色适应矩阵。嵌入的 ICC 保留原始字节。可通过 `riloom.asset.read` 读取 `working.profile` 或 PSD 的 `document.profile`。
 
@@ -86,6 +86,16 @@ Controller、Mesh 和 Keyform 的几何配置遵循[控制与关键形算法](au
 
 补画草稿的 paintPreparation 保存来源身份、drawItemId、源 Asset 与工作像素引用、画框/原点、E/P 掩码、PNG 格式和双向转换及回位配置。草稿 kind 与这些准备字段在创建后固定，修改只读字段返回 INVALID_INPUT，调整补画范围时新建准备。回导只更新版本化 ChangeSet、候选和输入引用。派生 Asset 的来源关联准备、返回素材及选定转换，全部引用进入草稿、候选和历史的保留闭包。自有不可变编辑副本与制作者另存的可编辑文件分别管理。
 
+#### 工程 1.5.0 的补画来源
+
+首版 `riloom.paint/1` 对 RGBA8 与 RGBA16 采用双向恒等映射，按工作副本精度复制 sRGB 直通通道。准备记录中的 frame 包含绘画的工程坐标 x、y 和素材宽高。原点可为负数或小数。掩码以源纹素为单位，每行从左向右、从上到下紧排，每个纹素一个值为 0 或 1 的字节。editableMaskRef 与 protectedMaskRef 分别保留原始 E、P，editablePixels 计入 E 中未受保护的纹素。准备和回导都不推进模型修订。
+
+派生 Asset 的 source 是组装后的 sRGB PNG，pixels 为对应的直通通道。paint 保存原准备、draftId、returnAssetRef 和 differenceRef。sourceAssetId 与 sourceRevision 定位来源修订中的原素材，sourcePixels 单独指向其工作像素。dependencyHash 覆盖素材身份和内容、画框、工作颜色配置、绘画遮罩、祖先分组和遮罩。回导候选按需先将格式升至 1.5.0，再添加派生素材并更新所选绘画的 assetId。逆操作先恢复引用，再移除派生素材和还原版本。
+
+SQLite 的 project.sqlite 在首份补画草稿成功保存的事务中使用 user_version 3，新增返回素材、未完成分段和提供方任务表。旧工程仅打开时不触发这次升级。模型撤销不删除补画记录或回退数据库版本。持有这些记录的工程及备份需要支持该数据库版本的客户端。备份校验核对来源修订、掩码、候选正逆操作、任务与原回执以及各内容引用。
+
+具体字段与命令见[补画与草稿命令](commands-and-tasks.md#paint-and-draft-commands)。
+
 ## 3. 工作工程与交换包
 
 工作工程是自包含目录：
@@ -124,7 +134,7 @@ ZIP 成员类型限定为常规文件和目录。根 manifest.json 的 files 精
 
 ### 分层 PSD 的数据格式
 
-未嵌入 ICC 的 PSD 无像素遮罩时最低需要工程 1.2.0，带像素遮罩时最低需要 1.3.0。带 ICC 的 PSD 使用 1.4.0。导入命令只在当前版本低于所需版本时加入 `setFormat`。同一批变更中，必须先升级格式，再写入依赖新版本的素材、层级或遮罩。撤销时先移除这些内容，再还原格式。根分组的 `document` 保存原始文件引用及 PSD 画框宽高。图层坐标以原始画框左上角为原点，导入时与工程原点对齐。未保存合成预览的 PSD 同样从独立图层重建画面。每个像素层的 Asset 共享原文件引用，用 `psdLayer` 标识在自底向上、分组优先遍历中的来源序号。`pixels` 指向该层完整的直通 RGBA8 通道。透明区域的 RGB 和部分透明的 Alpha 均予保留。服务通过应用端口装配 `adapters/psd`，适配器使用 MIT 许可的 ag-psd 读取文件记录，通道按 PSD 的原始、行程或 ZIP 编码解码。[PSD 格式](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) · [ag-psd](https://www.npmjs.com/package/ag-psd/v/34.2.5)
+未嵌入 ICC 的 PSD 无像素遮罩时最低需要工程 1.2.0，带像素遮罩时最低需要 1.3.0。带 ICC 的 PSD 最低需要 1.4.0。导入命令只在当前版本低于所需版本时加入 `setFormat`。同一批变更中，必须先升级格式，再写入依赖新版本的素材、层级或遮罩。撤销时先移除这些内容，再还原格式。根分组的 `document` 保存原始文件引用及 PSD 画框宽高。图层坐标以原始画框左上角为原点，导入时与工程原点对齐。未保存合成预览的 PSD 同样从独立图层重建画面。每个像素层的 Asset 共享原文件引用，用 `psdLayer` 标识在自底向上、分组优先遍历中的来源序号。`pixels` 指向该层完整的直通 RGBA8 通道。透明区域的 RGB 和部分透明的 Alpha 均予保留。服务通过应用端口装配 `adapters/psd`，适配器使用 MIT 许可的 ag-psd 读取文件记录，通道按 PSD 的原始、行程或 ZIP 编码解码。[PSD 格式](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) · [ag-psd](https://www.npmjs.com/package/ag-psd/v/34.2.5)
 
 `groups` 保存分组身份、名称、显隐、透明度、合成模式和同级顺序。分组和绘画通过可选的 `parentId` 指向父组。独立的分组记录保留合法空组。同级的分组和绘画共用 `drawOrder` 与 `orderToken` 排序。普通半透明组在透明背景上完成内部合成，再将组透明度施加一次。备份和历史同时保留原文件与图层像素，撤销首次导入可恢复先前的工程格式。
 

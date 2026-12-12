@@ -43,6 +43,7 @@ import {
 import {
   hashValue,
   sameHash,
+  validatePaintCandidate,
   type CreateProjectInput,
   type HistoryGroup,
   type ProjectPersistence,
@@ -66,6 +67,13 @@ import {
 } from "./backup-files.js";
 
 import { writeBlobFile, readBlobFile, copyBlobFiles } from "./blobs.js";
+import {
+  PaintRecords,
+  paintTables,
+  hasPaintTables,
+  checkStoredPaint,
+  checkStoredJobs,
+} from "./paint.js";
 
 const applicationId = 0x52494c4d;
 function parse<T>(value: string): T {
@@ -78,7 +86,7 @@ function parse<T>(value: string): T {
 function database(
   filename: string,
   initialize: boolean,
-  maxVersion = 2,
+  maxVersion = 3,
   readOnly = false,
 ): DatabaseSync {
   if (!initialize && !existsSync(filename))
@@ -203,11 +211,16 @@ function initializeProject(
   }
   flushFile(filename);
 }
-class ProjectTransactionImpl implements ProjectTransaction {
+class ProjectTransactionImpl
+  extends PaintRecords
+  implements ProjectTransaction
+{
   constructor(
-    private readonly db: DatabaseSync,
+    db: DatabaseSync,
     private readonly directory: string,
-  ) {}
+  ) {
+    super(db);
+  }
   blobs(): BlobRef[] {
     if (
       !this.db
@@ -391,6 +404,7 @@ class ProjectTransactionImpl implements ProjectTransaction {
     return this.get("draftsVersion");
   }
   saveDraft(draft: Draft): void {
+    if (draft.kind === "paint") this.preparePaintTables(draft);
     this.db
       .prepare(
         "INSERT INTO drafts VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
@@ -562,6 +576,7 @@ function validateStoredProject(
         .user_version >= 2
     )
       expectedTables.push("blobs");
+    if (hasPaintTables(db)) expectedTables.push(...paintTables);
     const definitions = db
       .prepare(
         "SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
@@ -650,6 +665,16 @@ function validateStoredProject(
         !["editing", "applied", "discarded"].includes(draft.draftStatus)
       )
         throw new RiloomError("DATA_CORRUPT", "草稿状态无效");
+      if (draft.kind === "paint") {
+        if (!hasPaintTables(db))
+          throw new RiloomError("DATA_CORRUPT", "补画存储版本不符");
+        checkStoredPaint(tx, draft, models.get(draft.baseRevision)!);
+      } else if (
+        draft.kind !== undefined ||
+        draft.paintPreparation ||
+        draft.paintResult
+      )
+        throw new RiloomError("DATA_CORRUPT", "草稿种类无效");
       validateChanges(
         draft.baseRevision,
         draft.baseStateHash,
@@ -670,6 +695,13 @@ function validateStoredProject(
         !["ready", "applied"].includes(candidate.status)
       )
         throw new RiloomError("DATA_CORRUPT", "候选状态无效");
+      if (draft.kind === "paint")
+        validatePaintCandidate(
+          tx,
+          draft,
+          candidate,
+          models.get(candidate.sourceRevision)!,
+        );
       validateChanges(
         candidate.sourceRevision,
         candidate.sourceStateHash,
@@ -684,12 +716,20 @@ function validateStoredProject(
       if (
         receipt.requestId !== row.request_id ||
         receipt.scope.projectId !== state.model.projectId ||
-        !["succeeded", "failed"].includes(receipt.status) ||
+        (!["succeeded", "failed"].includes(receipt.status) &&
+          !(
+            receipt.status === "accepted" &&
+            receipt.command === "riloom.authoring.paint.run" &&
+            tx.paintJob(receipt.result.jobId as string)?.rootOperationId ===
+              receipt.operationId
+          )) ||
         !sameHash(receipt.inputHash, receipt.inputHash) ||
         !/^[a-f0-9]{64}$/.test(receipt.inputHash.digest)
       )
         throw new RiloomError("DATA_CORRUPT", "工程回执记录无效");
+      tx.requireBlobs(receipt.artifactRefs ?? []);
     }
+    checkStoredJobs(tx, state.model.projectId);
     for (const row of db
       .prepare("SELECT changes,inverse FROM history_groups")
       .all() as { changes: string; inverse: string }[]) {
@@ -1180,7 +1220,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     state: ProjectState;
   } {
     const manifest = readBackup(directory),
-      db = database(path.join(directory, "project.sqlite"), false, 2, true);
+      db = database(path.join(directory, "project.sqlite"), false, 3, true);
     try {
       const state = transaction(db, false, () =>
         validateStoredProject(db, directory),
@@ -1224,7 +1264,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
       db = database(
         path.join(this.target(row.directory), "project.sqlite"),
         false,
-        2,
+        3,
         true,
       );
       const state = transaction(db, false, () =>
@@ -1494,7 +1534,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
                 "工程已变化，请重新创建备份",
               );
             project.db.prepare("VACUUM main INTO ?").run(partial);
-            const copy = database(partial, false, 2, true);
+            const copy = database(partial, false, 3, true);
             let captured: ProjectState;
             let references: BlobRef[];
             try {
@@ -1691,6 +1731,35 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     }
   }
 
+  projectsWithPaintJobs(): string[] {
+    const pending: string[] = [];
+    for (const { projectId, directory } of this.listProjects().items) {
+      let db: DatabaseSync | undefined;
+      try {
+        db = database(
+          path.join(this.target(directory), "project.sqlite"),
+          false,
+          3,
+          true,
+        );
+        if (
+          hasPaintTables(db) &&
+          db
+            .prepare(
+              "SELECT 1 FROM paint_jobs WHERE json_extract(data,'$.status') IN ('queued','running','cancelling') LIMIT 1",
+            )
+            .get()
+        )
+          pending.push(projectId);
+      } catch {
+        // Opening the affected project reports its own read/ownership error.
+        // Other projects can still recover their independent queues.
+      } finally {
+        db?.close();
+      }
+    }
+    return pending;
+  }
   openProject(projectId: string): ProjectPersistence {
     const existing = this.opened.get(projectId);
     if (existing) return existing;

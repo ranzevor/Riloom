@@ -15,6 +15,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@riloom/authoring": "workspace:*",
     "@riloom/contracts": "workspace:*",
     "@riloom/core": "workspace:*",
     "@riloom/image": "workspace:*"
