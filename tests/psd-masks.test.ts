@@ -204,6 +204,44 @@ it("reads the PSD, three mask planes and unmodified RGBA separately after applyi
         throw new Error(`unexpected hit at ${x},${y}`);
     }
   expect(maxError).toBeLessThan(1e-10);
+
+  const moved = [red!, { ...blue!, x: 8.5000001 }];
+  const view = { x: 0, y: 0, scale: 1, width: 256, height: 256 };
+  // The model keeps the exact edit. At screen precision the linked mask starts at 16.5.
+  expect(hitTest(moved, sources, 16.5, 10.5, model.groups, masks)).toBe(
+    red!.id,
+  );
+  expect(hitTest(moved, sources, 16, 10, model.groups, masks, view)).toBe(
+    blue!.id,
+  );
+  expect(
+    sampleComposite(moved, sources, 16, 10, model.groups, masks, view)[2],
+  ).toBeGreaterThan(0);
+  for (const [size, x, y] of [
+    [608, 99, 123],
+    [224, 36, 45],
+    [432, 54, 94],
+    [176, 22, 38],
+  ] as const) {
+    const scale = (size / 256) * 0.8,
+      offset = (size - 256 * scale) / 2;
+    const zoomed = { width: size, height: size, x: offset, y: offset, scale };
+    const expected = size === 608 || size === 224 ? red!.id : null;
+    expect(
+      hitTest(model.drawItems!, sources, x, y, model.groups, masks, zoomed),
+    ).toBe(expected);
+    expect(
+      sampleComposite(
+        model.drawItems!,
+        sources,
+        x,
+        y,
+        model.groups,
+        masks,
+        zoomed,
+      )[3],
+    ).toBeCloseTo(expected ? 192 / 255 : 0, 10);
+  }
   masks.delete(blue!.mask!.coverage!.hash.digest);
   expect(hitTest(model.drawItems!, sources, 20, 12, model.groups, masks)).toBe(
     red!.id,

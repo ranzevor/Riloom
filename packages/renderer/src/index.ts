@@ -30,8 +30,7 @@ function maskOrigin(
 function maskFactor(
   node: DrawItem | LayerGroup,
   masks: MaskPixels | undefined,
-  x: number,
-  y: number,
+  locate: LocatePixel,
 ): number {
   const mask = activeMask(node);
   if (!mask) return 1;
@@ -40,8 +39,7 @@ function maskFactor(
     const data = masks?.get(mask.coverage.hash.digest);
     if (!data || data.length !== mask.width * mask.height) return 0;
     const [left, top] = maskOrigin(node, mask);
-    const px = Math.floor(x - left),
-      py = Math.floor(y - top);
+    const [px, py] = locate(left, top);
     if (px >= 0 && px < mask.width && py >= 0 && py < mask.height)
       value = data[py * mask.width + px]!;
   }
@@ -66,9 +64,8 @@ function srgb(value: number): number {
     ? value * 12.92
     : 1.055 * value ** (1 / 2.4) - 0.055;
 }
-function pixelIndex(item: DrawItem, source: PixelSource, x: number, y: number) {
-  const px = Math.floor(x - item.x),
-    py = Math.floor(y - item.y);
+function pixelIndex(item: DrawItem, source: PixelSource, locate: LocatePixel) {
+  const [px, py] = locate(item.x, item.y);
   return px < 0 ||
     py < 0 ||
     px >= source.asset.width ||
@@ -76,6 +73,7 @@ function pixelIndex(item: DrawItem, source: PixelSource, x: number, y: number) {
     ? -1
     : (py * source.asset.width + px) * 4;
 }
+// Without a view, inputs are project coordinates. With a view, they are framebuffer coordinates.
 export function hitTest(
   items: readonly DrawItem[],
   sources: ScenePixels,
@@ -83,11 +81,13 @@ export function hitTest(
   y: number,
   groups: readonly LayerGroup[] = [],
   masks?: MaskPixels,
+  view?: ViewTransform,
 ): string | null {
+  const locate = locatePixel(x, y, view);
   function visit(nodes: LayerNode[]): string | null {
     for (let i = nodes.length - 1; i >= 0; i--) {
       const node = nodes[i]!;
-      if (!node.visible || !node.opacity || !maskFactor(node, masks, x, y))
+      if (!node.visible || !node.opacity || !maskFactor(node, masks, locate))
         continue;
       if ("children" in node) {
         const hit = visit(node.children);
@@ -95,7 +95,7 @@ export function hitTest(
       } else {
         const source = sources.get(node.assetId);
         if (!source) continue;
-        const at = pixelIndex(node, source, x, y);
+        const at = pixelIndex(node, source, locate);
         if (at >= 0 && channelAt(source, at + 3) > 0) return node.id;
       }
     }
@@ -111,19 +111,21 @@ export function sampleComposite(
   y: number,
   groups: readonly LayerGroup[] = [],
   masks?: MaskPixels,
+  view?: ViewTransform,
 ): Rgba {
+  const locate = locatePixel(x, y, view);
   function sample(nodes: LayerNode[]): Rgba {
     const result: Rgba = [0, 0, 0, 0];
     for (const node of nodes) {
       if (!node.visible || !node.opacity) continue;
-      const opacity = node.opacity * maskFactor(node, masks, x, y);
+      const opacity = node.opacity * maskFactor(node, masks, locate);
       if (!opacity) continue;
       let pixel: Rgba;
       if ("children" in node) pixel = sample(node.children);
       else {
         const source = sources.get(node.assetId);
         if (!source) continue;
-        const at = pixelIndex(node, source, x, y);
+        const at = pixelIndex(node, source, locate);
         if (at < 0) continue;
         const a = channelAt(source, at + 3);
         pixel = [
@@ -156,7 +158,7 @@ function isolationDepth(nodes: LayerNode[]): number {
 const vertex = `#version 300 es
 in vec2 corner;
 uniform vec2 viewport;
-uniform vec4 view;
+uniform vec3 view;
 uniform vec2 origin;
 uniform vec2 size;
 void main() {
@@ -170,15 +172,12 @@ const maskShader = `uniform sampler2D coverageImage;
 uniform vec4 maskBounds;
 uniform float maskDefault;
 uniform float maskDensity;
-uniform vec4 view;
+uniform highp sampler2D coordinates;
 vec2 sourcePixel(vec2 origin) {
-  vec2 offset = vec2(gl_FragCoord.x, view.w - gl_FragCoord.y) - view.xy;
-  vec2 pixel = floor(offset / view.z - origin);
-  // GPU division can round across an exact texel edge. Test the projected
-  // boundaries so the lower edge is included and the upper edge is excluded.
-  vec2 low = (origin + pixel) * view.z;
-  vec2 high = (origin + pixel + 1.0) * view.z;
-  return pixel + step(high, offset) - (1.0 - step(low, offset));
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  vec2 point = vec2(texelFetch(coordinates, ivec2(at.x, 0), 0).r,
+                    texelFetch(coordinates, ivec2(at.y, 0), 0).g);
+  return floor(point - origin);
 }
 bool inside(vec2 point, vec2 extent) {
   return all(greaterThanEqual(point, vec2(0.0))) && all(lessThan(point, extent));
@@ -239,15 +238,22 @@ export interface ViewTransform {
   width: number;
   height: number;
 }
-// WebGL evaluates coverage at the center of the framebuffer pixel.
-export function viewportPoint(
-  view: ViewTransform,
-  x: number,
-  y: number,
-): [number, number] {
-  const coordinate = (pixel: number, origin: number) =>
-    Math.fround(Math.fround(Math.floor(pixel) + 0.5 - origin) / view.scale);
-  return [coordinate(x, view.x), coordinate(y, view.y)];
+// Round the inverse transform once per column and row. WebGL and hit testing
+// consume the same float values even at a texel boundary.
+function pixelCenter(index: number, offset: number, scale: number) {
+  return Math.fround((index + 0.5 - offset) / scale);
+}
+
+type LocatePixel = (left: number, top: number) => [number, number];
+
+function locatePixel(x: number, y: number, view?: ViewTransform): LocatePixel {
+  if (!view) return (left, top) => [Math.floor(x - left), Math.floor(y - top)];
+  const px = pixelCenter(Math.floor(x), view.x, view.scale);
+  const py = pixelCenter(Math.floor(y), view.y, view.scale);
+  return (left, top) => [
+    Math.floor(Math.fround(px - Math.fround(left))),
+    Math.floor(Math.fround(py - Math.fround(top))),
+  ];
 }
 
 export class SceneRenderer {
@@ -263,6 +269,8 @@ export class SceneRenderer {
   private readonly corners: WebGLBuffer;
   private readonly framebuffer: WebGLFramebuffer;
   private readonly composite: WebGLTexture;
+  private readonly coordinates: WebGLTexture;
+  private coordinateView: ViewTransform | undefined;
   private readonly textures = new Map<string, WebGLTexture>();
   private width = 0;
   private height = 0;
@@ -288,6 +296,7 @@ export class SceneRenderer {
     );
     this.framebuffer = gl.createFramebuffer()!;
     this.composite = gl.createTexture()!;
+    this.coordinates = gl.createTexture()!;
   }
   private program(vertexSource: string, fragmentSource: string): WebGLProgram {
     const gl = this.gl,
@@ -331,6 +340,47 @@ export class SceneRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+  private bindCoordinates(view: ViewTransform) {
+    const gl = this.gl,
+      previous = this.coordinateView;
+    gl.activeTexture(gl.TEXTURE2);
+    try {
+      this.sampling(this.coordinates);
+      const { width, height, x, y, scale } = view;
+      if (
+        previous &&
+        previous.width === width &&
+        previous.height === height &&
+        previous.x === x &&
+        previous.y === y &&
+        previous.scale === scale
+      )
+        return;
+      const length = Math.max(width, height);
+      const centers = new Float32Array(2 * length);
+      for (let i = 0; i < width; i++) centers[2 * i] = pixelCenter(i, x, scale);
+      // gl_FragCoord counts rows from the bottom of the framebuffer.
+      for (let j = 0; j < height; j++)
+        centers[2 * j + 1] = pixelCenter(height - 1 - j, y, scale);
+      this.coordinateView = undefined;
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RG32F,
+        length,
+        1,
+        0,
+        gl.RG,
+        gl.FLOAT,
+        centers,
+      );
+      if (gl.getError() !== gl.NO_ERROR)
+        throw new Error("视口采样坐标更新失败，请重试");
+      this.coordinateView = { ...view };
+    } finally {
+      gl.activeTexture(gl.TEXTURE0);
+    }
   }
   private allocateTarget(
     texture: WebGLTexture,
@@ -500,13 +550,12 @@ export class SceneRenderer {
       this.width = width;
       this.height = height;
     }
-    const scale = Math.fround(
-      Math.min(width / model.canvas.width, height / model.canvas.height) * zoom,
-    );
+    const scale =
+      Math.min(width / model.canvas.width, height / model.canvas.height) * zoom;
     const transform = {
       scale,
-      x: Math.fround((width - model.canvas.width * scale) / 2),
-      y: Math.fround((height - model.canvas.height * scale) / 2),
+      x: (width - model.canvas.width * scale) / 2,
+      y: (height - model.canvas.height * scale) / 2,
       width,
       height,
     };
@@ -517,16 +566,17 @@ export class SceneRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this.bindCoordinates(transform);
     for (const program of [this.groupProgram, this.layers]) {
       this.bind(program);
-      gl.uniform4f(
-        gl.getUniformLocation(program, "view"),
-        transform.x,
-        transform.y,
-        scale,
-        height,
-      );
+      gl.uniform1i(gl.getUniformLocation(program, "coordinates"), 2);
     }
+    gl.uniform3f(
+      gl.getUniformLocation(this.layers, "view"),
+      transform.x,
+      transform.y,
+      scale,
+    );
     gl.uniform2f(gl.getUniformLocation(this.layers, "viewport"), width, height);
     const drawLayer = (item: DrawItem) => {
       const source = sources.get(item.assetId);
@@ -654,6 +704,7 @@ export class SceneRenderer {
     this.trimGroups(0);
     gl.deleteProgram(this.groupProgram);
     gl.deleteTexture(this.composite);
+    gl.deleteTexture(this.coordinates);
     gl.deleteFramebuffer(this.framebuffer);
     gl.deleteBuffer(this.corners);
     gl.deleteProgram(this.layers);

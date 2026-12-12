@@ -267,9 +267,9 @@ it("keeps loaded pixels visible and retries only the failed viewport read", asyn
   expect(reads[2]).toBe(reads[1]);
 });
 
-async function samplePixel(page: Page, x: number, y: number) {
+async function samplePixel(page: Page, x: number, y: number, zoom = 1) {
   return page.evaluate(
-    ({ x, y }) => {
+    ({ x, y, zoom }) => {
       const canvas = document.querySelector<HTMLCanvasElement>(
         '[aria-label="模型画布"]',
       )!;
@@ -289,7 +289,7 @@ async function samplePixel(page: Page, x: number, y: number) {
         texture,
         0,
       );
-      const scale = Math.min(canvas.width / 256, canvas.height / 256);
+      const scale = Math.min(canvas.width / 256, canvas.height / 256) * zoom;
       const data = new Float32Array(4);
       gl.readPixels(
         Math.floor((canvas.width - 256 * scale) / 2 + x * scale),
@@ -306,7 +306,7 @@ async function samplePixel(page: Page, x: number, y: number) {
       gl.deleteFramebuffer(target);
       return [...data];
     },
-    { x, y },
+    { x, y, zoom },
   );
 }
 function sizedImage(
@@ -712,6 +712,15 @@ it("picks the displayed pixel at fractional mask edges and respects both horizon
       expect.closeTo(alpha, 2),
     ]);
   await pick(27, 20, "蓝光");
+  await resize(432);
+  await page.getByRole("button", { name: "缩小视口" }).click();
+  // At 80% the bottom edge is exactly at the center of row 94.
+  await expect
+    .poll(async () => (await samplePixel(page, 8.5, 37, 0.8))[3])
+    .toBeCloseTo(192 / 255, 2);
+  expect(await samplePixel(page, 8.5, 38, 0.8)).toEqual([0, 0, 0, 0]);
+  await pick(54, 94, "蓝光");
+  await pick(54, 93, "底色");
 });
 
 it("renders nested PSD masks once, retries a missing plane and restores the saved mask state", async () => {
