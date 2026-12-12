@@ -1,6 +1,13 @@
-import { applyChanges, orderedDrawItems, canonicalJson } from "@riloom/core";
+import {
+  applyChanges,
+  orderedDrawItems,
+  canonicalJson,
+  requiredFormat,
+} from "@riloom/core";
 import {
   RiloomError,
+  assetImportVersion,
+  type GamutRange,
   type BackupInfo,
   type Asset,
   type DrawItem,
@@ -19,6 +26,10 @@ import {
 } from "@riloom/contracts";
 
 export interface EditorState {
+  gamutChoice: {
+    name: string;
+    ranges: (GamutRange & { layer: string; psdLayer?: number })[];
+  } | null;
   projects: RegisteredProject[];
   backups: BackupInfo[];
   recovering: boolean;
@@ -79,6 +90,7 @@ function rebaseGroup(
 export type Execute = (request: CommandRequest) => Promise<Receipt>;
 export class Editor {
   private state: EditorState = {
+    gamutChoice: null,
     projects: [],
     backups: [],
     recovering: false,
@@ -561,7 +573,7 @@ export class Editor {
         requestId: crypto.randomUUID(),
         command:
           format === "psd" ? "riloom.asset.importPsd" : "riloom.asset.import",
-        commandVersion: "1.0.0",
+        commandVersion: assetImportVersion,
         projectId: this.state.project.model.projectId,
         expectedDraftVersion: this.draftVersion,
         expectedStorageGeneration: this.state.project.storageGeneration,
@@ -582,11 +594,45 @@ export class Editor {
       this.publish({ loading: false });
     }
   }
+  async resolveGamut(choice: "clip-srgb" | "cancel"): Promise<void> {
+    if (!this.pendingImport || !this.state.gamutChoice || this.state.loading)
+      return;
+    if (choice === "cancel") {
+      this.pendingImport = null;
+      this.publish({ gamutChoice: null });
+      await this.refreshCurrent();
+      return;
+    }
+    this.pendingImport = {
+      ...this.pendingImport,
+      requestId: crypto.randomUUID(),
+      arguments: { ...this.pendingImport.arguments, gamutPolicy: choice },
+    };
+    this.publish({ gamutChoice: null });
+    await this.retryImport();
+  }
   async retryImport(): Promise<void> {
-    if (!this.pendingImport || !this.base) return;
+    if (!this.pendingImport || !this.base || this.state.gamutChoice) return;
     this.publish({ loading: true, error: null });
     try {
       const result = await this.execute(this.pendingImport);
+      const details = result.error?.details;
+      if (
+        result.status === "failed" &&
+        details?.feature === "out-of-gamut" &&
+        Array.isArray(details.ranges) &&
+        details.ranges.length
+      ) {
+        this.publish({
+          gamutChoice: {
+            name: this.pendingImport.arguments.name as string,
+            ranges: details.ranges as NonNullable<
+              EditorState["gamutChoice"]
+            >["ranges"],
+          },
+        });
+        return;
+      }
       if (result.status === "failed")
         throw new RiloomError(
           result.error!.code,
@@ -673,6 +719,11 @@ export class Editor {
             );
           }
           const draft = response.result.draft as Draft;
+          if (this.draftVersion === 0)
+            this.storage.setItem(
+              "riloom.draft." + draft.projectId,
+              draft.draftId,
+            );
           this.draftVersion = draft.draftVersion;
           this.pendingSave = null;
           this.publish({ savedGeneration: draft.editGeneration, error: null });
@@ -764,7 +815,7 @@ export class Editor {
       this.publish({ applying: false });
     }
   }
-  private acceptProject(project: ProjectState) {
+  private acceptProject(project: ProjectState, rememberDraft = true) {
     this.viewGeneration++;
     this.base = project.model;
     this.baseRevision = project.revision;
@@ -773,10 +824,11 @@ export class Editor {
     this.draftEditorId = this.editorId;
     this.draftVersion = 0;
     this.pendingSave = null;
-    this.storage.setItem(
-      "riloom.draft." + project.model.projectId,
-      this.draftId,
-    );
+    if (rememberDraft)
+      this.storage.setItem(
+        "riloom.draft." + project.model.projectId,
+        this.draftId,
+      );
     this.publish({
       project,
       formatVersion: project.model.formatVersion,
@@ -898,6 +950,7 @@ export class Editor {
       }
       const latest = { ...project.model, parameters };
       const pending: Change[] = [];
+      let targetFormat = latest.formatVersion;
       for (const change of changes) {
         if (
           change.type === "addParameter" ||
@@ -908,8 +961,7 @@ export class Editor {
         if (change.type === "setFormat") {
           if (change.after < change.before) {
             if (latest.formatVersion !== change.after) pending.push(change);
-          } else if (latest.formatVersion < change.after)
-            pending.push({ ...change, before: latest.formatVersion });
+          } else if (targetFormat < change.after) targetFormat = change.after;
           continue;
         }
         if (
@@ -1003,10 +1055,22 @@ export class Editor {
           pending.push({ ...change, before: current, after });
       }
       // A saved draft may refer to groups or assets that it adds later in the same batch.
+      for (const change of pending) {
+        const needed = requiredFormat(change);
+        if (targetFormat < needed) targetFormat = needed;
+      }
+      if (targetFormat > latest.formatVersion)
+        pending.unshift({
+          type: "setFormat",
+          before: latest.formatVersion,
+          after: targetFormat,
+        });
       const rebased = pending.length
         ? applyChanges(latest, pending).model
         : latest;
-      this.acceptProject(project);
+      // Until the replacement has a successful receipt, reopening must still
+      // recover the previous saved draft, including after an interrupted save.
+      this.acceptProject(project, false);
       this.publish({
         formatVersion: rebased.formatVersion,
         parameters: rebased.parameters,

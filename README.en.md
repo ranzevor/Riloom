@@ -19,7 +19,7 @@ The design connects two ways of working. Riloom Studio provides a canvas-centere
 <a id="status"></a>
 ## Project status
 
-The project is developing **M2 artwork and free-form authoring**. Project creation, PNG and layered 8-bit RGB PSD import, raster masks on layers and nested groups, group rendering, parameter and drawing drafts, candidate application, shared undo and redo, reopening, and project backup and recovery are implemented. Studio, MCP, CLI, and SDK clients share one local workspace service.
+The project is developing **M2 artwork and free-form authoring**. Project creation, PNG and layered 8-bit RGB PSD import, ICC color management, raster masks on layers and nested groups, group rendering, parameter and drawing drafts, candidate application, shared undo and redo, reopening, and project backup and recovery are implemented. Studio, MCP, CLI, and SDK clients share one local workspace service.
 
 The first version progresses through the project foundation, free-form authoring, expression and repair workflows, and native integration with standalone delivery. See the [roadmap](docs/project/roadmap.md) for each stage and its completion criteria.
 
@@ -48,6 +48,8 @@ pnpm start -- studio --workspace ./.local/workspace
 ```
 
 Open the printed launch link in a browser, create a project, and import a PNG or layered PSD using the plus button next to the layer panel. In the [paper boat sample](tests/fixtures/paper-boat.psd), expand the 纸舟 and 船灯 groups and toggle the 灯芯 layer. In the [masked window sample](tests/fixtures/masked-window.psd), toggle the masks on the 外窗 and 内窗 groups or the 蓝光 layer. Select a layer to edit its name, position, visibility, opacity, and order. Parameter and layer edits are saved as a draft automatically. Select “应用草稿” to apply the draft, then close and reopen the workbench to continue editing. The first command starts the workspace service, which is shared by all clients.
+
+For artwork with embedded ICC profiles, select a layer and open “比较颜色通道” to compare the original channels with the sRGB working copy. If colors fall outside sRGB, inspect the affected layers and pixel bounds, then cancel or choose “裁切到 sRGB 并预览” to preview a clipped copy. [Color handling and import options](docs/reference/commands-and-tasks.md#color-import)
 
 Use “备份与恢复” in the top bar to create, import, and restore project backups. Restoration publishes a new project directory and reopens it. Other clients reopen the project to use the restored storage generation.
 

@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@riloom/contracts": "workspace:*",
+    "lcms-wasm": "1.0.5",
     "pngjs": "7.0.0"
   },
   "devDependencies": {

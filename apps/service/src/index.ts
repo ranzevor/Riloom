@@ -12,6 +12,7 @@ import {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Application } from "@riloom/application";
+import { ArtworkWorkers } from "./artwork-workers.js";
 import { decodePsd } from "@riloom/psd";
 import {
   commands,
@@ -158,7 +159,8 @@ export async function startService(
       throw new RiloomError("PERMISSION_DENIED", "工程存储已变化，请重新连接");
     grant.projectGenerations[projectId] = current;
   };
-  const execute = (grant: Grant, value: unknown) => {
+  const workers = new ArtworkWorkers();
+  const execute = async (grant: Grant, value: unknown) => {
     validGrant(grant.token);
     const request = validateRequest(value);
     if (!grant.allowedCommands.includes(request.command))
@@ -166,7 +168,14 @@ export async function startService(
     if (request.projectId) checkProject(grant, request.projectId);
     if (request.command === "riloom.project.backup")
       checkProject(grant, request.arguments.projectId as string);
-    const receipt = application.execute(request);
+    const receipt = await application.executeWithWorker(
+      request,
+      (input) => workers.run(input),
+      () => {
+        validGrant(grant.token);
+        checkProject(grant, request.projectId!);
+      },
+    );
     if (
       request.command === "riloom.project.open" &&
       receipt.status === "succeeded"
@@ -258,7 +267,7 @@ export async function startService(
                 kind: "response",
                 id: input.id,
                 ok: true,
-                value: execute(grant, input.body),
+                value: await execute(grant, input.body),
               });
             else if (input.method === "browser")
               await framed.send({
@@ -403,7 +412,7 @@ export async function startService(
         throw new RiloomError("PERMISSION_DENIED", "写请求校验失败");
       if (target.pathname !== "/api/v1/commands")
         throw new RiloomError("NOT_FOUND", "请求入口不存在");
-      json(response, execute(grant, await readBody(request)));
+      json(response, await execute(grant, await readBody(request)));
       return;
     }
     if (request.method !== "GET")
@@ -482,7 +491,7 @@ export async function startService(
         : "riloom.project.get";
       json(
         response,
-        execute(grant, {
+        await execute(grant, {
           requestId: randomUUID(),
           command,
           commandVersion: "1.0.0",
@@ -502,7 +511,7 @@ export async function startService(
       if (!lookup) throw new RiloomError("INVALID_INPUT", "需要原请求标识");
       json(
         response,
-        execute(grant, {
+        await execute(grant, {
           requestId: randomUUID(),
           command: "riloom.workspace.getOperation",
           commandVersion: "1.0.0",
@@ -569,6 +578,7 @@ export async function startService(
   async function closeActual(): Promise<void> {
     stopping = true;
     grants.clear();
+    await workers.close();
     tickets.clear();
     for (const timer of eventTimers) clearInterval(timer);
     for (const connection of wires) connection.close();

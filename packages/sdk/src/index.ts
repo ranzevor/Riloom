@@ -4,11 +4,54 @@ import path from "node:path";
 import { FramedConnection, OwnerLock, connectPipe } from "@riloom/platform";
 import {
   RiloomError,
+  assetImportVersion,
+  type GamutPolicy,
+  type StateHash,
   type CommandRequest,
   type ErrorCode,
   type Json,
   type Receipt,
 } from "@riloom/contracts";
+
+export type { GamutPolicy, GamutRange, WorkingImage } from "@riloom/contracts";
+
+export function artworkImportRequest(input: {
+  requestId: string;
+  projectId: string;
+  expectedStorageGeneration: string;
+  expectedDraftVersion: number;
+  format: "png" | "psd";
+  source: Uint8Array;
+  name: string;
+  gamutPolicy?: GamutPolicy;
+  draftId?: string;
+  editorId?: string;
+  baseRevision?: number;
+  baseStateHash?: StateHash;
+}): CommandRequest {
+  const {
+    requestId,
+    projectId,
+    expectedStorageGeneration,
+    expectedDraftVersion,
+    format,
+    source,
+    ...options
+  } = input;
+  const psd = format === "psd";
+  return {
+    requestId,
+    projectId,
+    expectedStorageGeneration,
+    expectedDraftVersion,
+    command: psd ? "riloom.asset.importPsd" : "riloom.asset.import",
+    commandVersion: assetImportVersion,
+    arguments: {
+      ...options,
+      [psd ? "psdBase64" : "pngBase64"]: Buffer.from(source).toString("base64"),
+    },
+  };
+}
 
 export class RiloomClient {
   private session = "";

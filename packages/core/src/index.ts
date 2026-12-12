@@ -66,11 +66,51 @@ function validateMask(mask: PixelMask | undefined, model: ProjectModel) {
   if (!mask) return;
   const size = mask.width * mask.height;
   if (
-    model.formatVersion !== "1.3.0" ||
+    model.formatVersion < "1.3.0" ||
     size > maxImagePixels ||
     (size ? mask.coverage?.bytes !== size : mask.coverage !== undefined)
   )
     throw new RiloomError("INVALID_INPUT", "遮罩格式或覆盖数据尺寸无效");
+}
+export function workingPixels(asset: Asset): BlobRef {
+  return asset.working?.pixels ?? asset.pixels;
+}
+
+function validateColor(asset: Asset, model: ProjectModel) {
+  const working = asset.working;
+  const managed =
+    asset.colorSource !== "assumed-srgb" && asset.colorSource !== "srgb-chunk";
+  if (
+    managed !== !!working ||
+    (asset.psdLayer !== undefined &&
+      (asset.bitDepth !== 8 ||
+        (managed
+          ? asset.colorSource !== "icc"
+          : asset.colorSource !== "assumed-srgb")))
+  )
+    throw new RiloomError("INVALID_INPUT", "素材色彩来源与工作副本不符");
+  if (!working) return;
+  const range = working.outOfGamut;
+  const same = asset.pixels.hash.digest === working.pixels.hash.digest;
+  if (
+    model.formatVersion < "1.4.0" ||
+    working.format !== (asset.bitDepth === 8 ? "rgba8" : "rgba16le") ||
+    working.pixels.bytes !== asset.pixels.bytes ||
+    working.changedPixels > asset.width * asset.height ||
+    same !== (working.changedPixels === 0) ||
+    (working.mode === "preserve" && (!same || range)) ||
+    (range &&
+      (working.gamutPolicy !== "clip-srgb" ||
+        range.min > range.max ||
+        (range.min >= 0 && range.max <= 1) ||
+        range.pixels > range.width * range.height ||
+        range.x + range.width > asset.width ||
+        range.y + range.height > asset.height))
+  )
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "工作像素、转换配置或超色域范围不符",
+    );
 }
 export function validateModel(model: ProjectModel): void {
   if (!projectFormats.includes(model.formatVersion))
@@ -106,6 +146,7 @@ export function validateModel(model: ProjectModel): void {
   const assetIds = new Set<string>();
   for (const asset of model.assets ?? []) {
     validateAssetShape(asset);
+    validateColor(asset, model);
     if (
       (asset.psdLayer !== undefined && model.formatVersion < "1.2.0") ||
       !asset.name.trim() ||
@@ -128,6 +169,7 @@ export function validateModel(model: ProjectModel): void {
       groups.has(group.id) ||
       tokens.has(group.orderToken) ||
       (group.document && group.parentId) ||
+      (group.document?.profile && model.formatVersion < "1.4.0") ||
       (group.compositeMode === "pass-through" && group.opacity !== 1)
     )
       throw new RiloomError("INVALID_INPUT", "分组名称、层序或合成边界无效");
@@ -171,6 +213,31 @@ export function validateModel(model: ProjectModel): void {
     ids.add(parameter.id);
   }
 }
+// Both replay and integration use the features of each operation, even if the
+// original draft started on a model already upgraded by a different client.
+export function requiredFormat(change: Change): ProjectModel["formatVersion"] {
+  switch (change.type) {
+    case "addAsset":
+      if (change.after.working) return "1.4.0";
+      return change.after.psdLayer === undefined ? "1.1.0" : "1.2.0";
+    case "addGroup":
+    case "updateGroup":
+      if (change.after.document?.profile) return "1.4.0";
+      return change.after.mask ? "1.3.0" : "1.2.0";
+    case "addDrawItem":
+    case "updateDrawItem":
+      if (change.after.mask) return "1.3.0";
+      return change.after.parentId === undefined ? "1.1.0" : "1.2.0";
+    case "removeGroup":
+      return "1.2.0";
+    case "removeAsset":
+    case "removeDrawItem":
+      return "1.1.0";
+    default:
+      return "1.0.0";
+  }
+}
+
 export function applyChanges(
   source: ProjectModel,
   changes: Change[],
@@ -181,6 +248,12 @@ export function applyChanges(
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");
+      if (
+        change.after < "1.4.0" &&
+        (model.assets?.some((asset) => asset.working) ||
+          model.groups?.some((g) => g.document?.profile))
+      )
+        throw new RiloomError("INVALID_INPUT", "工程仍包含色彩配置或工作副本");
       if (
         change.after < "1.3.0" &&
         (model.groups?.some((g) => g.mask) ||
@@ -222,23 +295,14 @@ export function applyChanges(
           ? "group"
           : "drawing";
     if (
-      (kind !== "parameter" && model.formatVersion === "1.0.0") ||
-      (kind === "group" && model.formatVersion < "1.2.0") ||
-      (change.type === "addAsset" &&
-        change.after.psdLayer !== undefined &&
-        model.formatVersion < "1.2.0") ||
-      ((change.type === "addDrawItem" || change.type === "updateDrawItem") &&
-        change.after.parentId !== undefined &&
-        model.formatVersion < "1.2.0")
-    )
-      throw new RiloomError("INVALID_INPUT", "请先更新工程格式");
-    if (
       change.type === "addGroup" ||
       change.type === "updateGroup" ||
       change.type === "addDrawItem" ||
       change.type === "updateDrawItem"
     )
       validateMask(change.after.mask, model);
+    if (model.formatVersion < requiredFormat(change))
+      throw new RiloomError("INVALID_INPUT", "请先更新工程格式");
     const collection: (Parameter | Asset | DrawItem | LayerGroup)[] =
       kind === "parameter"
         ? model.parameters
@@ -331,9 +395,19 @@ export function asJson(value: unknown): Json {
   return JSON.parse(canonicalJson(value)) as Json;
 }
 
+function assetBlobs(asset: Asset): BlobRef[] {
+  return [
+    asset.source,
+    asset.pixels,
+    ...(asset.working ? [asset.working.profile, asset.working.pixels] : []),
+  ];
+}
 function layerBlobs(node: LayerGroup | DrawItem): BlobRef[] {
   const refs: BlobRef[] = [];
-  if ("document" in node && node.document) refs.push(node.document.source);
+  if ("document" in node && node.document) {
+    refs.push(node.document.source);
+    if (node.document.profile) refs.push(node.document.profile);
+  }
   if (node.mask) {
     refs.push(node.mask.source);
     if (node.mask.coverage) refs.push(node.mask.coverage);
@@ -342,7 +416,7 @@ function layerBlobs(node: LayerGroup | DrawItem): BlobRef[] {
 }
 export function modelBlobs(model: ProjectModel): BlobRef[] {
   return [
-    ...(model.assets ?? []).flatMap((asset) => [asset.source, asset.pixels]),
+    ...(model.assets ?? []).flatMap(assetBlobs),
     ...(model.groups ?? []).flatMap(layerBlobs),
     ...(model.drawItems ?? []).flatMap(layerBlobs),
   ];
@@ -351,9 +425,9 @@ export function changeBlobs(changes: Change[]): BlobRef[] {
   return changes.flatMap((change): BlobRef[] => {
     switch (change.type) {
       case "addAsset":
-        return [change.after.source, change.after.pixels];
+        return assetBlobs(change.after);
       case "removeAsset":
-        return [change.before.source, change.before.pixels];
+        return assetBlobs(change.before);
       case "addDrawItem":
       case "addGroup":
         return layerBlobs(change.after);

@@ -334,10 +334,6 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
     psd.imageResources.pixelAspectRatio.aspect !== 1
   )
     unsupported("此 PSD 使用非方形像素");
-  if (psd.imageResources?.iccProfile)
-    unsupported(
-      "此 PSD 含嵌入的 ICC 配置，请先转换为 sRGB 并导出不嵌入配置的副本",
-    );
   if (
     psd.imageResources?.alphaChannelDisplayInfo?.some(
       (channel) => channel.kind === "spot",
@@ -464,5 +460,11 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
     }
   }
   visit(psd.children, null, 1);
-  return { width: psd.width, height: psd.height, nodes };
+  const iccProfile = psd.imageResources?.iccProfile;
+  return {
+    width: psd.width,
+    height: psd.height,
+    nodes,
+    ...(iccProfile ? { iccProfile } : {}),
+  };
 }

@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { readFileSync, mkdirSync, lstatSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { RiloomClient } from "@riloom/sdk";
+import { artworkImportRequest, RiloomClient } from "@riloom/sdk";
 import { serviceEntryPoint } from "@riloom/service";
 import { runMcp } from "@riloom/mcp";
 import {
@@ -84,10 +84,22 @@ async function main(): Promise<void> {
       project: { type: "string" },
       backup: { type: "string" },
       source: { type: "string" },
+      "gamut-policy": { type: "string" },
     },
   });
   if (!values.workspace)
     throw new RiloomError("INVALID_INPUT", "请用 --workspace 指定工作区目录");
+  const gamutPolicy = values["gamut-policy"];
+  if (
+    gamutPolicy !== undefined &&
+    (positionals[0] !== "asset" ||
+      positionals[1] !== "import" ||
+      (gamutPolicy !== "reject" && gamutPolicy !== "clip-srgb"))
+  )
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "asset import 的 --gamut-policy 可选 reject 或 clip-srgb",
+    );
   const client = await connect(path.resolve(values.workspace));
   if (positionals[0] === "mcp") {
     await runMcp(client);
@@ -141,20 +153,18 @@ async function main(): Promise<void> {
       const psd =
         bytes.toString("ascii", 0, 4) === "8BPS" ||
         path.extname(values.source).toLowerCase() === ".psd";
-      request = {
+      request = artworkImportRequest({
         requestId: randomUUID(),
-        command: psd ? "riloom.asset.importPsd" : "riloom.asset.import",
-        commandVersion: "1.0.0",
         projectId: values.project,
         expectedDraftVersion: 0,
         expectedStorageGeneration: project.storageGeneration,
-        arguments: {
-          name:
-            values.name ??
-            path.basename(values.source, path.extname(values.source)),
-          [psd ? "psdBase64" : "pngBase64"]: bytes.toString("base64"),
-        },
-      };
+        name:
+          values.name ??
+          path.basename(values.source, path.extname(values.source)),
+        format: psd ? "psd" : "png",
+        source: bytes,
+        ...(gamutPolicy ? { gamutPolicy } : {}),
+      });
     } else if (positionals[0] === "backup") {
       const workspaceRequest = (
         command: string,

@@ -3,7 +3,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { RiloomClient } from "../packages/sdk/dist/index.js";
-import type { ProjectState } from "../packages/contracts/dist/index.js";
+import type {
+  ProjectState,
+  Receipt,
+} from "../packages/contracts/dist/index.js";
 import {
   request,
   temporaryDirectory,
@@ -80,14 +83,37 @@ it("runs the Studio entry point and saves form input through the HTTP service", 
     origin = launch.origin,
     nativeFetch = globalThis.fetch;
   let cookie = "";
+  // Observe the real HTTP receipt before checking the resulting React render.
+  const pending = new Map<string, (receipt: Promise<Receipt>) => void>();
+  const clickCommand = async (button: HTMLButtonElement, command: string) => {
+    expect(button.disabled).toBe(false);
+    const receipt = new Promise<Receipt>((resolve) =>
+      pending.set(command, resolve),
+    );
+    button.click();
+    return success(await receipt);
+  };
   vi.stubGlobal("fetch", async (input: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
     if (init.method === "POST") headers.set("Origin", origin);
     if (cookie) headers.set("Cookie", cookie);
-    const response = await nativeFetch(new URL(input, origin), {
+    const result = nativeFetch(new URL(input, origin), {
       ...init,
       headers,
     });
+    if (input === "/api/v1/commands" && typeof init.body === "string") {
+      const { command } = JSON.parse(init.body) as { command: string };
+      const observe = pending.get(command);
+      if (observe) {
+        pending.delete(command);
+        observe(
+          result.then(
+            (response) => response.clone().json() as Promise<Receipt>,
+          ),
+        );
+      }
+    }
+    const response = await result;
     const value = response.headers.get("set-cookie");
     if (value) cookie = value.split(";")[0]!;
     return response;
@@ -185,7 +211,15 @@ it("runs the Studio entry point and saves form input through the HTTP service", 
   await vi.waitFor(() =>
     expect(document.querySelector(".backup-panel")).not.toBeNull(),
   );
-  panelButton("备份当前工程").click();
+  const saved = await clickCommand(
+    panelButton("备份当前工程"),
+    "riloom.project.backup",
+  );
+  expect(saved.result.backup).toMatchObject({
+    projectId,
+    revision: state.revision,
+    stateHash: state.stateHash,
+  });
   await vi.waitFor(() =>
     expect(document.querySelector(".backup-message")?.textContent).toBe(
       "工程备份已保存",
@@ -208,7 +242,14 @@ it("runs the Studio entry point and saves form input through the HTTP service", 
   await vi.waitFor(() =>
     expect(panelButton("恢复选定备份").disabled).toBe(false),
   );
-  panelButton("恢复选定备份").click();
+  const restored = await clickCommand(
+    panelButton("恢复选定备份"),
+    "riloom.project.restore",
+  );
+  expect(restored.result.project).toMatchObject({
+    revision: state.revision,
+    stateHash: state.stateHash,
+  });
   await vi.waitFor(() =>
     expect(document.querySelector(".backup-message")?.textContent).toBe(
       "工程已恢复到新目录",

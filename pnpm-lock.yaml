@@ -204,6 +204,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  lcms-wasm@1.0.5>tape: "-"
+
 importers:
   .:
     devDependencies:
@@ -364,6 +367,9 @@ importers:
       "@riloom/contracts":
         specifier: workspace:*
         version: link:../contracts
+      lcms-wasm:
+        specifier: 1.0.5
+        version: 1.0.5
       pngjs:
         specifier: 7.0.0
         version: 7.0.0
@@ -1844,6 +1850,12 @@ packages:
     resolution:
       {
         integrity: sha512-Vrq4UwAE19HPLMou8m7HGCELiTE3l9D+r1nA7XwVHUTNaRdymPM+kzkkD2VGxlyjI2qZTb9tMDaFn7kfZ72v3Q==,
+      }
+
+  lcms-wasm@1.0.5:
+    resolution:
+      {
+        integrity: sha512-bQpBF4BvoHY//Gq7k67VD9l+BEk6dmaROAB+ci83ZajOurOUPAcwfi3z5VzzAf27qccIE867kYc+jk6/wPelcA==,
       }
 
   levn@0.4.1:
@@ -3559,6 +3571,8 @@ snapshots:
       "@koromix/koffi-win32-arm64": 3.3.7
       "@koromix/koffi-win32-ia32": 3.3.7
       "@koromix/koffi-win32-x64": 3.3.7
+
+  lcms-wasm@1.0.5: {}
 
   levn@0.4.1:
     dependencies:

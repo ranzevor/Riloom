@@ -1,4 +1,16 @@
 import { PNG } from "pngjs";
+import { crc32, inflateSync } from "node:zlib";
+import {
+  chromaticityProfile,
+  cicpProfile,
+  type SourceProfile,
+} from "./profile.js";
+export {
+  convertColors,
+  matchesLegacyPngProfile,
+  type Conversion,
+} from "./color.js";
+export type { SourceProfile } from "./profile.js";
 import { RiloomError, maxImagePixels, maxSourceBytes } from "@riloom/contracts";
 export { maxImagePixels } from "@riloom/contracts";
 export const maxPngBytes = maxSourceBytes;
@@ -53,6 +65,34 @@ export function inspectComponentRgba(image: PixelImage) {
       : null,
   };
 }
+function embeddedProfile(chunk: Buffer, gray: boolean): SourceProfile {
+  const end = chunk.indexOf(0);
+  const name = chunk.toString("latin1", 0, end);
+  if (
+    end < 1 ||
+    end > 79 ||
+    /[^\x20-\x7e\xa1-\xff]|^ | $| {2}/.test(name) ||
+    chunk[end + 1] !== 0
+  )
+    throw new RiloomError("INVALID_INPUT", "PNG iCCP 名称或压缩方式无效");
+  const stream = chunk.subarray(end + 2);
+  try {
+    const decoded = inflateSync(stream, {
+      maxOutputLength: maxSourceBytes,
+      info: true,
+    }) as unknown as {
+      engine: { bytesWritten: number };
+      buffer: Buffer;
+    };
+    if (decoded.engine.bytesWritten !== stream.length)
+      throw new Error("trailing data");
+    return { kind: "icc", bytes: decoded.buffer, gray };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE")
+      throw new RiloomError("RESOURCE_LIMIT", "PNG ICC 配置超过 16 MiB");
+    throw new RiloomError("INVALID_INPUT", "PNG iCCP 配置解压失败");
+  }
+}
 export function decodePng(input: Uint8Array) {
   if (!input.byteLength || input.byteLength > maxPngBytes)
     throw new RiloomError("INVALID_INPUT", "PNG 文件须在 16 MiB 以内");
@@ -72,35 +112,33 @@ export function decodePng(input: Uint8Array) {
     width * height > maxImagePixels
   )
     throw new RiloomError("INVALID_INPUT", "PNG 尺寸须在 800 万像素以内");
+  const chunks = new Map<string, Buffer>();
+  const gray = source[25] === 0 || source[25] === 4;
   let offset = 8,
-    gamma: number | undefined,
-    srgb = false,
-    ended = false;
-  let chromaticity: Buffer | undefined;
+    ended = false,
+    paletteOrData = false;
   while (offset + 12 <= source.length) {
     const length = source.readUInt32BE(offset),
-      kind = source.toString("ascii", offset + 4, offset + 8);
+      kind = source.toString("latin1", offset + 4, offset + 8);
     if (length > source.length - offset - 12)
       throw new RiloomError("INVALID_INPUT", "PNG 数据块长度无效");
     const body = source.subarray(offset + 8, offset + 8 + length);
-    if (kind === "iCCP" || kind === "cICP")
-      throw new RiloomError(
-        "UNSUPPORTED_FEATURE",
-        "此 PNG 使用嵌入色彩配置，请先导出为 sRGB PNG",
-      );
     if (kind === "acTL")
       throw new RiloomError("UNSUPPORTED_FEATURE", "请选择静态 PNG 图像");
-    if (kind === "sRGB") {
-      if (length !== 1 || body[0]! > 3)
-        throw new RiloomError("INVALID_INPUT", "PNG sRGB 配置无效");
-      srgb = true;
+    if (kind === "PLTE" || kind === "IDAT") paletteOrData = true;
+    if (["iCCP", "cICP", "sRGB", "gAMA", "cHRM", "tRNS"].includes(kind)) {
+      if (
+        chunks.has(kind) ||
+        (paletteOrData && kind !== "tRNS") ||
+        crc32(source.subarray(offset + 4, offset + 8 + length)) !==
+          source.readUInt32BE(offset + 8 + length)
+      )
+        throw new RiloomError(
+          "INVALID_INPUT",
+          "PNG " + kind + " 数据块重复、位置或校验无效",
+        );
+      chunks.set(kind, body);
     }
-    if (kind === "gAMA") {
-      if (length !== 4)
-        throw new RiloomError("INVALID_INPUT", "PNG 伽马配置无效");
-      gamma = body.readUInt32BE(0);
-    }
-    if (kind === "cHRM") chromaticity = body;
     offset += length + 12;
     if (kind === "IEND") {
       ended = true;
@@ -109,22 +147,17 @@ export function decodePng(input: Uint8Array) {
   }
   if (!ended || offset !== source.length)
     throw new RiloomError("INVALID_INPUT", "PNG 数据不完整或包含多余内容");
-  if (!srgb && gamma !== undefined && gamma !== 45455)
-    throw new RiloomError(
-      "UNSUPPORTED_FEATURE",
-      "此 PNG 使用其他伽马配置，请先导出为 sRGB PNG",
-    );
-  if (!srgb && chromaticity) {
-    const expected = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
-    if (
-      chromaticity.length !== 32 ||
-      expected.some((value, i) => chromaticity!.readUInt32BE(i * 4) !== value)
-    )
-      throw new RiloomError(
-        "UNSUPPORTED_FEATURE",
-        "此 PNG 使用其他色域，请先导出为 sRGB PNG",
-      );
-  }
+  // Resolve precedence after collecting the chunks, regardless of their order.
+  const cicp = chunks.get("cICP"),
+    iccp = chunks.get("iCCP"),
+    srgb = chunks.get("sRGB");
+  let profile: SourceProfile | undefined;
+  if (cicp) profile = cicpProfile(cicp);
+  else if (iccp) profile = embeddedProfile(iccp, gray);
+  else if (srgb) {
+    if (srgb.length !== 1 || srgb[0]! > 3)
+      throw new RiloomError("INVALID_INPUT", "PNG sRGB 配置无效");
+  } else profile = chromaticityProfile(chunks.get("cHRM"), chunks.get("gAMA"));
   try {
     const decoded = PNG.sync.read(source, {
       checkCRC: true,
@@ -132,6 +165,21 @@ export function decodePng(input: Uint8Array) {
     });
     const bitDepth = source[24] === 16 ? 16 : 8;
     const data = decoded.data as unknown as Uint8Array | Uint16Array;
+    // pngjs zeros all channels at a color key. Restore that exact RGB for tRNS.
+    const key = chunks.get("tRNS");
+    if (key && (source[25] === 0 || source[25] === 2)) {
+      const depth = source[24]!;
+      if (key.length !== (gray ? 2 : 6))
+        throw new RiloomError("INVALID_INPUT", "PNG 透明颜色长度无效");
+      const rgb = [0, 1, 2].map((c) => {
+        const n = key.readUInt16BE(gray ? 0 : c * 2);
+        if (n >= 2 ** depth)
+          throw new RiloomError("INVALID_INPUT", "PNG 透明颜色超出位深");
+        return depth < 8 ? Math.round((n * 255) / (2 ** depth - 1)) : n;
+      });
+      for (let i = 0; i < data.length; i += 4)
+        if (!data[i + 3]) data.set(rgb, i);
+    }
     const image: PixelImage = { width, height, bitDepth, data };
     const analysis = inspectComponentRgba(image);
     const pixels = Buffer.alloc(data.length * (bitDepth / 8));
@@ -144,8 +192,12 @@ export function decodePng(input: Uint8Array) {
       height,
       bitDepth: bitDepth as 8 | 16,
       pixels,
+      hasColorKey: !!key && (source[25] === 0 || source[25] === 2),
       analysis,
-      colorSource: srgb ? ("srgb-chunk" as const) : ("assumed-srgb" as const),
+      profile,
+      colorSource:
+        profile?.kind ??
+        (srgb ? ("srgb-chunk" as const) : ("assumed-srgb" as const)),
     };
   } catch (error) {
     if (error instanceof RiloomError) throw error;

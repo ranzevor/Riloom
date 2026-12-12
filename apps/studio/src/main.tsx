@@ -34,6 +34,7 @@ function Workbench({ editor }: { editor: Editor }) {
       const current = editor.getSnapshot();
       if (
         current.generation > current.savedGeneration ||
+        editor.importPending ||
         current.applying ||
         current.recovering
       ) {

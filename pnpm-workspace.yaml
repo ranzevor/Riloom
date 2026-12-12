@@ -4,6 +4,9 @@ packages:
   - "adapters/*"
 allowBuilds:
   koffi: true
+overrides:
+  # The published WASM runtime never imports its test runner.
+  "lcms-wasm@1.0.5>tape": "-"
 minimumReleaseAgeExclude:
   - "@typescript-eslint/eslint-plugin@8.72.2"
   - "@typescript-eslint/parser@8.72.2"

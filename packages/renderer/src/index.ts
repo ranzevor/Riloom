@@ -5,7 +5,7 @@ import type {
   ProjectModel,
   PixelMask,
 } from "@riloom/contracts";
-import { layerTree, type LayerNode } from "@riloom/core";
+import { layerTree, workingPixels, type LayerNode } from "@riloom/core";
 
 export interface PixelSource {
   asset: Asset;
@@ -282,6 +282,7 @@ export class SceneRenderer {
     });
     if (!gl || !gl.getExtension("EXT_color_buffer_float"))
       throw new Error("视口需要支持浮点合成的 WebGL2");
+    if ("drawingBufferColorSpace" in gl) gl.drawingBufferColorSpace = "srgb";
     this.gl = gl;
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
     this.layers = this.program(vertex, fragment);
@@ -589,7 +590,7 @@ export class SceneRenderer {
           `图层“${item.name}”的尺寸为 ${source.asset.width}×${source.asset.height}，超过当前设备的纹理边长上限 ${this.maxTextureSize}。请缩小或拆分图层。`,
         );
       const key = [
-        source.asset.pixels.hash.digest,
+        workingPixels(source.asset).hash.digest,
         source.asset.width,
         source.asset.height,
         source.asset.bitDepth,

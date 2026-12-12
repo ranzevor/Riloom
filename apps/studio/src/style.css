@@ -502,3 +502,94 @@ label input {
   padding-left: 10px;
   border-left: 1px solid #34394a;
 }
+.color-properties {
+  grid-column: 1/-1;
+  padding: 14px 0;
+  margin-bottom: 16px;
+  border-block: 1px solid #34394a;
+  font-size: 13px;
+}
+.color-properties p {
+  margin: 6px 0 10px;
+}
+.color-dialog {
+  width: min(660px, calc(100vw - 32px));
+  max-height: calc(100dvh - 40px);
+  border: 1px solid #41485e;
+  background: #1e222e;
+  color: #edf0f8;
+  border-radius: 14px;
+  padding: 24px;
+  box-shadow: 0 24px 80px #0008;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.color-dialog::backdrop {
+  background: #10121bcc;
+}
+.color-dialog h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.gamut-ranges {
+  max-height: 36vh;
+  overflow: auto;
+  padding: 0;
+}
+.gamut-ranges li {
+  display: grid;
+  gap: 5px;
+  border-bottom: 1px solid #34394a;
+  padding: 12px 0;
+}
+.gamut-ranges span {
+  color: #c6cfe3;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.color-actions,
+.sample-coordinates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 20px;
+  justify-content: flex-end;
+}
+.sample-coordinates {
+  justify-content: flex-start;
+}
+.sample-coordinates label {
+  max-width: 100px;
+  margin: 0;
+}
+.pixel-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr));
+  gap: 18px;
+}
+.pixel-comparison figure {
+  margin: 0;
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+.pixel-comparison figure div {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 4/3;
+  background: repeating-conic-gradient(#222733 0% 25%, #30364a 0% 50%) 0 0/16px
+    16px;
+}
+.pixel-comparison canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  min-width: 0;
+  min-height: 0;
+  image-rendering: pixelated;
+}
+.pixel-comparison output {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #d0c7ff;
+}
