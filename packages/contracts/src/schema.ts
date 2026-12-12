@@ -1,4 +1,19 @@
 import type { FromSchema } from "json-schema-to-ts";
+import {
+  id,
+  hash,
+  blobSchema,
+  type BlobRef,
+  type StateHash,
+} from "./references.js";
+import {
+  paintCommands,
+  paintProvenanceSchema,
+  type PaintPreparation,
+  type PaintResult,
+} from "./paint.js";
+export { blobSchema, type BlobRef, type StateHash } from "./references.js";
+export * from "./paint.js";
 import { maxSourceBytes } from "./artwork-limits.js";
 export {
   maxSourceBytes,
@@ -9,24 +24,8 @@ const maxEncodedArtworkLength = 4 * Math.ceil(maxSourceBytes / 3);
 
 export type Json =
   null | boolean | number | string | Json[] | { [key: string]: Json };
-export type StateHash = { algorithm: "sha256"; digest: string };
 export const version = "1.0.0";
 export const assetImportVersion = "1.1.0";
-const id = {
-  type: "string",
-  minLength: 1,
-  maxLength: 96,
-  pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
-} as const;
-const hash = {
-  type: "object",
-  additionalProperties: false,
-  required: ["algorithm", "digest"],
-  properties: {
-    algorithm: { const: "sha256" },
-    digest: { type: "string", pattern: "^[a-f0-9]{64}$" },
-  },
-} as const;
 export const parameterSchema = {
   type: "object",
   additionalProperties: false,
@@ -42,16 +41,6 @@ export const parameterSchema = {
   },
 } as const;
 export type Parameter = FromSchema<typeof parameterSchema>;
-export const blobSchema = {
-  type: "object",
-  additionalProperties: false,
-  required: ["hash", "bytes"],
-  properties: {
-    hash,
-    bytes: { type: "integer", minimum: 1, maximum: 67108864 },
-  },
-} as const;
-export type BlobRef = FromSchema<typeof blobSchema>;
 export const colorEngine = "riloom.icc/1+lcms-wasm.1.0.5";
 const gamutPolicy = { enum: ["reject", "clip-srgb"] } as const;
 export type GamutPolicy = FromSchema<typeof gamutPolicy>;
@@ -133,6 +122,7 @@ export const assetSchema = {
       enum: ["assumed-srgb", "srgb-chunk", "icc", "png-cicp", "png-chrm-gama"],
     },
     working: workingSchema,
+    paint: paintProvenanceSchema,
   },
 } as const;
 export type Asset = FromSchema<typeof assetSchema>;
@@ -268,6 +258,7 @@ export const projectFormats = [
   "1.2.0",
   "1.3.0",
   "1.4.0",
+  "1.5.0",
 ] as const;
 export const changeSchema = {
   oneOf: [
@@ -308,6 +299,9 @@ export interface ProjectState {
   redoGroupId: string | null;
 }
 export interface Draft {
+  kind?: "paint";
+  paintPreparation?: PaintPreparation;
+  paintResult?: PaintResult;
   projectId: string;
   draftId: string;
   editorId: string;
@@ -339,6 +333,7 @@ export type ErrorCode =
   | "UNSUPPORTED_FEATURE"
   | "RESOURCE_LIMIT"
   | "RESOURCE_BUSY"
+  | "CANCELLED"
   | "DATA_CORRUPT"
   | "NOT_FOUND"
   | "EFFECT_UNRESOLVED"
@@ -363,6 +358,7 @@ export interface CommandRequest {
   expectedStateHash?: StateHash;
   expectedDraftVersion?: number;
   expectedHistoryVersion?: number;
+  expectedJobVersion?: number;
   expectedStorageGeneration?: string;
   arguments: Record<string, unknown>;
 }
@@ -376,10 +372,10 @@ export interface Receipt {
   command: string;
   commandVersion: string;
   scope: Scope;
-  status: "succeeded" | "failed";
+  status: "succeeded" | "failed" | "accepted";
   inputHash: StateHash;
   result: Record<string, unknown>;
-  artifactRefs: never[];
+  artifactRefs: BlobRef[];
   eventCursor: number;
   beforeRevision?: number;
   afterRevision?: number;
@@ -455,6 +451,7 @@ const changes = {
   items: changeSchema,
 };
 export const commands = {
+  ...paintCommands,
   "riloom.asset.import": {
     scope: "project",
     kind: "prepare",
@@ -684,11 +681,16 @@ export const requestSchema = (command: CommandName) => {
       "riloom.project.discardDraft",
       "riloom.project.prepareDraft",
       "riloom.project.apply",
+      "riloom.authoring.paint.register",
+      "riloom.authoring.paint.receive",
+      "riloom.authoring.paint.run",
     ].includes(command)
   )
     required.push("expectedDraftVersion");
   if (spec.kind === "apply")
     required.push("expectedRevision", "expectedStateHash");
+  if (command === "riloom.job.cancel" || command === "riloom.job.resume")
+    required.push("expectedJobVersion");
   if (command === "riloom.project.undo" || command === "riloom.project.redo")
     required.push("expectedHistoryVersion");
   return {
@@ -710,6 +712,7 @@ export const requestSchema = (command: CommandName) => {
       expectedStateHash: hash,
       expectedDraftVersion: integer,
       expectedHistoryVersion: integer,
+      expectedJobVersion: { ...integer, minimum: 1 },
       expectedStorageGeneration: id,
       arguments: spec.schema,
     },

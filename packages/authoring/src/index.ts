@@ -1,0 +1,263 @@
+import {
+  RiloomError,
+  maxImagePixels,
+  type PaintSelection,
+  type PaintPoint,
+  type PaintDifference,
+  type PaintFrame,
+  type DrawItem,
+  type ProjectModel,
+  type Asset,
+  type LayerGroup,
+} from "@riloom/contracts";
+import { canonicalJson, workingPixels } from "@riloom/core";
+
+export interface PaintMasks {
+  editable: Uint8Array;
+  protected: Uint8Array;
+}
+export const paintColors = {
+  editable: [16, 174, 153, 255],
+  protected: [246, 161, 44, 255],
+  outside: [214, 79, 129, 255],
+} as const;
+
+type Edge = { low: PaintPoint; high: PaintPoint };
+function span(mask: Uint8Array, row: number, left: number, right: number) {
+  const start = Math.ceil(left - 0.5),
+    end = Math.floor(right - 0.5);
+  if (start <= end) mask.fill(1, row + start, row + end + 1);
+}
+
+// Half-open edges contribute crossings once. Inclusive spans, horizontal
+// edges and upper vertices also admit centers exactly on a contour.
+function rasterize(width: number, height: number, paths: PaintPoint[][]) {
+  const mask = new Uint8Array(width * height);
+  const edges: Edge[] = [];
+  let vertices = 0,
+    visits = 0;
+  for (const path of paths) {
+    vertices += path.length;
+    if (vertices > 4096)
+      throw new RiloomError("RESOURCE_LIMIT", "每组选区最多使用 4096 个顶点");
+    if (
+      path.length < 3 ||
+      path.some(
+        ({ x, y }) =>
+          !Number.isFinite(x) ||
+          !Number.isFinite(y) ||
+          x < 0 ||
+          y < 0 ||
+          x > width ||
+          y > height,
+      )
+    )
+      throw new RiloomError("INVALID_INPUT", "选区顶点必须位于源画框内", {
+        width,
+        height,
+      });
+    let a = path.at(-1)!;
+    for (const b of path) {
+      const low = a.y <= b.y ? a : b,
+        high = low === a ? b : a;
+      if (low.y === high.y) {
+        if (Number.isInteger(low.y - 0.5))
+          span(
+            mask,
+            (low.y - 0.5) * width,
+            Math.min(a.x, b.x),
+            Math.max(a.x, b.x),
+          );
+      } else {
+        if (Number.isInteger(high.y - 0.5) && Number.isInteger(high.x - 0.5))
+          mask[(high.y - 0.5) * width + high.x - 0.5] = 1;
+        edges.push({ low, high });
+        visits += Math.ceil(high.y - low.y);
+        if (visits > maxImagePixels)
+          throw new RiloomError(
+            "RESOURCE_LIMIT",
+            "选区边界过于复杂，请减少跨行的边",
+          );
+      }
+      a = b;
+    }
+  }
+  edges.sort((a, b) => a.low.y - b.low.y);
+  const active: Edge[] = [],
+    crossings: number[] = [];
+  let next = 0;
+  for (let y = 0; y < height; y++) {
+    const cy = y + 0.5;
+    while (next < edges.length && edges[next]!.low.y <= cy)
+      active.push(edges[next++]!);
+    crossings.length = 0;
+    let size = 0;
+    for (const edge of active) {
+      const { low, high } = edge;
+      if (high.y <= cy) continue;
+      active[size++] = edge;
+      crossings.push(
+        low.x + ((high.x - low.x) * (cy - low.y)) / (high.y - low.y),
+      );
+    }
+    active.length = size;
+    crossings.sort((a, b) => a - b);
+    for (let i = 0; i + 1 < crossings.length; i += 2)
+      span(mask, y * width, crossings[i]!, crossings[i + 1]!);
+  }
+  return mask;
+}
+
+export function rasterizeSelection(
+  { width, height }: Pick<PaintFrame, "width" | "height">,
+  selection: PaintSelection,
+): PaintMasks {
+  if (
+    !Number.isSafeInteger(width) ||
+    !Number.isSafeInteger(height) ||
+    width < 1 ||
+    height < 1 ||
+    width * height > maxImagePixels
+  )
+    throw new RiloomError("INVALID_INPUT", "补画尺寸须在 800 万像素以内");
+  return {
+    editable: rasterize(width, height, selection.editable),
+    protected: rasterize(width, height, selection.protected),
+  };
+}
+
+export function selectionPreview(masks: PaintMasks) {
+  const preview = new Uint8Array(masks.editable.length * 4);
+  let editablePixels = 0,
+    protectedPixels = 0;
+  for (let i = 0; i < masks.editable.length; i++) {
+    if (masks.protected[i]) {
+      preview.set(paintColors.protected, i * 4);
+      protectedPixels++;
+    } else if (masks.editable[i]) {
+      preview.set(paintColors.editable, i * 4);
+      editablePixels++;
+    }
+  }
+  return { preview, editablePixels, protectedPixels };
+}
+
+export function assemblePaint(
+  source: Uint8Array,
+  returned: Uint8Array,
+  masks: PaintMasks,
+  bitDepth: 8 | 16,
+) {
+  const stride = bitDepth === 16 ? 8 : 4,
+    count = masks.editable.length;
+  if (
+    masks.protected.length !== count ||
+    source.length !== count * stride ||
+    returned.length !== source.length
+  )
+    throw new RiloomError("INVALID_INPUT", "返回像素或选区与工作画框不符");
+  // Copy all straight channels, including invisible RGB and the low byte
+  // of each 16-bit sample. A Buffer slice could alias the original.
+  const pixels = new Uint8Array(source),
+    difference = new Uint8Array(count * 4);
+  const stats: PaintDifference = {
+    changedPixels: 0,
+    protectedChanges: 0,
+    outsideChanges: 0,
+  };
+  for (let i = 0, at = 0; i < count; i++, at += stride) {
+    if (masks.editable[i]! > 1 || masks.protected[i]! > 1)
+      throw new RiloomError("DATA_CORRUPT", "补画选区必须是二值掩码");
+    let changed = false;
+    for (let j = at; j < at + stride; j++)
+      if (source[j] !== returned[j]) {
+        changed = true;
+        break;
+      }
+    if (!changed) continue;
+    if (masks.protected[i]) {
+      stats.protectedChanges++;
+      difference.set(paintColors.protected, i * 4);
+    } else if (masks.editable[i]) {
+      stats.changedPixels++;
+      difference.set(paintColors.editable, i * 4);
+      for (let j = at; j < at + stride; j++) pixels[j] = returned[j]!;
+    } else {
+      stats.outsideChanges++;
+      difference.set(paintColors.outside, i * 4);
+    }
+  }
+  return { pixels, difference, stats };
+}
+
+export interface PaintSource {
+  drawing: DrawItem;
+  asset: Asset;
+  frame: PaintFrame;
+  ancestors: LayerGroup[];
+}
+export function paintSource(
+  model: ProjectModel,
+  drawItemId: string,
+): PaintSource {
+  const drawing = model.drawItems?.find((item) => item.id === drawItemId);
+  const asset = model.assets?.find((item) => item.id === drawing?.assetId);
+  if (!drawing || !asset)
+    throw new RiloomError("NOT_FOUND", "请从已应用的工程中选择绘画", {
+      drawItemId,
+    });
+  const ancestors: LayerGroup[] = [];
+  let parent = drawing.parentId;
+  while (parent) {
+    const group = model.groups?.find((item) => item.id === parent);
+    if (!group || ancestors.includes(group))
+      throw new RiloomError("DATA_CORRUPT", "所选绘画的分组关系无效");
+    ancestors.push(group);
+    parent = group.parentId;
+  }
+  const frame = {
+    x: drawing.x,
+    y: drawing.y,
+    width: asset.width,
+    height: asset.height,
+  };
+  return { drawing, asset, frame, ancestors };
+}
+
+export function paintDependencies(source: PaintSource) {
+  const { drawing, asset, frame, ancestors } = source;
+  return {
+    源素材: [asset.id, asset.source, asset.psdLayer ?? null, asset.pixels],
+    画框和原点: frame,
+    工作像素和颜色配置: [
+      workingPixels(asset),
+      asset.bitDepth,
+      asset.colorSpace,
+      asset.colorSource,
+      asset.working ?? null,
+    ],
+    绘画遮罩: drawing.mask ?? null,
+    分组和上层遮罩: ancestors.map(
+      ({ id, parentId, mask, document, compositeMode }) => [
+        id,
+        parentId ?? null,
+        mask ?? null,
+        document ?? null,
+        compositeMode,
+      ],
+    ),
+  };
+}
+export function paintSourceChanges(
+  base: ProjectModel,
+  current: ProjectModel,
+  drawItemId: string,
+): string[] {
+  const prev = paintDependencies(paintSource(base, drawItemId));
+  if (!current.drawItems?.some((item) => item.id === drawItemId))
+    return ["绘画已移除"];
+  const next = paintDependencies(paintSource(current, drawItemId));
+  return (Object.keys(prev) as (keyof typeof prev)[]).filter(
+    (key) => canonicalJson(prev[key]) !== canonicalJson(next[key]),
+  );
+}

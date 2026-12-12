@@ -12,6 +12,7 @@ import type {
   Receipt,
   RegisteredProject,
   StateHash,
+  PaintJob,
 } from "@riloom/contracts";
 export interface HistoryGroup {
   id: string;
@@ -37,6 +38,18 @@ export interface ProjectTransaction {
   drafts(): Draft[];
   draftsVersion(): number;
   saveDraft(draft: Draft): void;
+  paintReturns(draftId: string): BlobRef[];
+  registerPaintReturn(draftId: string, ref: BlobRef): void;
+  stagePaintPart(
+    draftId: string,
+    draftVersion: number,
+    ref: BlobRef,
+    offset: number,
+    part: Uint8Array,
+  ): Uint8Array | null;
+  paintJobs(draftId?: string): PaintJob[];
+  paintJob(id: string): PaintJob | null;
+  savePaintJob(job: PaintJob): void;
   candidate(id: string): Candidate | null;
   saveCandidate(candidate: Candidate): void;
   receipt(requestId: string): Receipt | null;

@@ -238,12 +238,58 @@ CLI 的 --json 仅向 stdout 输出契约结果，诊断写 stderr；提交异�
 | 命令 | 类别与必要输入 | 结果 |
 | --- | --- | --- |
 | riloom.authoring.paint.prepare | prepare，固定 sourceRevision/sourceStateHash、drawItemId、E/P 选区及输出配置 | 新 draftId、draftVersion=1、完整准备及 editImageRef/selectionPreviewRef |
+| riloom.authoring.paint.register | prepare，draftId、expectedDraftVersion、pngBase64，可带 upload | 当前段 nextOffset，完整文件登记后返回 returnAssetRef |
 | riloom.authoring.paint.receive | prepare，draftId、expectedDraftVersion、固定 returnAssetRef | 新 draftVersion、Candidate 和最终素材/差异引用 |
 | riloom.authoring.paint.run | external，draftId、expectedDraftVersion、提供方绑定、已授权输入与预算 | 原 jobId，完成后按回导事务登记草稿版本与 Candidate |
+| riloom.job.get | query，jobId | job 的状态、版本、期限和结果 |
+| riloom.job.cancel、riloom.job.resume | maintenance，jobId、expectedJobVersion | 取消意图、恢复后的队列状态或已有终态 |
 | riloom.project.prepareDraft | prepare，draftId、expectedDraftVersion 及已保存基线身份 | 绑定该完整草稿版本的 candidateId、差异与诊断，模型修订保持 |
 | riloom.project.apply | apply，candidateId 与工程前提，草稿候选另带 draftId、expectedDraftVersion | 模型修订、草稿终结版本、撤销组与原回执 |
 
 补画返回文件先登记为不可变素材引用，回导输入固定该引用，重投时按原请求核对，外部文件再次修改时使用新引用与新请求。prepareDraft 与回导均核对 editing 状态及当前 expectedDraftVersion。prepareDraft 只读取指定的已保存版本，新增输入保存到后续草稿。回导发布、候选登记和草稿版本推进共同提交，失败返回诊断，模型修订保持。提供方发送与费用按既有外部任务合同执行，最终发布再次核对草稿版本及终结状态。
+
+#### 固定选区与文件
+
+`prepare.arguments` 指定 editorId、sourceRevision、sourceStateHash、drawItemId，以及 selection 或 reuse 二者之一。selection 的 editable 和 protected 都是多边形数组，每个多边形至少三个点。以下选区作用于 4×3 的源画框，保护区覆盖右上方的一个可编辑纹素。
+
+```json
+{
+  "editable": [
+    [{"x":1,"y":1},{"x":3,"y":1},{"x":3,"y":2},{"x":1,"y":2}],
+    [{"x":2,"y":2},{"x":3,"y":2},{"x":3,"y":3},{"x":2,"y":3}]
+  ],
+  "protected": [
+    [{"x":2,"y":1},{"x":3,"y":1},{"x":3,"y":2},{"x":2,"y":2}]
+  ]
+}
+```
+
+每组最多 512 个轮廓、合计 4096 个顶点。坐标可带小数，须在画框边界以内，按像素中心采样。单组选区各边跨行数向上取整后合计最多 800 万。保护后须至少保留一个可编辑纹素。省略 output 时按工作像素确定 `format`（rgba8 或 rgba16le），其余字段为 `colorSpace=srgb`、`alpha=straight`、`mapping=identity`。返回图要求静态 RGBA PNG，尺寸、位深与登记值一致，按[颜色契约](project-format.md#color-management)解释为 sRGB。回导不做色域裁切。
+
+从 `riloom.asset.read` 分段取得编辑副本、选区预览、结果和差异。返回文件最大 64 MiB，沿用 800 万像素上限。每次 register 最多传入 4 MiB 原始字节的 Base64。超过一段时依序发送，除末段外每段均为 4 MiB。每段使用独立 requestId、相同的草稿版本和 `upload.ref`（完整文件的 SHA-256 引用），`upload.offset` 从 0 开始。服务核对整图长度与摘要后才返回引用。中途断线按原请求重投，草稿版本推进后清除该版本未完成的分段。
+
+将完整的 returnAssetRef 交给 receive。成功时 result 包含 draft、candidate、asset、finalImageRef、differenceRef 和 paintResult。changedPixels、protectedChanges、outsideChanges 分别统计实际修改、保护区内变化和其余选区外变化，逐通道比较包括透明像素的 RGB。失败回执的 result 为空，已登记文件仍能从 `riloom.project.getDraft` 的 returnAssetRefs 读取。该查询还提供候选、任务及 sourceChanges。来源条件一致时，在当前修订调用 prepare，传入 `reuse={draftId,draftVersion,returnAssetRef}` 复用原准备。返回引用可省略。若要复用同一张返回图，随后对新草稿调用 receive。条件变化时用新的 selection 准备。
+
+#### 可选本地提供方
+
+run 的 provider 为 `{id:"local-solid",version:"1.0.0",color:{r,g,b,a}}`，每个分量取 0 至 255 的整数。authorizedInputs 只含本次准备的 editImageRef。budget 设置 maxPixels、maxCost 和 timeoutMs，分别为至少覆盖本次画框的像素数（上限 800 万）、0 和 1 至 20000 毫秒。输入仅交给本地适配器，全画框填充后由宿主执行同一回导算法。16 位填充分量为 8 位值乘 257。
+
+受理回执 status 为 accepted。jobId 和 jobVersion 位于 result 中，按 jobId 查询实际状态。单步任务与导入共用两个 Worker 名额。取消和丢弃先持久记录取消意图，释放 Worker 后进入 cancelled。若模型修订在计算期间改变，仍在编辑的同版本草稿保留已生成的返回图，任务报告 REVISION_CONFLICT。失败任务可在原期限、输入与授权仍有效时显式恢复，最多尝试三次。服务重启时接续本地待办任务并更新执行世代。备份接替存储后先核对新世代，旧结果不能发布。
+
+#### CLI 与 SDK
+
+把上面的选区 JSON 作为 `--input`。每一步使用服务返回的真实标识和当前版本。导出只创建新文件，`--part` 可选 edit、selection、final、difference。
+
+```sh
+pnpm start -- paint prepare --workspace ./.local/workspace --project <project-id> --drawing <drawing-id> --input ./selection.json --json
+pnpm start -- paint export --workspace ./.local/workspace --project <project-id> --draft <draft-id> --part edit --output ./edit.png --json
+pnpm start -- paint receive --workspace ./.local/workspace --project <project-id> --draft <draft-id> --draft-version 1 --source ./return.png --json
+pnpm start -- paint apply --workspace ./.local/workspace --project <project-id> --draft <draft-id> --draft-version 2 --candidate <candidate-id> --json
+```
+
+`paint receive` 先登记再回导，`paint register` 只登记。也可用 `paint run` 代替回导，指定同样的工程、草稿、版本和 `--color ff0000ff --allow-edit-image --max-pixels 12 --timeout-ms 20000 --wait`。示例预算覆盖 4×3 图像。使用 `job get --job <job-id>` 查询，`job cancel` 或 `job resume` 另传 `--job-version`。结束未应用草稿用 `paint discard`。写入可指定 `--request-id`，响应未知时保留原输入和请求身份。
+
+SDK 的 paintPrepareRequest、paintReceiveRequest、paintRunRequest 构造请求，交给 RiloomClient.execute。registerPaintReturn 固定源字节并处理大文件分段，readArtifact 校验完整内容。waitForPaintJob 等待终态，中止等待只停止客户端轮询。停止工作需调用任务取消命令。MCP 工具与服务命令同名，共用[补画契约](../../packages/contracts/src/paint.ts)。
 
 ### 编辑操作族
 
