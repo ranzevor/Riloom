@@ -665,10 +665,10 @@ it("picks the displayed pixel at fractional mask edges and respects both horizon
       )
       .toEqual([size, size]);
   };
-  await resize(192);
   await page
     .getByLabel("PSD 或 PNG 文件", { exact: true })
     .setInputFiles(path.resolve("tests/fixtures/masked-window.psd"));
+  await resize(192);
   const alpha = (128 * 192) / 255 ** 2;
   const pick = async (column: number, row: number, layer: string) => {
     await canvas.evaluate(
