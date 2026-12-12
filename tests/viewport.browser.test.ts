@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
 import {
   chromium,
   type Browser,
@@ -30,24 +30,39 @@ import {
 
 let directory: string | undefined,
   service: RunningService | undefined,
-  browser: Browser | undefined,
+  browser: Browser,
   browserServer: BrowserServer | undefined,
   client: RiloomClient | undefined;
+
+// Share only the browser process. Each test opens a fresh context and workspace.
+beforeAll(async () => {
+  const executablePath =
+    process.env.RILOOM_TEST_CHROMIUM ||
+    (process.platform === "win32" && existsSync(chromium.executablePath())
+      ? chromium.executablePath()
+      : undefined);
+  browserServer = await chromium.launchServer({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+    args: [
+      "--use-gl=angle",
+      "--use-angle=swiftshader",
+      "--enable-unsafe-swiftshader",
+    ],
+  });
+  browser = await chromium.connect(browserServer.wsEndpoint());
+});
+
 afterEach(async () => {
-  const server = browserServer,
-    contexts = browser?.contexts() ?? [],
-    workspace = service,
+  const contexts = browser?.contexts() ?? [];
+  const workspace = service,
     sdk = client,
     testDirectory = directory;
-  browser = undefined;
-  browserServer = undefined;
   client = undefined;
   service = undefined;
   directory = undefined;
   let timer: NodeJS.Timeout | undefined;
   try {
-    // A stalled renderer can stop acknowledging close. Leave time for the
-    // server to reap the browser and for the workspace to release its locks.
     await Promise.race([
       Promise.all(contexts.map((context) => context.close())),
       new Promise<never>((_, reject) => {
@@ -57,29 +72,36 @@ afterEach(async () => {
         );
       }),
     ]);
+    expect(browser.contexts()).toHaveLength(0);
   } finally {
     clearTimeout(timer);
+    sdk?.close();
     try {
-      sdk?.close();
       await workspace?.close();
-      if (testDirectory) removeDirectory(testDirectory);
     } finally {
-      if (server) {
-        const child = server.process();
-        const stop = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null)
-            child.kill();
-        }, 10000);
-        try {
-          await server.close();
-          expect(child.exitCode !== null || child.signalCode !== null).toBe(
-            true,
-          );
-        } finally {
-          clearTimeout(stop);
-        }
-      }
+      if (testDirectory) removeDirectory(testDirectory);
     }
+  }
+});
+
+afterAll(async () => {
+  if (!browserServer) return;
+  const child = browserServer.process();
+  // Chromium helpers on Windows can retain the stdout/stderr handles after
+  // the browser exits. Playwright awaits 'close', including both read ends.
+  if (process.platform === "win32")
+    child.once("exit", () => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    });
+  const stop = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }, 10000);
+  try {
+    await browserServer.close();
+    expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+  } finally {
+    clearTimeout(stop);
   }
 });
 
@@ -118,21 +140,6 @@ async function setup() {
     ),
   );
   const projectId = created.result.projectId as string;
-  const executablePath =
-    process.env.RILOOM_TEST_CHROMIUM ||
-    (process.platform === "win32" && existsSync(chromium.executablePath())
-      ? chromium.executablePath()
-      : undefined);
-  browserServer = await chromium.launchServer({
-    headless: true,
-    ...(executablePath ? { executablePath } : {}),
-    args: [
-      "--use-gl=angle",
-      "--use-angle=swiftshader",
-      "--enable-unsafe-swiftshader",
-    ],
-  });
-  browser = await chromium.connect(browserServer.wsEndpoint());
   const page = await browser.newPage({
     viewport: { width: 1440, height: 900 },
   });
@@ -479,6 +486,72 @@ it("separates identical raw textures with different profiles and compares exact 
   await page.getByText("RGBA (150, 87, 61, 255)", { exact: true }).waitFor();
   await page.getByRole("button", { name: "关闭比较" }).click();
   expect(await page.getByRole("dialog").count()).toBe(0);
+});
+
+it("rebases an ICC import after a second client undoes the original upgrade and resumes it after reload", async () => {
+  const { page, projectId, client } = await setup();
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  const apply = async () => {
+    await page.getByRole("button", { name: "应用草稿", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".save-state")?.textContent === "工程已保存",
+    );
+  };
+  await openProject(page);
+  await importImage(
+    page,
+    "原图层",
+    withChunks(image(105, 173, 83, 255), iccp()),
+  );
+  await apply();
+  const before = await read();
+  expect(before.model.formatVersion).toBe("1.4.0");
+  await importImage(
+    page,
+    "待保留图层",
+    withChunks(image(141, 90, 66, 255), iccp()),
+  );
+  success(
+    await client.execute(
+      request(
+        "riloom.project.undo",
+        { undoGroupId: before.undoGroupId },
+        {
+          projectId,
+          expectedRevision: before.revision,
+          expectedStateHash: before.stateHash,
+          expectedHistoryVersion: before.historyVersion,
+          expectedStorageGeneration: before.storageGeneration,
+        },
+      ),
+    ),
+  );
+  expect((await read()).model.formatVersion).toBe("1.1.0");
+  await page.getByRole("button", { name: "保留编辑并重新准备" }).click();
+  const original = page.getByRole("button", { name: "原图层", exact: true });
+  await original.waitFor({ state: "detached" });
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".save-state")?.textContent ===
+      "草稿已保存，待应用",
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "待保留图层", exact: true }).waitFor();
+  expect(await original.count()).toBe(0);
+  await page.getByLabel("模型画布").waitFor();
+  await expect
+    .poll(async () => (await samplePixel(page, 128, 128))[0])
+    .toBeCloseTo(((150 / 255 + 0.055) / 1.055) ** 2.4, 3);
+  await apply();
+  const project = await read();
+  expect(project.model.formatVersion).toBe("1.4.0");
+  expect(project.model.assets?.map((asset) => asset.name)).toEqual([
+    "待保留图层",
+  ]);
+  expect(project.model.assets![0]!.working?.changedPixels).toBe(4096);
 });
 
 it("uses the PSD document ICC once and preserves nested mask picking in Studio", async () => {

@@ -15,6 +15,7 @@ import { canonicalJson, changeBlobs } from "@riloom/core";
 import {
   convertColors,
   decodePng,
+  matchesLegacyPngProfile,
   type SourceProfile,
   type Conversion,
 } from "@riloom/image";
@@ -37,45 +38,68 @@ function psdProfile(doc: LayeredPsd): SourceProfile | undefined {
     : undefined;
 }
 
-export function prepareArtwork(input: ArtworkInput, decodePsd: PsdDecoder) {
-  const { source, name, format, gamutPolicy } = input;
+interface VerificationInput extends Omit<ArtworkInput, "gamutPolicy"> {
+  entries: Artwork[];
+}
+export type ArtworkJob = ArtworkInput | VerificationInput;
+export type PreparedArtwork = ReturnType<typeof decodeArtwork>;
+export type ArtworkResult = PreparedArtwork | { legacyKeys: string[] };
+
+export function prepareArtwork(
+  input: ArtworkInput,
+  decodePsd: PsdDecoder,
+): PreparedArtwork;
+export function prepareArtwork(
+  input: ArtworkJob,
+  decodePsd: PsdDecoder,
+): ArtworkResult;
+export function prepareArtwork(
+  input: ArtworkJob,
+  decodePsd: PsdDecoder,
+): ArtworkResult {
   try {
-    if (format === "png") {
-      const image = decodePng(source);
-      const profile = image.profile;
-      return {
-        image,
-        doc: undefined,
-        profile,
-        colors: profile
-          ? convertColors(profile, [{ name, ...image }], gamutPolicy)
-          : undefined,
-      };
-    }
-    const doc = decodePsd(source);
-    const profile = psdProfile(doc);
-    const colors = profile
-      ? convertColors(
-          profile,
-          doc.nodes.flatMap((node, psdLayer) =>
-            node.kind === "raster"
-              ? [{ ...node, psdLayer, bitDepth: 8 as const }]
-              : [],
-          ),
-          gamutPolicy,
-        )
-      : undefined;
-    return { image: undefined, doc, profile, colors };
+    return "entries" in input
+      ? verifySource(input, decodePsd)
+      : decodeArtwork(input, decodePsd);
   } catch (error) {
     if (error instanceof RiloomError)
       throw new RiloomError(error.code, error.message, {
-        asset: name,
+        asset: input.name,
         ...error.details,
       });
     throw error;
   }
 }
-export type PreparedArtwork = ReturnType<typeof prepareArtwork>;
+
+function decodeArtwork(input: ArtworkInput, decodePsd: PsdDecoder) {
+  const { source, name, format, gamutPolicy } = input;
+  if (format === "png") {
+    const image = decodePng(source);
+    const profile = image.profile;
+    return {
+      image,
+      doc: undefined,
+      profile,
+      colors: profile
+        ? convertColors(profile, [{ name, ...image }], gamutPolicy)
+        : undefined,
+    };
+  }
+  const doc = decodePsd(source);
+  const profile = psdProfile(doc);
+  const colors = profile
+    ? convertColors(
+        profile,
+        doc.nodes.flatMap((node, psdLayer) =>
+          node.kind === "raster"
+            ? [{ ...node, psdLayer, bitDepth: 8 as const }]
+            : [],
+        ),
+        gamutPolicy,
+      )
+    : undefined;
+  return { image: undefined, doc, profile, colors };
+}
 function descriptor(
   result: Conversion,
   profile: BlobRef,
@@ -318,6 +342,7 @@ function verifyPixels(
   color: string,
   pixels: Uint8Array,
   profile: SourceProfile | undefined,
+  legacyKeys: string[],
 ) {
   if (
     asset.width !== width ||
@@ -337,6 +362,10 @@ function verifyPixels(
       asset.working.gamutPolicy,
     ).get(0)!;
     const expected = descriptor(converted, blobFor(profile.bytes), blobFor);
+    if (matchesLegacyPngProfile(profile, asset.working.profile)) {
+      expected.profile = asset.working.profile;
+      legacyKeys.push(sourceKey(asset));
+    }
     if (canonicalJson(expected) !== canonicalJson(asset.working))
       throw new RiloomError(
         "INVALID_INPUT",
@@ -345,13 +374,11 @@ function verifyPixels(
       );
   }
 }
-export function verifyArtwork(
-  tx: ProjectTransaction,
+export function artworkChecks(
   base: ProjectModel,
   changes: Change[],
   oldChanges: Change[],
-  imported: Change[],
-  decodePsd: PsdDecoder,
+  imported: Change[] = [],
 ) {
   const known = new Set<string>();
   for (const asset of base.assets ?? []) known.add(sourceKey(asset));
@@ -374,30 +401,78 @@ export function verifyArtwork(
     }
     if (needsBlobs) references.push(...changeBlobs([change]));
   }
-  tx.requireBlobs(references);
-  const documents = new Map<string, { source: BlobRef; entries: Artwork[] }>();
+  const documents = new Map<
+    string,
+    Omit<VerificationInput, "source"> & { source: BlobRef }
+  >();
   for (const value of unchecked.values()) {
-    if ("pixels" in value && value.psdLayer === undefined) {
-      const image = decodePng(tx.readBlob(value.source));
+    const format =
+      "pixels" in value && value.psdLayer === undefined ? "png" : "psd";
+    const key = format + ":" + value.source.hash.digest;
+    const batch = documents.get(key) ?? {
+      source: value.source,
+      format,
+      name: "pixels" in value ? value.name : format.toUpperCase(),
+      entries: [],
+    };
+    batch.entries.push(value);
+    documents.set(key, batch);
+  }
+  return { batches: [...documents.values()], references };
+}
+
+// A new draft may reuse earlier PNG encodings only for the exact saved asset.
+export function requireSavedLegacy(tx: ProjectTransaction, keys: string[]) {
+  const missing = new Set(keys);
+  if (!missing.size) return;
+  for (const draft of tx.drafts()) {
+    for (const change of draft.changes)
+      if (change.type === "addAsset") missing.delete(sourceKey(change.after));
+    if (!missing.size) return;
+  }
+  throw new RiloomError("INVALID_INPUT", "旧版 PNG 数据与已保存素材不符");
+}
+
+function verifySource(input: VerificationInput, decodePsd: PsdDecoder) {
+  const legacyKeys: string[] = [];
+  if (input.format === "png") {
+    const image = decodePng(input.source);
+    const keyedDigest =
+      !image.profile && image.hasColorKey
+        ? blobFor(image.pixels).hash.digest
+        : undefined;
+    let legacy: Buffer | undefined;
+    for (const value of input.entries) {
+      if (!("pixels" in value) || value.psdLayer !== undefined)
+        throw new RiloomError("INVALID_INPUT", "PNG 素材描述无效");
+      let pixels: Uint8Array = image.pixels;
+      if (keyedDigest && value.pixels.hash.digest !== keyedDigest) {
+        if (!legacy) {
+          legacy = Buffer.from(image.pixels);
+          const step = image.bitDepth / 2;
+          for (let i = 0; i < legacy.length; i += step) {
+            const alpha =
+              image.bitDepth === 8 ? legacy[i + 3] : legacy.readUInt16LE(i + 6);
+            if (!alpha) legacy.fill(0, i, i + step);
+          }
+        }
+        pixels = legacy;
+        legacyKeys.push(sourceKey(value));
+      }
       verifyPixels(
         value,
         image.width,
         image.height,
         image.bitDepth,
         image.colorSource,
-        image.pixels,
+        pixels,
         image.profile,
+        legacyKeys,
       );
-    } else {
-      const key = value.source.hash.digest;
-      const batch = documents.get(key) ?? { source: value.source, entries: [] };
-      batch.entries.push(value);
-      documents.set(key, batch);
     }
-  }
-  for (const batch of documents.values()) {
-    const doc = decodePsd(tx.readBlob(batch.source));
-    for (const value of batch.entries) {
+  } else {
+    const doc = decodePsd(input.source);
+    for (const value of input.entries) {
       if ("pixels" in value) {
         const node = doc.nodes[value.psdLayer!];
         if (node?.kind !== "raster")
@@ -410,6 +485,7 @@ export function verifyArtwork(
           doc.iccProfile ? "icc" : "assumed-srgb",
           node.pixels,
           psdProfile(doc),
+          legacyKeys,
         );
       } else if ("psdLayer" in value) {
         const mask = doc.nodes[value.psdLayer]?.mask;
@@ -439,4 +515,5 @@ export function verifyArtwork(
         );
     }
   }
+  return { legacyKeys };
 }

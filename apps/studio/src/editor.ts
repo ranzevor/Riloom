@@ -1,4 +1,9 @@
-import { applyChanges, orderedDrawItems, canonicalJson } from "@riloom/core";
+import {
+  applyChanges,
+  orderedDrawItems,
+  canonicalJson,
+  requiredFormat,
+} from "@riloom/core";
 import {
   RiloomError,
   assetImportVersion,
@@ -714,6 +719,11 @@ export class Editor {
             );
           }
           const draft = response.result.draft as Draft;
+          if (this.draftVersion === 0)
+            this.storage.setItem(
+              "riloom.draft." + draft.projectId,
+              draft.draftId,
+            );
           this.draftVersion = draft.draftVersion;
           this.pendingSave = null;
           this.publish({ savedGeneration: draft.editGeneration, error: null });
@@ -805,7 +815,7 @@ export class Editor {
       this.publish({ applying: false });
     }
   }
-  private acceptProject(project: ProjectState) {
+  private acceptProject(project: ProjectState, rememberDraft = true) {
     this.viewGeneration++;
     this.base = project.model;
     this.baseRevision = project.revision;
@@ -814,10 +824,11 @@ export class Editor {
     this.draftEditorId = this.editorId;
     this.draftVersion = 0;
     this.pendingSave = null;
-    this.storage.setItem(
-      "riloom.draft." + project.model.projectId,
-      this.draftId,
-    );
+    if (rememberDraft)
+      this.storage.setItem(
+        "riloom.draft." + project.model.projectId,
+        this.draftId,
+      );
     this.publish({
       project,
       formatVersion: project.model.formatVersion,
@@ -939,6 +950,7 @@ export class Editor {
       }
       const latest = { ...project.model, parameters };
       const pending: Change[] = [];
+      let targetFormat = latest.formatVersion;
       for (const change of changes) {
         if (
           change.type === "addParameter" ||
@@ -949,8 +961,7 @@ export class Editor {
         if (change.type === "setFormat") {
           if (change.after < change.before) {
             if (latest.formatVersion !== change.after) pending.push(change);
-          } else if (latest.formatVersion < change.after)
-            pending.push({ ...change, before: latest.formatVersion });
+          } else if (targetFormat < change.after) targetFormat = change.after;
           continue;
         }
         if (
@@ -1044,10 +1055,22 @@ export class Editor {
           pending.push({ ...change, before: current, after });
       }
       // A saved draft may refer to groups or assets that it adds later in the same batch.
+      for (const change of pending) {
+        const needed = requiredFormat(change);
+        if (targetFormat < needed) targetFormat = needed;
+      }
+      if (targetFormat > latest.formatVersion)
+        pending.unshift({
+          type: "setFormat",
+          before: latest.formatVersion,
+          after: targetFormat,
+        });
       const rebased = pending.length
         ? applyChanges(latest, pending).model
         : latest;
-      this.acceptProject(project);
+      // Until the replacement has a successful receipt, reopening must still
+      // recover the previous saved draft, including after an interrupted save.
+      this.acceptProject(project, false);
       this.publish({
         formatVersion: rebased.formatVersion,
         parameters: rebased.parameters,

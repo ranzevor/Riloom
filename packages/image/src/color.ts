@@ -1,12 +1,19 @@
+import { createHash } from "node:crypto";
 import {
   RiloomError,
   colorEngine,
   maxSourceBytes,
   type GamutPolicy,
+  type BlobRef,
   type WorkingImage,
   type Json,
 } from "@riloom/contracts";
-import { d50ToSrgb, srgbMatrices, type SourceProfile } from "./profile.js";
+import {
+  d50ToSrgb,
+  srgbMatrices,
+  encodeProfile,
+  type SourceProfile,
+} from "./profile.js";
 import init, {
   cmsFLAGS_NOOPTIMIZE,
   INTENT_RELATIVE_COLORIMETRIC,
@@ -26,6 +33,83 @@ export type Conversion = Omit<WorkingImage, "pixels" | "profile"> & {
 
 function invalid(reason: string): never {
   throw new RiloomError("INVALID_INPUT", "ICC 配置无效，" + reason);
+}
+
+function checkCurve(tag: Buffer | undefined, name: string) {
+  if (!tag || tag.length < 12) invalid(name + " 曲线缺失或不完整");
+  const type = tag.toString("latin1", 0, 4);
+  if (type === "curv") {
+    const n = tag.readUInt32BE(8);
+    if (12 + 2 * n > tag.length) invalid(name + " 采样表不完整");
+    // Zero entries specify the identity. One entry specifies an 8.8 gamma.
+    if (n === 0) return;
+    const first = tag.readUInt16BE(12);
+    if (n === 1 ? first === 0 : first === tag.readUInt16BE(12 + 2 * (n - 1)))
+      invalid(name + " 曲线不能区分黑白端点");
+    return;
+  }
+  const fn = tag.readUInt16BE(8);
+  const count = [1, 3, 4, 5, 7][fn];
+  if (type !== "para" || !count || tag.length < 12 + count * 4)
+    invalid(name + " 参数曲线无效");
+  const [g = 0, a = 1, b = 0, c = 0, d = 0, e = 0, f = 0] = Array.from(
+    { length: count },
+    (_, i) => tag.readInt32BE(12 + 4 * i) / 65536,
+  );
+  if (g <= 0 || ((fn === 1 || fn === 2) && a === 0))
+    invalid(name + " 曲线参数无效");
+  const threshold = fn === 1 || fn === 2 ? -b / a : d;
+  function evaluate(x: number) {
+    if (fn === 0) return x ** g;
+    if (fn === 1 || fn === 2)
+      return (x >= threshold ? Math.max(0, a * x + b) ** g : 0) + c;
+    return x >= d ? (a * x + b) ** g + e : c * x + f;
+  }
+  const black = evaluate(0),
+    white = evaluate(1);
+  if (
+    !Number.isFinite(black) ||
+    !Number.isFinite(white) ||
+    black === white ||
+    (threshold > 0 && threshold < 1 && !Number.isFinite(evaluate(threshold)))
+  )
+    invalid(name + " 曲线端点或分段无效");
+}
+
+// For this intent Little CMS uses D2B1 or A2B1, then falls back to A2B0.
+// A perceptual D2B0 alone leaves the matrix and curves active.
+function usesInputLut(tags: Map<string, Buffer>) {
+  return tags.has("D2B1") || tags.has("A2B1") || tags.has("A2B0");
+}
+
+function checkInputTransform(
+  tags: Map<string, Buffer>,
+  gray: boolean,
+  pcs: string,
+) {
+  if (usesInputLut(tags)) return;
+  if (gray) {
+    checkCurve(tags.get("kTRC"), "kTRC");
+    return;
+  }
+  if (pcs !== "XYZ ") invalid("矩阵和曲线配置需要 XYZ 连接空间");
+  const column = (channel: string) => {
+    checkCurve(tags.get(channel + "TRC"), channel + "TRC");
+    const tag = tags.get(channel + "XYZ");
+    if (!tag || tag.length < 20 || tag.toString("latin1", 0, 4) !== "XYZ ")
+      invalid(channel + "XYZ 色度列不完整");
+    // Test singularity exactly in the signed fixed-point representation.
+    return [
+      BigInt(tag.readInt32BE(8)),
+      BigInt(tag.readInt32BE(12)),
+      BigInt(tag.readInt32BE(16)),
+    ] as const;
+  };
+  const [a, d, g] = column("r"),
+    [b, e, h] = column("g"),
+    [c, f, i] = column("b");
+  if (a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g) === 0n)
+    invalid("三原色色度矩阵不可逆");
 }
 function checkProfile(profile: SourceProfile) {
   const data = Buffer.from(
@@ -69,7 +153,27 @@ function checkProfile(profile: SourceProfile) {
       invalid("标签位置、长度或标识不符");
     tags.set(key, data.subarray(offset, offset + size));
   }
+  checkInputTransform(tags, profile.gray, sig(20));
   return tags;
+}
+
+// Compare an existing reference to the first 1.4 encoder. Only a profile
+// reconstructed from PNG parameters can have this earlier representation.
+export function matchesLegacyPngProfile(
+  profile: SourceProfile,
+  reference: BlobRef,
+) {
+  if (profile.kind === "icc" || reference.bytes >= profile.bytes.length)
+    return false;
+  const tags = checkProfile(profile);
+  const compact = encodeProfile(
+    profile.bytes,
+    [...tags].filter(([key]) => !["desc", "cprt", "chad"].includes(key)),
+  );
+  return (
+    compact.length === reference.bytes &&
+    createHash("sha256").update(compact).digest("hex") === reference.hash.digest
+  );
 }
 
 // Recognize the sRGB matrix and transfer curves, never the free-form profile
@@ -99,7 +203,7 @@ function srgbCurve(tag: Buffer | undefined) {
   return true;
 }
 function isSrgb(tags: Map<string, Buffer>) {
-  if ([...tags.keys()].some((key) => /^(A2B|D2B)/.test(key))) return false;
+  if (usesInputLut(tags)) return false;
   const channels = ["r", "g", "b"];
   return (
     channels.every((c) => srgbCurve(tags.get(c + "TRC"))) &&

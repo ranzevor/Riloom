@@ -18,6 +18,7 @@ import type {
   Receipt,
   Candidate,
   Asset,
+  Draft,
   DrawItem,
   LayerGroup,
   ProjectState,
@@ -34,12 +35,24 @@ let directory: string | undefined,
   client: RiloomClient | undefined,
   transport: StdioClientTransport | undefined;
 afterEach(async () => {
-  await transport?.close();
-  client?.close();
-  await service?.close();
-  if (directory) removeDirectory(directory);
+  const current = { transport, client, service, directory };
+  transport = undefined;
+  client = undefined;
+  service = undefined;
+  directory = undefined;
+  try {
+    await current.transport?.close();
+  } finally {
+    current.client?.close();
+    try {
+      await current.service?.close();
+    } finally {
+      if (current.directory) removeDirectory(current.directory);
+    }
+  }
 });
-it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry points", async () => {
+
+async function setup() {
   directory = temporaryDirectory();
   const workspace = path.join(directory, "workspace");
   service = await startService({
@@ -61,16 +74,6 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
     ),
   );
   const projectId = created.result.projectId as string;
-  const data = Buffer.alloc(640 * 640 * 4);
-  let seed = 1234567;
-  for (let i = 0; i < data.length; i++) {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    data[i] = seed >>> 24;
-  }
-  const source = PNG.sync.write(
-    Object.assign(new PNG(), { width: 640, height: 640, data, gamma: 0 }),
-  );
-  expect(source.length).toBeGreaterThan(1048576);
   transport = new StdioClientTransport({
     command: process.execPath,
     args: [
@@ -83,6 +86,79 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
   });
   const mcp = new Client({ name: "asset-protocol", version: "1.0.0" });
   await mcp.connect(transport);
+  const state = success(
+    await client.execute(request("riloom.project.get", {}, { projectId })),
+  ).result.project as ProjectState;
+  async function cliImport(filename: string, clip = false): Promise<Receipt> {
+    const child = spawn(
+      process.execPath,
+      [
+        path.resolve("apps/cli/dist/index.js"),
+        "asset",
+        "import",
+        "--workspace",
+        workspace,
+        "--project",
+        projectId,
+        "--source",
+        filename,
+        ...(clip ? ["--gamut-policy", "clip-srgb"] : []),
+        "--json",
+      ],
+      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "",
+      stderr = "";
+    child.stdout.on("data", (value) => {
+      stdout += value;
+    });
+    child.stderr.on("data", (value) => {
+      stderr += value;
+    });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    expect(exitCode, stderr + stdout).toBe(0);
+    return success(JSON.parse(stdout) as Receipt);
+  }
+
+  return { directory, client, projectId, mcp, state, cliImport };
+}
+async function browserCommands(client: RiloomClient) {
+  const launch = new URL(await client.browserLink());
+  const sessionResponse = await fetch(launch.origin + "/api/v1/session", {
+    method: "POST",
+    headers: { Origin: launch.origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ token: launch.hash.slice(1) }),
+  });
+  const cookie = sessionResponse.headers.get("set-cookie")!.split(";")[0]!,
+    session = (await sessionResponse.json()) as { csrf: string };
+  return (command: unknown) =>
+    fetch(launch.origin + "/api/v1/commands", {
+      method: "POST",
+      headers: {
+        Origin: launch.origin,
+        Cookie: cookie,
+        "Content-Type": "application/json",
+        "X-Riloom-CSRF": session.csrf,
+      },
+      body: JSON.stringify(command),
+    });
+}
+
+it("shares large PNG imports across real MCP, HTTP, CLI and SDK entry points", async () => {
+  const { directory, client, projectId, mcp, state, cliImport } = await setup();
+  const data = Buffer.alloc(640 * 640 * 4);
+  let seed = 1234567;
+  for (let i = 0; i < data.length; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    data[i] = seed >>> 24;
+  }
+  const source = PNG.sync.write(
+    Object.assign(new PNG(), { width: 640, height: 640, data, gamma: 0 }),
+  );
+  expect(source.length).toBeGreaterThan(1048576);
   const catalog = await mcp.listTools();
   for (const name of ["riloom.asset.import", "riloom.asset.importPsd"]) {
     expect(
@@ -114,39 +190,20 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
   ).toBe(false);
   const imported = response.structuredContent as unknown as Receipt;
   expect(await client.execute(input)).toEqual(imported);
-  const launch = new URL(await client.browserLink());
-  const sessionResponse = await fetch(launch.origin + "/api/v1/session", {
-    method: "POST",
-    headers: { Origin: launch.origin, "Content-Type": "application/json" },
-    body: JSON.stringify({ token: launch.hash.slice(1) }),
-  });
-  const cookie = sessionResponse.headers.get("set-cookie")!.split(";")[0]!,
-    session = (await sessionResponse.json()) as { csrf: string };
+  const post = await browserCommands(client);
   const candidate = imported.result.candidate as Candidate;
-  const state = success(
-    await client.execute(request("riloom.project.get", {}, { projectId })),
-  ).result.project as ProjectState;
-  const applied = await fetch(launch.origin + "/api/v1/commands", {
-    method: "POST",
-    headers: {
-      Origin: launch.origin,
-      Cookie: cookie,
-      "Content-Type": "application/json",
-      "X-Riloom-CSRF": session.csrf,
-    },
-    body: JSON.stringify(
-      request(
-        "riloom.project.apply",
-        { draftId: candidate.draftId, candidateId: candidate.candidateId },
-        {
-          projectId,
-          expectedDraftVersion: 1,
-          expectedRevision: state.revision,
-          expectedStateHash: state.stateHash,
-        },
-      ),
+  const applied = await post(
+    request(
+      "riloom.project.apply",
+      { draftId: candidate.draftId, candidateId: candidate.candidateId },
+      {
+        projectId,
+        expectedDraftVersion: 1,
+        expectedRevision: state.revision,
+        expectedStateHash: state.stateHash,
+      },
     ),
-  });
+  );
   expect(success((await applied.json()) as Receipt).afterRevision).toBe(1);
   const asset = imported.result.asset as Asset;
   const read = success(
@@ -157,43 +214,14 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
   expect(Buffer.from(read.result.data as string, "base64")).toEqual(data);
   const filename = path.join(directory, "input.png");
   writeFileSync(filename, source);
-  async function cliImport(filename: string, clip = false): Promise<Receipt> {
-    const child = spawn(
-      process.execPath,
-      [
-        path.resolve("apps/cli/dist/index.js"),
-        "asset",
-        "import",
-        "--workspace",
-        workspace,
-        "--project",
-        projectId,
-        "--source",
-        filename,
-        ...(clip ? ["--gamut-policy", "clip-srgb"] : []),
-        "--json",
-      ],
-      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-    );
-    let stdout = "",
-      stderr = "";
-    child.stdout.on("data", (value) => {
-      stdout += value;
-    });
-    child.stderr.on("data", (value) => {
-      stderr += value;
-    });
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", resolve);
-    });
-    expect(exitCode, stderr + stdout).toBe(0);
-    return success(JSON.parse(stdout) as Receipt);
-  }
   expect((await cliImport(filename)).result.asset).toMatchObject({
     width: 640,
     height: 640,
   });
+}, 60000);
+
+it("reads layered PSD and mask channels through MCP, CLI and SDK", async () => {
+  const { client, projectId, mcp, cliImport } = await setup();
   const psdFile = path.resolve("tests/fixtures/paper-boat.psd");
   const cliPsd = await cliImport(psdFile);
   expect(cliPsd.result.assets).toHaveLength(5);
@@ -231,6 +259,10 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
   expect(Buffer.from(readReceipt.result.data as string, "base64")).toEqual(
     Buffer.from([128, 128, 255, 255]),
   );
+}, 60000);
+
+it("shares ICC diagnostics, clipping and draft verification across clients", async () => {
+  const { directory, client, projectId, mcp, state, cliImport } = await setup();
   const icc = colorPsd(profile(), true);
   const args = artworkImportRequest({
     projectId,
@@ -262,21 +294,54 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
     arguments: { ...args.arguments, gamutPolicy: "clip-srgb" },
   };
   const converted = success(await client.execute(clip));
+  const clippedDraft = converted.result.draft as Draft;
+  const recheck = request(
+    "riloom.project.saveDraft",
+    {
+      draftId: "rebased-icc",
+      editorId: "studio",
+      editGeneration: 1,
+      baseRevision: clippedDraft.baseRevision,
+      baseStateHash: clippedDraft.baseStateHash,
+      changes: clippedDraft.changes,
+    },
+    {
+      projectId,
+      expectedDraftVersion: 0,
+      expectedStorageGeneration: state.storageGeneration,
+    },
+  );
+  const rechecked = success(await client.execute(recheck));
+  expect(rechecked.result.draft).toMatchObject({
+    draftVersion: 1,
+    changes: clippedDraft.changes,
+  });
+  const { command: saveTool, ...saveArgs } = recheck;
+  expect(
+    (await mcp.callTool({ name: saveTool, arguments: saveArgs }))
+      .structuredContent,
+  ).toEqual(rechecked);
+  const replacement = structuredClone(clippedDraft.changes);
+  replacement.find((c) => c.type === "addAsset")!.after.working!
+    .changedPixels++;
+  const invalid = await client.execute({
+    ...recheck,
+    requestId: "invalid-icc-edit",
+    expectedDraftVersion: 1,
+    arguments: {
+      ...recheck.arguments,
+      editGeneration: 2,
+      changes: replacement,
+    },
+  });
+  expect(invalid.error?.code).toBe("INVALID_INPUT");
   const { command: clipTool, ...clipArgs } = clip;
   expect(
     (await mcp.callTool({ name: clipTool, arguments: clipArgs }))
       .structuredContent,
   ).toEqual(converted);
-  const fromHttp = await fetch(launch.origin + "/api/v1/commands", {
-    method: "POST",
-    headers: {
-      Origin: launch.origin,
-      Cookie: cookie,
-      "Content-Type": "application/json",
-      "X-Riloom-CSRF": session.csrf,
-    },
-    body: JSON.stringify(clip),
-  });
+  const post = await browserCommands(client);
+  const fromHttp = await post(clip);
   expect(await fromHttp.json()).toEqual(converted);
   const iccFile = path.join(directory, "input.psd");
   writeFileSync(iccFile, icc);
@@ -301,6 +366,7 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
       expected,
     );
   }
+  const filename = path.join(directory, "input.png");
   writeFileSync(filename, colorPng([141, 90, 66, 255]));
   expect((await cliImport(filename)).result.asset).toMatchObject({
     colorSource: "icc",

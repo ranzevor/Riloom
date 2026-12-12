@@ -26,10 +26,19 @@ import {
 } from "../packages/core/dist/index.js";
 import { decodePng } from "../packages/image/dist/index.js";
 import { decodePsd } from "../adapters/psd/dist/index.js";
+import { ArtworkWorkers } from "../apps/service/dist/artwork-workers.js";
 import { hitTest, sampleComposite } from "../packages/renderer/dist/index.js";
 import { artworkImportRequest } from "../packages/sdk/dist/index.js";
 import { fixture, request, success, parameter } from "./helpers.js";
-import { colorPng, colorPsd, profile, chunk, iccp } from "./color-fixtures.js";
+import {
+  colorPng,
+  colorPsd,
+  profile,
+  chunk,
+  iccp,
+  iccTags,
+  lutProfile,
+} from "./color-fixtures.js";
 
 let f: ReturnType<typeof fixture> | undefined;
 afterEach(() => {
@@ -422,6 +431,180 @@ describe("T01 ICC imports", () => {
 });
 
 describe("ICC provenance and transactions", () => {
+  it("verifies new draft sources once per document in the worker and reuses the saved descriptors", async () => {
+    const { test, command, state, projectId } = setup();
+    const app = new Application(test.store, "test", "cursor", () => {
+      throw new Error("unexpected synchronous PSD decode");
+    });
+    const workers = new ArtworkWorkers();
+    try {
+      const psd = success(test.execute(command(colorPsd(), "psd"))).result
+        .draft as Draft;
+      const png = command(colorPng(raw8));
+      png.expectedDraftVersion = psd.draftVersion;
+      Object.assign(png.arguments, {
+        draftId: psd.draftId,
+        editorId: psd.editorId,
+      });
+      const draft = success(test.execute(png)).result.draft as Draft;
+      const input = request(
+        "riloom.project.saveDraft",
+        {
+          editorId: "edit",
+          draftId: "rebase",
+          baseRevision: 0,
+          baseStateHash: state().stateHash,
+          changes: draft.changes,
+          editGeneration: 1,
+        },
+        { projectId, expectedDraftVersion: 0 },
+      );
+      const formats: string[] = [];
+      let authorized = 0;
+      const save = (req = input) =>
+        app.executeWithWorker(
+          req,
+          async (job) => {
+            formats.push(job.format);
+            return workers.run(job);
+          },
+          () => {
+            authorized++;
+          },
+        );
+      const [a, b] = await Promise.all([save(), save()]);
+      expect(success(a)).toEqual(b);
+      expect(authorized).toBe(2);
+      expect(formats).toEqual(["psd", "png"]);
+      const next = {
+        ...input,
+        requestId: randomUUID(),
+        expectedDraftVersion: 1,
+        arguments: { ...input.arguments, editGeneration: 2 },
+      };
+      success(await save(next));
+      expect(formats).toHaveLength(2);
+      const changes = structuredClone(draft.changes);
+      changes.find((c) => c.type === "addAsset")!.after.working!
+        .changedPixels--;
+      const invalid = await save({
+        ...next,
+        expectedDraftVersion: 2,
+        requestId: randomUUID(),
+        arguments: { ...next.arguments, editGeneration: 3, changes },
+      });
+      expect(invalid.error?.code).toBe("INVALID_INPUT");
+      expect(formats).toEqual(["psd", "png", "psd"]);
+      expect(
+        test.store
+          .openProject(projectId)
+          .read((tx) => tx.draft("rebase")!.draftVersion),
+      ).toBe(2);
+    } finally {
+      await workers.close();
+    }
+  });
+
+  it("rechecks draft and session after the worker finishes verifying a save", async () => {
+    const { test, command, state, projectId } = setup();
+    const app = new Application(test.store, "test", "cursor", decodePsd);
+    const original = success(test.execute(command(colorPng(raw8)))).result
+      .draft as Draft;
+    const input = request(
+      "riloom.project.saveDraft",
+      {
+        editorId: "shared",
+        draftId: "concurrent",
+        baseRevision: 0,
+        baseStateHash: state().stateHash,
+        changes: original.changes,
+        editGeneration: 1,
+      },
+      { projectId, expectedDraftVersion: 0 },
+    );
+    const denied = () =>
+      app.executeWithWorker(
+        input,
+        async (work) => prepareArtwork(work, decodePsd),
+        () => {
+          throw new RiloomError("PERMISSION_DENIED", "已关闭");
+        },
+      );
+    await expect(denied()).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    const store = test.store.openProject(projectId);
+    expect(store.read((tx) => tx.receipt(input.requestId))).toBeNull();
+    let runs = 0;
+    const verify = () =>
+      app.executeWithWorker(
+        input,
+        async (work) => {
+          runs++;
+          success(
+            test.save(
+              projectId,
+              [{ type: "addParameter", after: parameter() }],
+              {},
+              { draftId: "concurrent", editorId: "shared" },
+            ),
+          );
+          return prepareArtwork(work, decodePsd);
+        },
+        () => {},
+      );
+    const conflict = await verify();
+    expect(conflict.error?.code).toBe("REVISION_CONFLICT");
+    expect(await verify()).toEqual(conflict);
+    expect(runs).toBe(1);
+    expect(store.read((tx) => tx.draft("concurrent")!.changes[0]!.type)).toBe(
+      "addParameter",
+    );
+  });
+
+  it("shares the worker limit across imports and draft checks and replays a busy receipt", async () => {
+    const { test, command, state, projectId } = setup();
+    const app = new Application(test.store, "test", "cursor", decodePsd);
+    const workers = new ArtworkWorkers();
+    const draft = success(test.execute(command(colorPng(raw8)))).result
+      .draft as Draft;
+    const input = request(
+      "riloom.project.saveDraft",
+      {
+        editorId: "edit",
+        draftId: "retry",
+        baseRevision: 0,
+        baseStateHash: state().stateHash,
+        changes: draft.changes,
+        editGeneration: 1,
+      },
+      { projectId, expectedDraftVersion: 0 },
+    );
+    const run = (req: typeof input) =>
+      app.executeWithWorker(
+        req,
+        (job) => workers.run(job),
+        () => {},
+      );
+    try {
+      const [a, b, busy] = await Promise.all([
+        run(command(colorPng(raw8))),
+        run(command(colorPsd(), "psd")),
+        run(input),
+      ]);
+      success(a);
+      success(b);
+      expect(busy.error?.code).toBe("RESOURCE_BUSY");
+      expect(await run(input)).toEqual(busy);
+      expect(
+        test.store.openProject(projectId).read((tx) => tx.draft("retry")),
+      ).toBeNull();
+      const fresh = { ...input, requestId: randomUUID() };
+      expect(success(await run(fresh)).result.draft).toMatchObject({
+        draftVersion: 1,
+      });
+    } finally {
+      await workers.close();
+    }
+  });
   it("accepts the same versioned imports and working fields in the standalone browser and service schemas", () => {
     const { test, command } = setup();
     const input = command(colorPng(raw8));
@@ -642,6 +825,146 @@ describe("ICC provenance and transactions", () => {
 });
 
 describe("PNG and PSD profile selection", () => {
+  it.each(["png", "psd"] as const)(
+    "rejects degenerate ICC transforms in %s without publishing any artwork",
+    (format) => {
+      const { test, projectId, command } = setup();
+      const matrix = profile("srgb");
+      const curve = profile("srgb");
+      const sampled = profile("srgb-v2");
+      const wrongPcs = profile("srgb");
+      wrongPcs.write("Lab ", 20);
+      const repeated = profile("srgb");
+      const shared = iccTags(repeated);
+      shared.get("gXYZ")!.data.copy(shared.get("rXYZ")!.data);
+      for (const c of ["r", "g", "b"]) {
+        iccTags(matrix)
+          .get(c + "XYZ")!
+          .data.fill(0, 8);
+        iccTags(curve)
+          .get(c + "TRC")!
+          .data.fill(0, 12);
+      }
+      iccTags(sampled).get("gTRC")!.data.fill(0, 12);
+      // An unrelated perceptual tag cannot exempt the selected matrix.
+      const perceptualOnly = Buffer.from(matrix);
+      perceptualOnly.write("D2B0", iccTags(matrix).get("wtpt")!.entry);
+      for (const bytes of [
+        matrix,
+        repeated,
+        curve,
+        sampled,
+        wrongPcs,
+        perceptualOnly,
+      ]) {
+        const source =
+          format === "png"
+            ? colorPng(
+                [255, 255, 255, 1, 141, 90, 66, 255],
+                [iccp(bytes), chunk("sRGB", Buffer.from([0]))],
+              )
+            : colorPsd(bytes);
+        for (const clip of [false, true]) {
+          const result = test.execute(command(source, format, clip));
+          expect(result).toMatchObject({
+            status: "failed",
+            error: { code: "INVALID_INPUT", details: { asset: "色样" } },
+          });
+          expect(result.result).toEqual({});
+        }
+      }
+      expect(
+        test.store
+          .openProject(projectId)
+          .read((tx) => [tx.blobs(), tx.drafts()]),
+      ).toEqual([[], []]);
+    },
+  );
+  it("accepts shared curves, identity curves and a LUT without matrix tags", () => {
+    const shared = profile("srgb");
+    const tags = iccTags(shared);
+    const start = shared.readUInt32BE(tags.get("rTRC")!.entry + 4);
+    for (const c of ["g", "b"])
+      shared.writeUInt32BE(start, tags.get(c + "TRC")!.entry + 4);
+    expect(png(colorPng(raw8, [iccp(shared)])).colors!.get(0)!.mode).toBe(
+      "preserve",
+    );
+    const identity = profile("gray");
+    const tag = iccTags(identity).get("kTRC")!;
+    tag.data.fill(0);
+    tag.data.write("curv");
+    identity.writeUInt32BE(12, tag.entry + 8);
+    expect([
+      ...png(colorPng([128, 1], [iccp(identity)], 8, 4)).colors!.get(0)!.pixels,
+    ]).toEqual([188, 188, 188, 1]);
+    const pixels = png(
+      colorPng([0, 9, 8, 255, 128, 10, 50, 0], [iccp(lutProfile())]),
+    ).colors!.get(0)!.pixels;
+    expect([...pixels]).toEqual([0, 0, 0, 255, 187, 188, 189, 0]);
+  });
+  it("rejects an unusable grayscale curve without treating it as untagged", () => {
+    const bytes = profile("gray");
+    iccTags(bytes).get("kTRC")!.data.fill(0, 12);
+    expect(() => png(colorPng([80, 1], [iccp(bytes)], 8, 4))).toThrow(
+      expect.objectContaining({ code: "INVALID_INPUT" }),
+    );
+  });
+  it("persists deterministic v4 display profiles with localized tags and a D65 to D50 adaptation", () => {
+    const { test, command, read } = setup();
+    const xy = Buffer.alloc(32);
+    [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000].forEach((n, i) =>
+      xy.writeUInt32BE(n, i * 4),
+    );
+    for (const chunks of [
+      [chunk("cICP", Buffer.from([12, 13, 0, 1]))],
+      [chunk("cHRM", xy), chunk("gAMA", Buffer.from([0, 1, 134, 160]))],
+    ]) {
+      const input = colorPng(raw8, chunks);
+      const asset = success(test.execute(command(input))).result.asset as Asset;
+      test.reopen();
+      const bytes = read(asset.working!.profile);
+      expect(bytes).toEqual(png(input).profile!.bytes);
+      expect(bytes.readUInt32BE(0)).toBe(bytes.length);
+      expect(bytes.readUInt32BE(8)).toBe(0x04300000);
+      expect(bytes.toString("latin1", 12, 24)).toBe("mntrRGB XYZ ");
+      const tags = iccTags(bytes);
+      for (const { entry } of tags.values())
+        expect(bytes.readUInt32BE(entry + 4) % 4).toBe(0);
+      for (const key of ["desc", "cprt"]) {
+        expect(tags.has(key)).toBe(true);
+        const text = tags.get(key)!.data;
+        expect(text.toString("latin1", 0, 4)).toBe("mluc");
+        expect(text.readUInt32BE(8)).toBe(1);
+        expect(text.readUInt32BE(12)).toBe(12);
+        expect(text.toString("latin1", 16, 20)).toBe("enUS");
+        for (let i = 0; i < text.readUInt32BE(8); i++) {
+          const size = text.readUInt32BE(20 + i * 12);
+          const offset = text.readUInt32BE(24 + i * 12);
+          expect(size % 2).toBe(0);
+          if (key === "cprt") expect(size).toBe(0);
+          expect(offset + size).toBeLessThanOrEqual(text.length);
+          if (key === "desc") {
+            const name = Buffer.from(text.subarray(offset, offset + size))
+              .swap16()
+              .toString("utf16le");
+            expect(name).toContain(chunks.length === 1 ? "cICP" : "cHRM");
+          }
+        }
+      }
+      const matrix = tags.get("chad")!.data;
+      expect(matrix.toString("latin1", 0, 4)).toBe("sf32");
+      expect(matrix.length).toBe(44);
+      const white = [31270 / 32900, 1, 35830 / 32900];
+      for (const [row, expected] of [0.9642, 1, 0.8249].entries()) {
+        const v = white.reduce(
+          (s, x, col) =>
+            s + (x * matrix.readInt32BE(8 + 4 * (3 * row + col))) / 65536,
+          0,
+        );
+        expect(v).toBeCloseTo(expected, 4);
+      }
+    }
+  });
   it("recognizes a sampled v2 sRGB curve with the legacy D50 white and does not infer sRGB from a label", () => {
     const samples = [65535, 65535, 65535, 65535, 7777, 22331, 5987, 1];
     const bytes = profile("srgb-v2");
@@ -654,6 +977,54 @@ describe("PNG and PSD profile selection", () => {
     expect(
       png(colorPng([80, 80, 80, 0], [iccp(nonstandard)])).colors!.get(0)!.mode,
     ).toBe("convert");
+  });
+  it("keeps earlier generated profiles only for the registered asset and exact working pixels", () => {
+    const { test, command, projectId, state } = setup();
+    const xy = Buffer.alloc(32);
+    [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000].forEach((n, i) =>
+      xy.writeUInt32BE(n, i * 4),
+    );
+    for (const chunks of [
+      [chunk("cICP", Buffer.from([12, 13, 0, 1]))],
+      [chunk("cHRM", xy), chunk("gAMA", Buffer.from([0, 1, 134, 160]))],
+    ]) {
+      const imported = success(test.execute(command(colorPng(raw8, chunks))));
+      const draft = structuredClone(imported.result.draft as Draft);
+      const asset = draft.changes.find((c) => c.type === "addAsset")!.after;
+      const original = test.store.openProject(projectId).write((tx) => {
+        const full = Buffer.from(tx.readBlob(asset.working!.profile));
+        const tags = iccTags(full);
+        const names = ["wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"];
+        const compact = Buffer.alloc(chunks.length === 1 ? 392 : 344);
+        full.copy(compact, 0, 0, 128);
+        compact.writeUInt32BE(compact.length);
+        compact.writeUInt32BE(names.length, 128);
+        let offset = 216;
+        for (const [i, name] of names.entries()) {
+          const data = tags.get(name)!.data;
+          compact.write(name, 132 + 12 * i);
+          compact.writeUInt32BE(offset, 136 + 12 * i);
+          compact.writeUInt32BE(data.length, 140 + 12 * i);
+          offset += data.copy(compact, offset);
+        }
+        expect(offset).toBe(compact.length);
+        return tx.putBlob(compact);
+      });
+      asset.working!.profile = original;
+      expect(test.save(projectId, draft.changes).error?.code).toBe(
+        "INVALID_INPUT",
+      );
+      draft.inverseChanges = applyChanges(state().model, draft.changes).inverse;
+      test.store.openProject(projectId).write((tx) => tx.saveDraft(draft));
+      test.reopen();
+      const copy = success(test.save(projectId, draft.changes)).result
+        .draft as Draft;
+      expect(copy.changes).toEqual(draft.changes);
+      asset.working!.pixels = asset.pixels;
+      expect(test.save(projectId, draft.changes).error?.code).toBe(
+        "INVALID_INPUT",
+      );
+    }
   });
   it.each([8, 16] as const)(
     "distinguishes a dark P3 primary from neutral black and white at %i bits",

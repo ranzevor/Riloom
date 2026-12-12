@@ -1,18 +1,18 @@
 import { Worker } from "node:worker_threads";
-import { type ArtworkInput, type PreparedArtwork } from "@riloom/application";
+import { type ArtworkJob, type ArtworkResult } from "@riloom/application";
 import { RiloomError, type Receipt } from "@riloom/contracts";
 
 type Reply =
-  { result: PreparedArtwork } | { error: NonNullable<Receipt["error"]> };
+  { result: ArtworkResult } | { error: NonNullable<Receipt["error"]> };
 
 // Only pure image data crosses this boundary. No project handles or write commands.
 export class ArtworkWorkers {
   private readonly active = new Set<Worker>();
-  async run(input: ArtworkInput): Promise<PreparedArtwork> {
+  async run(input: ArtworkJob): Promise<ArtworkResult> {
     if (this.active.size >= 2)
       throw new RiloomError(
         "RESOURCE_BUSY",
-        "已有两份素材正在解码，请稍后再导入",
+        "已有两份素材正在处理，请稍后重试",
       );
     const worker = new Worker(new URL("./artwork-worker.js", import.meta.url), {
       workerData: input,
@@ -22,7 +22,7 @@ export class ArtworkWorkers {
     this.active.add(worker);
     let timer: NodeJS.Timeout | undefined;
     try {
-      return await new Promise<PreparedArtwork>((resolve, reject) => {
+      return await new Promise<ArtworkResult>((resolve, reject) => {
         const failed = () =>
           reject(
             new RiloomError("INTERNAL_ERROR", "图像处理进程异常结束", {

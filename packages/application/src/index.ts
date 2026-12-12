@@ -32,22 +32,41 @@ import type {
 import {
   importArtwork,
   prepareArtwork,
-  verifyArtwork,
-  type ArtworkInput,
+  artworkChecks,
+  requireSavedLegacy,
+  type ArtworkJob,
+  type ArtworkResult,
   type PreparedArtwork,
 } from "./artwork.js";
 export {
   prepareArtwork,
   type ArtworkInput,
+  type ArtworkJob,
+  type ArtworkResult,
   type PreparedArtwork,
 } from "./artwork.js";
 export * from "./ports.js";
 
-interface ImportPlan {
+interface ArtworkPlan {
   key: string;
   inputHash: StateHash;
-  input: ArtworkInput;
-  finish(result: PreparedArtwork | RiloomError): Receipt;
+  jobs: (() => ArtworkJob)[];
+  finish(result: ArtworkResult | RiloomError): Receipt;
+}
+interface VerifiedDraft {
+  storageGeneration: string;
+  batchHash: StateHash;
+  legacyKeys: string[];
+}
+function accumulate(
+  previous: ArtworkResult,
+  result: ArtworkResult,
+): ArtworkResult {
+  if ("legacyKeys" in result && "legacyKeys" in previous) {
+    previous.legacyKeys.push(...result.legacyKeys);
+    return previous;
+  }
+  return result;
 }
 interface ImportBase {
   revision: number;
@@ -145,12 +164,40 @@ function importBase(
     throw new RiloomError("REVISION_CONFLICT", "导入来源与工程记录不符");
   return { base, baseRevision, baseStateHash, previous };
 }
+function draftBase(tx: ProjectTransaction, request: CommandRequest) {
+  const fields = request.arguments as unknown as Pick<
+    Draft,
+    | "draftId"
+    | "editorId"
+    | "baseRevision"
+    | "baseStateHash"
+    | "editGeneration"
+    | "changes"
+  >;
+  const old = tx.draft(fields.draftId);
+  if (old) {
+    requireDraft(tx, fields.draftId, request.expectedDraftVersion);
+    if (
+      old.editorId !== fields.editorId ||
+      old.baseRevision !== fields.baseRevision ||
+      !sameHash(old.baseStateHash, fields.baseStateHash)
+    )
+      throw new RiloomError("INVALID_INPUT", "草稿身份和基线在创建后保持固定");
+    if (fields.editGeneration <= old.editGeneration)
+      throw new RiloomError("REVISION_CONFLICT", "编辑代次必须递增");
+  } else if (request.expectedDraftVersion !== 0)
+    throw new RiloomError("REVISION_CONFLICT", "新草稿必须从版本零创建");
+  const base = tx.modelAt(fields.baseRevision);
+  if (!sameHash(hashValue(base), fields.baseStateHash))
+    throw new RiloomError("REVISION_CONFLICT", "草稿基线与工程记录不符");
+  return { fields, base, old };
+}
 export class Application {
-  private readonly activeImports = new Map<
+  private readonly activeArtwork = new Map<
     string,
     {
       inputHash: StateHash;
-      result: Promise<PreparedArtwork | RiloomError>;
+      result: Promise<ArtworkResult | RiloomError>;
     }
   >();
   constructor(
@@ -166,10 +213,11 @@ export class Application {
   ) {}
   execute(value: unknown): Receipt {
     const plan = this.plan(value);
-    if (!("input" in plan)) return plan;
-    let result: PreparedArtwork;
+    if (!("jobs" in plan)) return plan;
+    let result: ArtworkResult = { legacyKeys: [] };
     try {
-      result = prepareArtwork(plan.input, this.decodePsd);
+      for (const job of plan.jobs)
+        result = accumulate(result, prepareArtwork(job(), this.decodePsd));
     } catch (e) {
       if (e instanceof RiloomError) return plan.finish(e);
       throw e;
@@ -178,34 +226,44 @@ export class Application {
   }
   async executeWithWorker(
     value: unknown,
-    run: (input: ArtworkInput) => Promise<PreparedArtwork>,
+    run: (input: ArtworkJob) => Promise<ArtworkResult>,
     reauthorize: () => void,
   ): Promise<Receipt> {
     const plan = this.plan(value);
-    if (!("input" in plan)) return plan;
+    if (!("jobs" in plan)) return plan;
     // Share only the pure computation. Each caller needs its own live grant
     // and rechecks the transaction ledger before publishing or replaying.
-    const pending = this.activeImports.get(plan.key) ?? {
+    const pending = this.activeArtwork.get(plan.key) ?? {
       inputHash: plan.inputHash,
       result: Promise.resolve()
-        .then(() => run(plan.input))
+        .then(async () => {
+          let result: ArtworkResult = { legacyKeys: [] };
+          for (const job of plan.jobs)
+            result = accumulate(result, await run(job()));
+          return result;
+        })
         .catch((e: unknown) => {
           if (e instanceof RiloomError) return e;
           throw e;
         }),
     };
-    this.activeImports.set(plan.key, pending);
+    this.activeArtwork.set(plan.key, pending);
     try {
       const result = await pending.result;
       reauthorize();
       return plan.finish(result);
     } finally {
-      if (this.activeImports.get(plan.key) === pending)
-        this.activeImports.delete(plan.key);
+      if (this.activeArtwork.get(plan.key) === pending)
+        this.activeArtwork.delete(plan.key);
     }
   }
-  private plan(value: unknown): Receipt | ImportPlan {
-    const request = validateRequest(value);
+  private plan(value: unknown): Receipt | ArtworkPlan {
+    const input = validateRequest(value);
+    const request =
+      input.command === "riloom.project.saveDraft" ||
+      input.command.startsWith("riloom.asset.import")
+        ? structuredClone(input)
+        : input;
     const spec = commands[request.command as keyof typeof commands];
     if (
       request.workspaceId !== undefined &&
@@ -364,10 +422,12 @@ export class Application {
       });
     }
     const key = JSON.stringify([request.projectId, request.requestId]);
-    const active = this.activeImports.get(key);
+    const active = this.activeArtwork.get(key);
     if (active && !sameHash(active.inputHash, inputHash))
       throw new RiloomError("REQUEST_ID_REUSED", "请求标识已用于另一组输入");
+    const saving = request.command === "riloom.project.saveDraft";
     if (
+      saving ||
       request.command === "riloom.asset.import" ||
       request.command === "riloom.asset.importPsd"
     ) {
@@ -381,6 +441,15 @@ export class Application {
         const pinned = { revision, stateHash, storageGeneration };
         try {
           requireStorage(tx, request, storageGeneration);
+          if (saving) {
+            const { base, old, fields } = draftBase(tx, request);
+            const { batches } = artworkChecks(
+              base,
+              fields.changes,
+              old?.changes ?? [],
+            );
+            return { ...pinned, batches };
+          }
           importBase(tx, request, pinned);
         } catch (error) {
           if (error instanceof RiloomError) return error;
@@ -391,18 +460,55 @@ export class Application {
       if (initial instanceof RiloomError)
         return this.writeProject(request, inputHash, initial);
       if ("requestId" in initial) return rejectReuse(initial, inputHash);
+      if ("batches" in initial) {
+        if (!initial.batches.length)
+          return this.writeProject(request, inputHash);
+        const { storageGeneration, batches } = initial;
+        const batchHash = hashValue(batches);
+        return {
+          key,
+          inputHash,
+          // Read one registered source at a time. Never hold a transaction
+          // while a worker is decoding a file or recomputing color descriptors.
+          jobs: batches.map(
+            (batch) => () =>
+              this.workspace.openProject(request.projectId!).read((tx) => {
+                if (tx.state().storageGeneration !== storageGeneration)
+                  throw new RiloomError(
+                    "PERMISSION_DENIED",
+                    "校验期间工程存储已变化",
+                  );
+                return { ...batch, source: tx.readBlob(batch.source) };
+              }),
+          ),
+          finish: (result) => {
+            if (result instanceof RiloomError)
+              return this.writeProject(request, inputHash, result);
+            if (!("legacyKeys" in result))
+              throw new RiloomError("INTERNAL_ERROR", "缺少素材校验结果");
+            return this.writeProject(request, inputHash, {
+              storageGeneration,
+              batchHash,
+              legacyKeys: result.legacyKeys,
+            });
+          },
+        };
+      }
       const args = request.arguments;
       const psd = request.command === "riloom.asset.importPsd";
       const encoded = (psd ? args.psdBase64 : args.pngBase64) as string;
       const source = Buffer.from(encoded, "base64");
-      const finish = (result: PreparedArtwork | RiloomError) =>
-        this.writeProject(
+      const finish = (result: ArtworkResult | RiloomError) => {
+        if ("legacyKeys" in result)
+          throw new RiloomError("INTERNAL_ERROR", "缺少素材导入结果");
+        return this.writeProject(
           request,
           inputHash,
           result instanceof RiloomError
             ? result
             : { ...initial, source, result },
         );
+      };
       if (source.toString("base64") !== encoded)
         return finish(
           new RiloomError(
@@ -413,13 +519,15 @@ export class Application {
       return {
         key,
         inputHash,
-        input: {
-          source,
-          name: args.name as string,
-          format: psd ? "psd" : "png",
-          gamutPolicy:
-            args.gamutPolicy === "clip-srgb" ? "clip-srgb" : "reject",
-        },
+        jobs: [
+          () => ({
+            source,
+            name: args.name as string,
+            format: psd ? "psd" : "png",
+            gamutPolicy:
+              args.gamutPolicy === "clip-srgb" ? "clip-srgb" : "reject",
+          }),
+        ],
         finish,
       };
     }
@@ -428,7 +536,7 @@ export class Application {
   private writeProject(
     request: CommandRequest,
     inputHash: StateHash,
-    artwork?: ImportResult | RiloomError,
+    artwork?: ImportResult | VerifiedDraft | RiloomError,
   ): Receipt {
     const spec = commands[request.command as keyof typeof commands];
     const store = this.workspace.openProject(request.projectId!);
@@ -489,14 +597,15 @@ export class Application {
     request: CommandRequest,
     operationId: string,
     imported: Change[] = [],
-    preparation?: ImportResult,
+    preparation?: ImportResult | VerifiedDraft,
   ): Record<string, unknown> {
     const args = request.arguments;
     if (
       request.command === "riloom.asset.import" ||
       request.command === "riloom.asset.importPsd"
     ) {
-      if (!preparation) throw new RiloomError("INTERNAL_ERROR", "导入未准备");
+      if (!preparation || !("source" in preparation))
+        throw new RiloomError("INTERNAL_ERROR", "导入未准备");
       const draftId = (args.draftId as string | undefined) ?? randomUUID();
       const { base, previous, baseRevision, baseStateHash } = importBase(
         tx,
@@ -551,41 +660,26 @@ export class Application {
       return { ...prepared, ...artwork.result, draft };
     }
     if (request.command === "riloom.project.saveDraft") {
-      const fields = args as unknown as {
-        draftId: string;
-        editorId: string;
-        baseRevision: number;
-        baseStateHash: StateHash;
-        editGeneration: number;
-        changes: Change[];
-      };
-      const old = tx.draft(fields.draftId);
-      if (old) {
-        requireDraft(tx, fields.draftId, request.expectedDraftVersion);
-        if (
-          old.editorId !== fields.editorId ||
-          old.baseRevision !== fields.baseRevision ||
-          !sameHash(old.baseStateHash, fields.baseStateHash)
-        )
-          throw new RiloomError(
-            "INVALID_INPUT",
-            "草稿身份和基线在创建后保持固定",
-          );
-        if (fields.editGeneration <= old.editGeneration)
-          throw new RiloomError("REVISION_CONFLICT", "编辑代次必须递增");
-      } else if (request.expectedDraftVersion !== 0)
-        throw new RiloomError("REVISION_CONFLICT", "新草稿必须从版本零创建");
-      const base = tx.modelAt(fields.baseRevision);
-      if (!sameHash(hashValue(base), fields.baseStateHash))
-        throw new RiloomError("REVISION_CONFLICT", "草稿基线与工程记录不符");
-      verifyArtwork(
-        tx,
+      const { base, old, fields } = draftBase(tx, request);
+      const { batches, references } = artworkChecks(
         base,
         fields.changes,
         old?.changes ?? [],
         imported,
-        this.decodePsd,
       );
+      if (batches.length) {
+        if (
+          !preparation ||
+          !("batchHash" in preparation) ||
+          !sameHash(hashValue(batches), preparation.batchHash)
+        )
+          throw new RiloomError(
+            "REVISION_CONFLICT",
+            "草稿素材在校验期间已变化",
+          );
+        requireSavedLegacy(tx, preparation.legacyKeys);
+      }
+      tx.requireBlobs(references);
       const calculated = fields.changes.length
         ? applyChanges(base, fields.changes)
         : { model: base, inverse: [] };

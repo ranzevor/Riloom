@@ -87,7 +87,9 @@ pnpm start -- asset import --workspace ./.local/workspace --project <project-id>
 
 ### 颜色处理与超色域选择
 
-两个导入命令均接受 `arguments.gamutPolicy`，默认 `reject`。保留 1.0.0 请求及原版本回执。工作区服务在写事务外执行图像解码与转换，同时最多处理两份图像，每份处理上限为 20 秒。并发已满返回 `RESOURCE_BUSY`，计算超时或 ICC 解压超过 16 MiB 返回 `RESOURCE_LIMIT`。发布前再次核对授权、存储世代、草稿和来源。
+两个导入命令均接受 `arguments.gamutPolicy`，默认 `reject`。保留 1.0.0 请求及原版本回执。工作区服务在写事务外执行图像解码与转换。初次导入和保存草稿时的素材复核共用两个 Worker 名额，每份源文件处理上限为 20 秒。已有基线或当前草稿中的相同素材描述可以复用。需要复核时，服务按源文件分组，逐份读取，发布前再次核对授权、存储世代、草稿、来源及资源引用。
+
+并发已满返回 `RESOURCE_BUSY`，计算超时或 ICC 解压超过 16 MiB 返回 `RESOURCE_LIMIT`。收到明确的忙碌失败回执后，等空位释放，再用新 `requestId` 和当前草稿前提请求。响应未知时先用原 `requestId` 核对。重投已失败的原请求会读回同一失败。
 
 PNG 按 [PNG 第三版颜色块优先级](https://www.w3.org/TR/png-3/#color-chunk-precendence)选择 cICP、iCCP、sRGB、cHRM 和 gAMA。iCCP 接受与图像类型匹配的 RGB 或灰度 ICC v2/v4，索引图像使用 RGB 配置。PSD 中的 ICC 作用于文档内所有像素层。损坏的选定配置返回 `INVALID_INPUT`，不能用较低优先级的配置替代。
 
@@ -259,7 +261,7 @@ ChangeSet 包含 add/remove/update 对象、replaceMesh、setKeyform、setCurve�
 | UNSUPPORTED_VERSION | 注册表不支持指定命令版本 | 查询支持的准确版本，重新准备请求 |
 | UNSUPPORTED_FEATURE | 适配器不能表达指定能力 | 查看对象和具体特性，选择兼容处理 |
 | RESOURCE_LIMIT | 当前预算不足以完整执行 | 调整预算或任务范围后创建新候选 |
-| RESOURCE_BUSY | 资源删除结果正在核对 | 查询原维护操作，核对完成后重试对应访问 |
+| RESOURCE_BUSY | 素材处理名额已满，或资源删除结果正在核对 | 导入或草稿校验确认失败后，等空位释放并用新请求标识重试。删除结果未知时查询原维护操作，核对完成后重试访问 |
 | RESOURCE_GONE | 旧引用指向已按计划回收的资源 | 重建可重建产物或重新导入对应素材 |
 | TARGET_CHANGED | 外部目标绑定身份、控制世代或安装目录内容与预期不符 | 核对当前目标、控制归属或安装内容，重新绑定或准备安装计划 |
 | TARGET_BUSY | 目标正在使用或安装文件被占用 | 释放占用后核对原操作及当前目标，准备后续请求 |

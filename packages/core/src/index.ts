@@ -213,6 +213,31 @@ export function validateModel(model: ProjectModel): void {
     ids.add(parameter.id);
   }
 }
+// Both replay and integration use the features of each operation, even if the
+// original draft started on a model already upgraded by a different client.
+export function requiredFormat(change: Change): ProjectModel["formatVersion"] {
+  switch (change.type) {
+    case "addAsset":
+      if (change.after.working) return "1.4.0";
+      return change.after.psdLayer === undefined ? "1.1.0" : "1.2.0";
+    case "addGroup":
+    case "updateGroup":
+      if (change.after.document?.profile) return "1.4.0";
+      return change.after.mask ? "1.3.0" : "1.2.0";
+    case "addDrawItem":
+    case "updateDrawItem":
+      if (change.after.mask) return "1.3.0";
+      return change.after.parentId === undefined ? "1.1.0" : "1.2.0";
+    case "removeGroup":
+      return "1.2.0";
+    case "removeAsset":
+    case "removeDrawItem":
+      return "1.1.0";
+    default:
+      return "1.0.0";
+  }
+}
+
 export function applyChanges(
   source: ProjectModel,
   changes: Change[],
@@ -270,27 +295,14 @@ export function applyChanges(
           ? "group"
           : "drawing";
     if (
-      (kind !== "parameter" && model.formatVersion === "1.0.0") ||
-      (kind === "group" && model.formatVersion < "1.2.0") ||
-      (model.formatVersion < "1.4.0" &&
-        ((change.type === "addAsset" && change.after.working) ||
-          ((change.type === "addGroup" || change.type === "updateGroup") &&
-            change.after.document?.profile))) ||
-      (change.type === "addAsset" &&
-        change.after.psdLayer !== undefined &&
-        model.formatVersion < "1.2.0") ||
-      ((change.type === "addDrawItem" || change.type === "updateDrawItem") &&
-        change.after.parentId !== undefined &&
-        model.formatVersion < "1.2.0")
-    )
-      throw new RiloomError("INVALID_INPUT", "请先更新工程格式");
-    if (
       change.type === "addGroup" ||
       change.type === "updateGroup" ||
       change.type === "addDrawItem" ||
       change.type === "updateDrawItem"
     )
       validateMask(change.after.mask, model);
+    if (model.formatVersion < requiredFormat(change))
+      throw new RiloomError("INVALID_INPUT", "请先更新工程格式");
     const collection: (Parameter | Asset | DrawItem | LayerGroup)[] =
       kind === "parameter"
         ? model.parameters

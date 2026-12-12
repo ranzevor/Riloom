@@ -9,6 +9,7 @@ import {
 } from "../packages/contracts/dist/index.js";
 import { applyChanges } from "../packages/core/dist/index.js";
 import { fixture, parameter, request, success } from "./helpers.js";
+import { colorPng, colorPsd, chunk } from "./color-fixtures.js";
 
 const paperBoat = readFileSync(
   new URL("./fixtures/paper-boat.psd", import.meta.url),
@@ -63,6 +64,212 @@ async function savedBoatReorder() {
   return { f, editor, projectId, sail, lamp };
 }
 describe("Studio editing", () => {
+  it.each([
+    ["1.0.0", "png", "1.1.0"],
+    ["1.1.0", "png", "1.1.0"],
+    ["1.1.0", "icc", "1.4.0"],
+    ["1.2.0", "icc", "1.4.0"],
+    ["1.3.0", "icc", "1.4.0"],
+    ["1.3.0", "psd", "1.4.0"],
+    ["1.4.0", "psd", "1.4.0"],
+    ["1.1.0", "plain-psd", "1.2.0"],
+    ["1.2.0", "masked-psd", "1.3.0"],
+  ] as const)(
+    "replays only the required format after undo to %s with %s",
+    async (version, kind, target) => {
+      const { f, editor } = setup();
+      const { projectId } = f.create();
+      if (version !== "1.1.0")
+        f.apply(projectId, [
+          { type: "setFormat", before: "1.1.0", after: version },
+        ]);
+      const original = f.project(projectId).model;
+      const undo = () => {
+        const state = f.project(projectId);
+        success(
+          f.execute(
+            request(
+              "riloom.project.undo",
+              { undoGroupId: state.undoGroupId },
+              {
+                projectId,
+                expectedRevision: state.revision,
+                expectedStateHash: state.stateHash,
+                expectedHistoryVersion: state.historyVersion,
+              },
+            ),
+          ),
+        );
+      };
+      await editor.open(projectId);
+      const pixel = [141, 90, 66, 233];
+      await editor.importPng("先前素材", colorPng(pixel).toString("base64"));
+      await editor.apply();
+      expect(f.project(projectId).model.formatVersion).toBe("1.4.0");
+      const bytes =
+        kind === "plain-psd"
+          ? paperBoat
+          : kind === "masked-psd"
+            ? readFileSync(
+                new URL("./fixtures/masked-window.psd", import.meta.url),
+              ).toString("base64")
+            : (kind === "psd"
+                ? colorPsd()
+                : colorPng(pixel, kind === "png" ? [] : undefined)
+              ).toString("base64");
+      await editor.importArtwork(
+        "独立素材",
+        bytes,
+        kind.endsWith("psd") ? "psd" : "png",
+      );
+      expect(editor.changes().some((c) => c.type === "setFormat")).toBe(false);
+      undo();
+      await editor.refreshCurrent();
+      await editor.rebase();
+      expect(editor.getSnapshot().error).toBeNull();
+      const changes = editor.changes();
+      const upgrade =
+        version === target
+          ? []
+          : [{ type: "setFormat", before: version, after: target }];
+      expect(changes.filter((c) => c.type === "setFormat")).toEqual(upgrade);
+      expect(changes.slice(0, upgrade.length)).toEqual(upgrade);
+      await editor.apply();
+      const actual = f.project(projectId).model;
+      expect(actual.formatVersion).toBe(target);
+      expect(actual.assets?.length).toBeGreaterThan(0);
+      expect(actual.assets?.map((a) => a.name)).not.toContain("先前素材");
+      undo();
+      expect(f.project(projectId).model).toEqual(original);
+    },
+  );
+
+  it.each([8, 16] as const)(
+    "resumes and rebases a saved %i-bit legacy tRNS draft without replacing its channels",
+    async (depth) => {
+      const { f, editor, storage, base } = setup();
+      const { projectId } = f.create();
+      const rgb = depth === 8 ? [60, 80, 120] : [30100, 18200, 15200];
+      const key = Buffer.alloc(6);
+      rgb.forEach((v, i) => key.writeUInt16BE(v, 2 * i));
+      const source = colorPng(
+        [...rgb, 141, 90, 66],
+        [chunk("tRNS", key)],
+        depth,
+        2,
+      );
+      const current = success(
+        f.execute(
+          request(
+            "riloom.asset.import",
+            {
+              name: "色键",
+              pngBase64: source.toString("base64"),
+            },
+            { projectId, expectedDraftVersion: 0 },
+          ),
+        ),
+      ).result.draft as Draft;
+      // Recreate the stored channels of a pre-1.4 decoder, which zeroed the keyed RGB.
+      const legacy = structuredClone(current);
+      legacy.draftId = "legacy-key";
+      const item = legacy.changes.find((c) => c.type === "addAsset")!.after;
+      item.id = "legacy-asset";
+      legacy.changes.find((c) => c.type === "addDrawItem")!.after.assetId =
+        item.id;
+      const store = f.store.openProject(projectId);
+      const pixels = store.write((tx) => {
+        const data = Buffer.from(tx.readBlob(item.pixels));
+        data.fill(0, 0, depth / 2);
+        item.pixels = tx.putBlob(data);
+        legacy.inverseChanges = applyChanges(
+          tx.state().model,
+          legacy.changes,
+        ).inverse;
+        tx.saveDraft(legacy);
+        return data;
+      });
+      const modified = structuredClone(legacy.changes);
+      modified.find((c) => c.type === "addAsset")!.after.pixels = store.write(
+        (tx) => tx.putBlob(Buffer.alloc(pixels.length, 1)),
+      );
+      expect(f.save(projectId, modified)).toMatchObject({
+        status: "failed",
+        error: { code: "INVALID_INPUT" },
+      });
+      const substituted = structuredClone(current.changes);
+      substituted.find((c) => c.type === "addAsset")!.after.pixels =
+        item.pixels;
+      expect(f.save(projectId, substituted)).toMatchObject({
+        status: "failed",
+        error: {
+          code: "INVALID_INPUT",
+          message: "旧版 PNG 数据与已保存素材不符",
+        },
+      });
+      f.reopen();
+      await editor.open(projectId, legacy.draftId);
+      editor.updateDrawing(editor.getSnapshot().drawItems[0]!.id, {
+        name: "续画",
+      });
+      await editor.save();
+      expect(editor.getSnapshot().error).toBeNull();
+      f.apply(projectId, [{ type: "addParameter", after: parameter() }]);
+      await editor.refreshCurrent();
+      await editor.rebase();
+      expect(editor.getSnapshot().error).toBeNull();
+      const saved = storage.getItem("riloom.draft." + projectId)!;
+      expect(saved).not.toBe(legacy.draftId);
+      expect(
+        f.store.openProject(projectId).read((tx) => tx.draft(saved)),
+      ).toMatchObject({ draftVersion: 1 });
+      f.reopen();
+      const resumed = new Editor(base, f.store.workspaceId, storage);
+      editors.push(resumed);
+      await resumed.open(projectId);
+      expect(resumed.getSnapshot().drawItems[0]?.name).toBe("续画");
+      await resumed.apply();
+      const asset = f.project(projectId).model.assets![0]!;
+      expect(asset).toEqual(item);
+      f.store.openProject(projectId).read((tx) => {
+        expect(Buffer.from(tx.readBlob(asset.source))).toEqual(source);
+        expect(Buffer.from(tx.readBlob(asset.pixels))).toEqual(pixels);
+      });
+    },
+  );
+
+  it("changes the recovery pointer only after the rebased save is confirmed", async () => {
+    let fail = false;
+    const { f, editor, storage } = setup((base) => async (req) => {
+      if (fail && req.command === "riloom.project.saveDraft")
+        throw new RiloomError("RESOURCE_BUSY", "稍后重试");
+      return base(req);
+    });
+    const { projectId } = f.create();
+    await editor.open(projectId);
+    await editor.importPng(
+      "本地素材",
+      colorPng([141, 90, 66, 255]).toString("base64"),
+    );
+    const key = "riloom.draft." + projectId;
+    const previous = storage.getItem(key);
+    f.apply(projectId, [{ type: "addParameter", after: parameter() }]);
+    await editor.refreshCurrent();
+    fail = true;
+    await editor.rebase();
+    expect(editor.getSnapshot().error).toContain("稍后重试");
+    expect(storage.getItem(key)).toBe(previous);
+    expect(editor.getSnapshot().assets[0]?.name).toBe("本地素材");
+    fail = false;
+    await editor.save();
+    expect(editor.getSnapshot().error).toBeNull();
+    const saved = storage.getItem(key)!;
+    expect(saved).not.toBe(previous);
+    expect(
+      f.store.openProject(projectId).read((tx) => tx.draft(saved)),
+    ).toMatchObject({ draftVersion: 1 });
+  });
+
   it("resumes, saves and applies a PSD draft whose drawings are all at the root", async () => {
     const { f, editor } = setup();
     const { projectId } = f.create();

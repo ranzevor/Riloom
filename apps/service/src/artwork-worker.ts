@@ -1,9 +1,9 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { prepareArtwork, type ArtworkInput } from "@riloom/application";
+import { prepareArtwork, type ArtworkJob } from "@riloom/application";
 import { RiloomError } from "@riloom/contracts";
 import { decodePsd } from "@riloom/psd";
 
-const input: ArtworkInput = workerData;
+const input: ArtworkJob = workerData;
 try {
   const result = prepareArtwork(input, decodePsd);
   parentPort!.postMessage({ result });

@@ -74,6 +74,48 @@ export function profile(kind: "p3" | "srgb" | "gray" | "srgb-v2" = "p3") {
   ]);
 }
 
+export function iccTags(bytes: Buffer) {
+  const tags = new Map<string, { entry: number; data: Buffer }>();
+  for (let i = 0; i < bytes.readUInt32BE(128); i++) {
+    const entry = 132 + i * 12;
+    const start = bytes.readUInt32BE(entry + 4);
+    tags.set(bytes.toString("latin1", entry, entry + 4), {
+      entry,
+      data: bytes.subarray(start, start + bytes.readUInt32BE(entry + 8)),
+    });
+  }
+  return tags;
+}
+
+// A three-channel input LUT mapping the red component to a neutral ramp in D50 XYZ.
+// The profile has no matrix/TRC fallback.
+export function lutProfile() {
+  const table = Buffer.alloc(48);
+  table.write("mft1");
+  table.set([3, 3, 2], 8);
+  for (const i of [12, 28, 44]) table.writeInt32BE(65536, i);
+  const identity = Buffer.from(
+    Array.from({ length: 3 * 256 }, (_, i) => i % 256),
+  );
+  const grid = Buffer.alloc(24);
+  for (let i = 12; i < 24; i += 3) grid.set([123, 128, 106], i);
+  const lut = Buffer.concat([table, identity, grid, identity]);
+  const ref = profile("srgb");
+  const white = iccTags(ref).get("wtpt")!.data;
+  const header = Buffer.alloc(156);
+  ref.copy(header, 0, 0, 128);
+  header.write("scnr", 12);
+  header.writeUInt32BE(header.length + white.length + lut.length);
+  header.writeUInt32BE(2, 128);
+  header.write("wtpt", 132);
+  header.writeUInt32BE(header.length, 136);
+  header.writeUInt32BE(white.length, 140);
+  header.write("A2B0", 144);
+  header.writeUInt32BE(header.length + white.length, 148);
+  header.writeUInt32BE(lut.length, 152);
+  return Buffer.concat([header, white, lut]);
+}
+
 export function chunk(name: string, data: Uint8Array) {
   const typeAndData = Buffer.concat([Buffer.from(name), data]);
   const size = Buffer.alloc(4),

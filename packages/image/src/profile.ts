@@ -33,7 +33,7 @@ const primaries = new Map<number, number[]>([
   [12, [31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000]],
   [9, [31270, 32900, 70800, 29200, 17000, 79700, 13100, 4600]],
 ]);
-function rgbMatrix(xy: number[], target: Vector = d50): Matrix {
+function displayMatrices(xy: number[], target: Vector = d50) {
   function xyz(idx: number): Vector {
     const x = xy[idx]!,
       y = xy[idx + 1]!;
@@ -49,22 +49,30 @@ function rgbMatrix(xy: number[], target: Vector = d50): Matrix {
   const src = multiply(bradford, white),
     dst = multiply(bradford, target);
   const back = inverse(bradford);
-  const adapt = (j: 0 | 1 | 2) => {
-    const v = multiply(bradford, rgb[j]);
+  const adapt = (v: Vector, scale = 1) => {
+    const cone = multiply(bradford, v);
     return multiply(
       back,
-      vector((i) => (v[i] * coefficients[j] * dst[i]) / src[i]),
+      vector((i) => (cone[i] * scale * dst[i]) / src[i]),
     );
   };
-  return [adapt(0), adapt(1), adapt(2)];
+  const primary = (j: 0 | 1 | 2) => adapt(rgb[j], coefficients[j]);
+  const colorants: Matrix = [primary(0), primary(1), primary(2)];
+  const adaptation: Matrix = [
+    adapt([1, 0, 0]),
+    adapt([0, 1, 0]),
+    adapt([0, 0, 1]),
+  ];
+  return { colorants, adaptation };
 }
-const srgbToD50 = rgbMatrix(srgbChromaticities);
+const srgbToD50 = displayMatrices(srgbChromaticities).colorants;
 export const d50ToSrgb = inverse(srgbToD50);
 // Legacy display profiles use the D50 xy chromaticity. The third
 // matrix is the ICC's published IEC 61966-2-1 matrix/TRC reference.
 export const srgbMatrices: Matrix[] = [
   srgbToD50,
-  rgbMatrix(srgbChromaticities, [0.3457 / 0.3585, 1, 0.2958 / 0.3585]),
+  displayMatrices(srgbChromaticities, [0.3457 / 0.3585, 1, 0.2958 / 0.3585])
+    .colorants,
   [
     [0.436030343, 0.222438466, 0.01389744],
     [0.38510186, 0.716942746, 0.097076381],
@@ -74,14 +82,19 @@ export const srgbMatrices: Matrix[] = [
 
 // Deterministic ICC v4 matrix/shaper input for fully specified PNG color data.
 // The actual embedded profile, when selected, is always used byte for byte.
-function makeProfile(xy: number[], curve: number[]): Buffer {
+function makeProfile(
+  xy: number[],
+  curve: number[],
+  description: string,
+): Buffer {
   function putFixed(data: Buffer, offset: number, n: number) {
-    if (!Number.isFinite(n) || n < -32768 || n >= 32768)
+    const fixed = Math.round(n * 65536);
+    if (!Number.isFinite(fixed) || fixed < -2147483648 || fixed > 2147483647)
       throw new RiloomError(
         "UNSUPPORTED_FEATURE",
         "PNG 颜色参数超出 ICC 定点数范围",
       );
-    data.writeInt32BE(Math.round(n * 65536), offset);
+    data.writeInt32BE(fixed, offset);
   }
   function xyz(value: Vector) {
     const tag = Buffer.alloc(20);
@@ -89,13 +102,38 @@ function makeProfile(xy: number[], curve: number[]): Buffer {
     value.forEach((n, i) => putFixed(tag, 8 + i * 4, n));
     return tag;
   }
+  // ICC.1:2010 §10.13. The record length excludes padding and a terminator.
+  function localized(text: string) {
+    const bytes = Buffer.from(text, "utf16le").swap16();
+    const tag = Buffer.alloc(28 + bytes.length);
+    tag.write("mluc");
+    tag.writeUInt32BE(1, 8);
+    tag.writeUInt32BE(12, 12);
+    tag.write("enUS", 16);
+    tag.writeUInt32BE(bytes.length, 20);
+    tag.writeUInt32BE(28, 24);
+    bytes.copy(tag, 28);
+    return tag;
+  }
   const trc = Buffer.alloc(12 + 4 * curve.length);
   trc.write("para");
   trc.writeUInt16BE(curve.length === 1 ? 0 : 3, 8);
   curve.forEach((n, i) => putFixed(trc, 12 + i * 4, n));
-  const [r, g, b] = rgbMatrix(xy);
+  const {
+    colorants: [r, g, b],
+    adaptation,
+  } = displayMatrices(xy);
+  const chad = Buffer.alloc(44);
+  chad.write("sf32");
+  // Matrices are stored as columns in memory, but chad is row-major.
+  adaptation.forEach((column, j) =>
+    column.forEach((v, i) => putFixed(chad, 8 + 4 * (3 * i + j), v)),
+  );
   const entries: [string, Buffer][] = [
+    ["desc", localized(description)],
+    ["cprt", localized("")],
     ["wtpt", xyz(d50)],
+    ["chad", chad],
     ["rXYZ", xyz(r)],
     ["gXYZ", xyz(g)],
     ["bXYZ", xyz(b)],
@@ -103,7 +141,7 @@ function makeProfile(xy: number[], curve: number[]): Buffer {
     ["gTRC", trc],
     ["bTRC", trc],
   ];
-  const header = Buffer.alloc(132 + entries.length * 12);
+  const header = Buffer.alloc(128);
   header.writeUInt32BE(0x04300000, 8);
   header.write("mntrRGB XYZ ", 12);
   header.writeUInt16BE(2000, 24);
@@ -112,16 +150,25 @@ function makeProfile(xy: number[], curve: number[]): Buffer {
   header.write("acsp", 36);
   header.writeUInt32BE(1, 64);
   d50.forEach((v, i) => putFixed(header, 68 + 4 * i, v));
+  return encodeProfile(header, entries);
+}
+
+export function encodeProfile(fields: Uint8Array, entries: [string, Buffer][]) {
+  const header = Buffer.alloc(132 + entries.length * 12);
+  header.set(fields.subarray(0, 128));
   header.writeUInt32BE(entries.length, 128);
+  const blocks: Buffer[] = [header];
   let offset = header.length;
   entries.forEach(([sig, tag], i) => {
     header.write(sig, 132 + i * 12);
     header.writeUInt32BE(offset, 136 + i * 12);
     header.writeUInt32BE(tag.length, 140 + i * 12);
-    offset += tag.length;
+    const padding = (4 - (tag.length % 4)) % 4;
+    blocks.push(tag, Buffer.alloc(padding));
+    offset += tag.length + padding;
   });
   header.writeUInt32BE(offset);
-  return Buffer.concat([header, ...entries.map(([, tag]) => tag)]);
+  return Buffer.concat(blocks);
 }
 
 export type SourceProfile = {
@@ -151,7 +198,11 @@ export function cicpProfile(data: Buffer): SourceProfile {
       "PNG cICP 的原色、传递函数或量程尚不支持",
       { cicp: [...data] },
     );
-  return { kind: "png-cicp", bytes: makeProfile(xy, curve), gray: false };
+  return {
+    kind: "png-cicp",
+    bytes: makeProfile(xy, curve, "PNG cICP " + data.join("-")),
+    gray: false,
+  };
 }
 export function chromaticityProfile(
   chrm?: Buffer,
@@ -177,7 +228,11 @@ export function chromaticityProfile(
     );
   return {
     kind: "png-chrm-gama",
-    bytes: makeProfile(xy, [100000 / gamma]),
+    bytes: makeProfile(
+      xy,
+      [100000 / gamma],
+      "PNG cHRM " + xy.join("-") + " gAMA " + gamma,
+    ),
     gray: false,
   };
 }

@@ -5,7 +5,11 @@ import {
   cicpProfile,
   type SourceProfile,
 } from "./profile.js";
-export { convertColors, type Conversion } from "./color.js";
+export {
+  convertColors,
+  matchesLegacyPngProfile,
+  type Conversion,
+} from "./color.js";
 export type { SourceProfile } from "./profile.js";
 import { RiloomError, maxImagePixels, maxSourceBytes } from "@riloom/contracts";
 export { maxImagePixels } from "@riloom/contracts";
@@ -188,6 +192,7 @@ export function decodePng(input: Uint8Array) {
       height,
       bitDepth: bitDepth as 8 | 16,
       pixels,
+      hasColorKey: !!key && (source[25] === 0 || source[25] === 2),
       analysis,
       profile,
       colorSource:

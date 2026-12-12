@@ -48,6 +48,10 @@ sRGB 素材沿用原通道与精度，几何和分层操作以实际工作副本
 
 带源 ICC 或根据 PNG 色彩参数构造 ICC 时，工程使用 1.4.0。保留原来的 `source`、`pixels`、`bitDepth` 和 `psdLayer` 语义。`colorSource` 区分 `icc`、`png-cicp` 和 `png-chrm-gama`，`colorSpace` 表示工作色域。PSD 根分组用 `document.profile` 保留配置，即使文档只有空分组也可读回。各像素层共享该配置，独立存储通道，灰度遮罩不参与颜色变换。
 
+由 PNG 的 cICP 或 cHRM 与 gAMA 构造的配置采用 [ICC 4.3 显示配置格式](https://www.color.org/specification/ICC1v43_2010-12.pdf)。`desc` 记录所用颜色块和参数，`cprt` 使用空文本记录，`chad` 保存从源白点到 D50 的色适应矩阵。嵌入的 ICC 保留原始字节。可通过 `riloom.asset.read` 读取 `working.profile` 或 PSD 的 `document.profile`。
+
+RGB 矩阵配置使用 XYZ 连接空间，三原色矩阵须可逆。灰度和 RGB 的曲线检查有效参数及端点，允许共享曲线与恒等曲线。使用查找表的配置按对应的输入变换读取。损坏的变换返回 `INVALID_INPUT`，选择裁切也不跳过校验。
+
 | Asset.working 字段 | 语义 |
 | --- | --- |
 | `profile`、`pixels` | 源 ICC 字节和工作像素的不可变引用。嵌入的配置按原始 ICC 字节保存，PNG 原文件仍包含完整颜色数据块 |
@@ -59,6 +63,8 @@ sRGB 素材沿用原通道与精度，几何和分层操作以实际工作副本
 [Little CMS 的 WASM 绑定](https://www.npmjs.com/package/lcms-wasm/v/1.0.5)按相对色度输出浮点 D50 XYZ。按 Bradford 色适应得到的逆矩阵换算为线性 sRGB，再执行色域检查和 [sRGB 编码](https://registry.color.org/rgb-registry/srgb)。[sRGB 矩阵和曲线](https://registry.color.org/rgb-registry/files/sRGB.pdf)匹配时保留原通道，配置名称不决定转换方式。色域边界为定点色度系数和浮点运算保留舍入容差，随信号幅度同比缩小，见[图像独立预期](../testing/strategy.md#t01)。
 
 未携带新颜色数据的素材沿用 `assumed-srgb` 或 `srgb-chunk`，`pixels` 同时提供工作像素。相同内容可以复用同一不可变文件。视口及后续制作统一通过 `workingPixels` 解析工作引用。工程、历史正逆操作、草稿和候选同时保留源、配置及工作像素引用。已有 1.0.0 至 1.3.0 工程打开时不改写；引入新引用前先执行 `setFormat`，逆操作先移除新引用，再恢复原版本。
+
+旧版解码器会把 PNG 透明色键（`tRNS`）命中的灰度或 RGB 像素保存为全零通道。早期 1.4.0 工程也可能保留仅有白点、原色矩阵和曲线的 PNG 派生配置。重新准备旧草稿时，服务按原文件复算对应的像素与配置，并要求工程中已有相同的素材描述。原有文件和历史引用保持不变。新导入保留透明色键对应的 RGB，并按当前规则生成配置。
 
 <a id="compositing-and-masks"></a>
 
