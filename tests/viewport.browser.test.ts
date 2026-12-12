@@ -6,6 +6,8 @@ import {
   type Page,
 } from "playwright";
 import { PNG } from "pngjs";
+import { iccp, withChunks, colorPsd } from "./color-fixtures.js";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   startService,
@@ -32,20 +34,52 @@ let directory: string | undefined,
   browserServer: BrowserServer | undefined,
   client: RiloomClient | undefined;
 afterEach(async () => {
+  const server = browserServer,
+    contexts = browser?.contexts() ?? [],
+    workspace = service,
+    sdk = client,
+    testDirectory = directory;
+  browser = undefined;
+  browserServer = undefined;
+  client = undefined;
+  service = undefined;
+  directory = undefined;
+  let timer: NodeJS.Timeout | undefined;
   try {
-    if (browser)
-      for (const context of browser.contexts()) await context.close();
+    // A stalled renderer can stop acknowledging close. Leave time for the
+    // server to reap the browser and for the workspace to release its locks.
+    await Promise.race([
+      Promise.all(contexts.map((context) => context.close())),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Browser context did not close")),
+          5000,
+        );
+      }),
+    ]);
   } finally {
-    await browserServer?.kill();
-    if (browserServer) {
-      const process = browserServer.process();
-      expect(process.exitCode !== null || process.signalCode !== null).toBe(
-        true,
-      );
+    clearTimeout(timer);
+    try {
+      sdk?.close();
+      await workspace?.close();
+      if (testDirectory) removeDirectory(testDirectory);
+    } finally {
+      if (server) {
+        const child = server.process();
+        const stop = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill();
+        }, 10000);
+        try {
+          await server.close();
+          expect(child.exitCode !== null || child.signalCode !== null).toBe(
+            true,
+          );
+        } finally {
+          clearTimeout(stop);
+        }
+      }
     }
-    client?.close();
-    await service?.close();
-    if (directory) removeDirectory(directory);
   }
 });
 
@@ -84,11 +118,14 @@ async function setup() {
     ),
   );
   const projectId = created.result.projectId as string;
+  const executablePath =
+    process.env.RILOOM_TEST_CHROMIUM ||
+    (process.platform === "win32" && existsSync(chromium.executablePath())
+      ? chromium.executablePath()
+      : undefined);
   browserServer = await chromium.launchServer({
     headless: true,
-    ...(process.env.RILOOM_TEST_CHROMIUM
-      ? { executablePath: process.env.RILOOM_TEST_CHROMIUM }
-      : {}),
+    ...(executablePath ? { executablePath } : {}),
     args: [
       "--use-gl=angle",
       "--use-angle=swiftshader",
@@ -320,6 +357,172 @@ function sizedImage(
     { bitDepth },
   );
 }
+
+it("asks before clipping P3, can cancel, reuses only unresolved requests, and renders blue over converted red", async () => {
+  const { page, client, projectId } = await setup();
+  await page.addInitScript(() => {
+    const draw = WebGL2RenderingContext.prototype.drawArrays;
+    WebGL2RenderingContext.prototype.drawArrays = function (
+      mode,
+      first,
+      count,
+    ) {
+      draw.call(this, mode, first, count);
+      if (this.getParameter(this.FRAMEBUFFER_BINDING) !== null) return;
+      const pixel = new Uint8Array(4);
+      this.readPixels(
+        Math.floor(this.drawingBufferWidth / 2),
+        Math.floor(this.drawingBufferHeight / 2),
+        1,
+        1,
+        this.RGBA,
+        this.UNSIGNED_BYTE,
+        pixel,
+      );
+      Reflect.set(window, "iccOutput", [...pixel]);
+    };
+  });
+  await openProject(page);
+  const requests: CommandRequest[] = [];
+  let drop = true;
+  await page.route("**/api/v1/commands", async (route) => {
+    const command = route.request().postDataJSON() as CommandRequest;
+    if (command.command === "riloom.asset.import") {
+      requests.push(command);
+      if (drop && command.arguments.gamutPolicy === "clip-srgb") {
+        drop = false;
+        await route.fetch();
+        await route.abort();
+        return;
+      }
+    }
+    await route.continue();
+  });
+  const select = () =>
+    page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
+      name: "广色域.png",
+      mimeType: "image/png",
+      buffer: withChunks(image(255, 0, 0, 255), iccp()),
+    });
+  await select();
+  const prompt = page.getByRole("dialog", { name: "颜色超出 sRGB 色域" });
+  await prompt.waitFor();
+  expect(await prompt.innerText()).toContain("64 × 64");
+  expect(await page.getByRole("button", { name: "应用草稿" }).isEnabled()).toBe(
+    false,
+  );
+  await page.keyboard.press("Escape");
+  await prompt.waitFor({ state: "detached" });
+  expect(await page.locator(".layer-row").count()).toBe(0);
+  await select();
+  await prompt.getByRole("button", { name: "裁切到 sRGB 并预览" }).click();
+  await page.getByRole("button", { name: "核对导入结果" }).click();
+  await page.getByRole("button", { name: "广色域", exact: true }).waitFor();
+  expect(requests).toHaveLength(4);
+  expect(requests[2]!.requestId).not.toBe(requests[1]!.requestId);
+  expect(requests[2]).toEqual(requests[3]);
+  expect(requests[1]!.arguments.pngBase64).toBe(
+    requests[2]!.arguments.pngBase64,
+  );
+  await importImage(page, "半透蓝", image(0, 0, 255, 128));
+  await expect
+    .poll(() => samplePixel(page, 128, 128))
+    .toEqual([
+      expect.closeTo(127 / 255, 3),
+      0,
+      expect.closeTo(128 / 255, 3),
+      1,
+    ]);
+  expect(await page.evaluate(() => Reflect.get(window, "iccOutput"))).toEqual([
+    187, 0, 188, 255,
+  ]);
+  await page.getByRole("button", { name: "应用草稿" }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  const project = success(
+    await client.execute(request("riloom.project.get", {}, { projectId })),
+  ).result.project as ProjectState;
+  expect(project.model.assets).toHaveLength(2);
+  expect(project.model.assets![0]!.working?.outOfGamut?.pixels).toBe(4096);
+  expect(project.revision).toBe(1);
+});
+
+it("separates identical raw textures with different profiles and compares exact working samples after reload", async () => {
+  const { page } = await setup();
+  await openProject(page);
+  const raw = image(141, 90, 66, 255);
+  const red = (r: number) => ((r / 255 + 0.055) / 1.055) ** 2.4;
+  const check = async (r: number) => {
+    await page.getByLabel("模型画布").waitFor();
+    await expect
+      .poll(async () => (await samplePixel(page, 128, 128))[0])
+      .toBeCloseTo(red(r), 3);
+  };
+  await importImage(page, "未标记", raw);
+  await check(141);
+  await importImage(page, "带配置", withChunks(raw, iccp()));
+  await check(150);
+  await page.getByRole("button", { name: "隐藏 带配置" }).click();
+  await check(141);
+  await page.getByRole("button", { name: "显示 带配置" }).click();
+  await check(150);
+  await page.getByRole("button", { name: "应用草稿" }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  await page.reload();
+  await check(150);
+  await page.getByRole("button", { name: "带配置", exact: true }).click();
+  await page.getByRole("button", { name: "比较颜色通道" }).click();
+  await page.getByText("RGBA (141, 90, 66, 255)", { exact: true }).waitFor();
+  await page.getByText("RGBA (150, 87, 61, 255)", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭比较" }).click();
+  expect(await page.getByRole("dialog").count()).toBe(0);
+});
+
+it("uses the PSD document ICC once and preserves nested mask picking in Studio", async () => {
+  const { page } = await setup();
+  await openProject(page);
+  await page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
+    name: "图层色样.psd",
+    mimeType: "image/vnd.adobe.photoshop",
+    buffer: colorPsd(),
+  });
+  await page.getByRole("button", { name: "上色", exact: true }).waitFor();
+  const alpha = ((128 / 255) * 192) / 255;
+  const expected = (a: number, b: number) =>
+    alpha *
+    ((((((a / 255 + 0.055) / 1.055) ** 2.4 * 240) / 255) * 254) / 255 +
+      ((b / 255 + 0.055) / 1.055) ** 2.4 / 255);
+  await expect
+    .poll(() => samplePixel(page, 0.5, 0.5))
+    .toEqual([
+      expect.closeTo(expected(150, 79), 3),
+      expect.closeTo(expected(87, 175), 3),
+      expect.closeTo(expected(61, 69), 3),
+      expect.closeTo(alpha * (1 / 255 + ((240 / 255) * 254) / 255), 3),
+    ]);
+  await expect.poll(() => samplePixel(page, 1.5, 0.5)).toEqual([0, 0, 0, 0]);
+  const canvas = page.getByLabel("模型画布");
+  const bounds = (await canvas.boundingBox())!,
+    scale = Math.min(bounds.width, bounds.height) / 256;
+  const click = async (x: number) => {
+    await canvas.click({
+      position: {
+        x: bounds.width / 2 + (x - 128) * scale,
+        y: bounds.height / 2 - 127.5 * scale,
+      },
+    });
+  };
+  await page.getByRole("button", { name: "底色", exact: true }).click();
+  await click(1.5);
+  expect(await page.locator(".layer-row .selected").textContent()).toBe("底色");
+  await click(0.5);
+  await expect
+    .poll(() => page.locator(".layer-row .selected").textContent())
+    .toBe("上色");
+});
 
 it("keeps textures distinct for identical bytes with different dimensions and bit depths", async () => {
   const { page } = await setup();

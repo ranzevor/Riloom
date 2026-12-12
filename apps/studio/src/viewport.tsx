@@ -7,6 +7,7 @@ import {
   type ViewTransform,
 } from "@riloom/renderer";
 import type { ProjectModel } from "@riloom/contracts";
+import { workingPixels } from "@riloom/core";
 import type { Editor } from "./editor.js";
 
 export function Viewport({
@@ -29,7 +30,7 @@ export function Viewport({
   const images = useMemo<ScenePixels>(() => {
     const sources = new Map<string, PixelSource>();
     for (const asset of assets ?? []) {
-      const data = buffers.get(asset.pixels.hash.digest);
+      const data = buffers.get(workingPixels(asset).hash.digest);
       if (data) sources.set(asset.id, { asset, data });
     }
     return sources;
@@ -45,7 +46,9 @@ export function Viewport({
   useEffect(() => {
     let active = true;
     const references = new Map(
-      (assets ?? []).map(({ pixels }) => [pixels.hash.digest, pixels]),
+      (assets ?? [])
+        .map(workingPixels)
+        .map((pixels) => [pixels.hash.digest, pixels]),
     );
     for (const node of [...(drawItems ?? []), ...(groups ?? [])]) {
       const mask = node.mask;

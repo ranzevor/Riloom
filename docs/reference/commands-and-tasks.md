@@ -59,7 +59,7 @@ Studio 自动保存最多保留一个在途请求，后续输入在前次保存�
 
 ### PNG 素材与绘画
 
-riloom.asset.import 使用工程作用域和命令版本 1.0.0，输入 name、pngBase64 与 expectedDraftVersion。可指定 draftId、editorId、baseRevision 和 baseStateHash，以追加到已有编辑草稿。省略 draftId 时建立独立草稿。返回 asset、drawing、draft、candidate 及像素统计，绘画通过 riloom.project.apply 应用。
+riloom.asset.import 使用工程作用域和命令版本 1.1.0，输入 name、pngBase64 与 expectedDraftVersion。可指定 draftId、editorId、baseRevision 和 baseStateHash，以追加到已有编辑草稿。省略 draftId 时建立独立草稿。返回 asset、drawing、draft、candidate 及像素统计，绘画通过 riloom.project.apply 应用。
 
 同请求重投返回原导入结果。草稿版本变化或来源不符时返回 REVISION_CONFLICT。导入保持原 PNG 及完整解码通道，初始绘画按原尺寸居中放置。
 
@@ -67,21 +67,35 @@ riloom.asset.import 使用工程作用域和命令版本 1.0.0，输入 name、p
 
 riloom.asset.read 输入已登记的 blob 引用，可附 offset 和 length。length 最大为 4 MiB，返回当前段的 Base64 data、offset、bytes 和 nextOffset。读取下一段时使用 nextOffset，直到等于 bytes。读取需要当前工程会话授权，内容与登记不符时返回 DATA_CORRUPT。
 
-当前 PNG 输入上限为 16 MiB、800 万像素，接受 8/16 位 sRGB、灰度和索引图像及透明度。无色彩配置按 sRGB 解释。嵌入 ICC、cICP、其他色域或伽马配置返回 UNSUPPORTED_FEATURE，转换为 sRGB PNG 后可导入。原文件与解码像素分别保存，16 位通道使用小端字节序。
+当前 PNG 输入上限为 16 MiB、800 万像素，接受 8/16 位 sRGB、灰度和索引图像及透明度。无色彩配置按 sRGB 解释。颜色块的优先级和支持范围见[颜色处理](#color-import)。原文件与解码像素分别保存，16 位通道使用小端字节序。
 
 ChangeSet 增加 addAsset、removeAsset、addDrawItem、updateDrawItem 和 removeDrawItem。绘画字段为 id、name、assetId、x、y、visible、opacity、drawOrder、orderToken。排序按 drawOrder 升序，再按 orderToken 的 UTF-8 字节序确定同层顺序。更新提供完整 before/after，原子应用及逆操作沿用工程编辑契约。
 
 ### 分层 PSD 导入
 
-`riloom.asset.importPsd` 使用工程作用域和命令版本 1.0.0，接收 `name`、`psdBase64` 和请求顶层的 `expectedDraftVersion`。草稿身份、重投、基线和应用规则与 PNG 导入相同。结果包含原文件所在的文档分组、各子分组（`groups`）、逐层素材（`assets`）、绘画（`drawings`）、`draft` 和 `candidate`。每个绘画保留来源图层的坐标和同级层序。Studio、CLI 和 MCP 使用同一命令。可在 CLI 中导入纸舟示例。
+`riloom.asset.importPsd` 使用工程作用域和命令版本 1.1.0，接收 `name`、`psdBase64` 和请求顶层的 `expectedDraftVersion`。草稿身份、重投、基线和应用规则与 PNG 导入相同。结果包含原文件所在的文档分组、各子分组（`groups`）、逐层素材（`assets`）、绘画（`drawings`）、`draft` 和 `candidate`。每个绘画保留来源图层的坐标和同级层序。Studio、CLI 和 MCP 使用同一命令。可在 CLI 中导入纸舟示例。
 
 ```sh
 pnpm start -- asset import --workspace ./.local/workspace --project <project-id> --source tests/fixtures/paper-boat.psd
 ```
 
-当前支持方形像素、8 位 RGB、未嵌入色彩配置的分层 PSD。像素层须有正尺寸画框，工作像素采用 sRGB。原文件上限为 16 MiB，画框限 800 万像素，解码的像素层和遮罩平面合计限 800 万像素。根分组、子分组、每个像素层的素材与绘画，以及必要的格式升级，计入草稿已有的 256 项上限。空分组随文档保存。普通分组支持局部透明度，完全不透明的穿透分组可容纳当前支持的普通图层。像素层及嵌套组的位图遮罩随工程保存。矢量遮罩、复合遮罩、非零羽化或剪贴会返回所在图层的诊断。其他混合或图层效果按既有导入能力检查。嵌入 ICC 配置或含专色通道的输入返回 `UNSUPPORTED_FEATURE`。含普通合成透明度的 RGB PSD 可导入。
+当前支持方形像素、8 位 RGB 分层 PSD，可以带 RGB ICC 配置。像素层须有正尺寸画框，工作像素采用 sRGB。原文件上限为 16 MiB，画框限 800 万像素，解码的像素层和遮罩平面合计限 800 万像素。根分组、子分组、每个像素层的素材与绘画，以及必要的格式升级，计入草稿已有的 256 项上限。空分组随文档保存。普通分组支持局部透明度，完全不透明的穿透分组可容纳当前支持的普通图层。像素层及嵌套组的位图遮罩随工程保存。矢量遮罩、复合遮罩、非零羽化或剪贴会返回所在图层的诊断。其他混合或图层效果按既有导入能力检查。含专色通道的输入返回 `UNSUPPORTED_FEATURE`。含普通合成透明度的 RGB PSD 可导入。
 
 含遮罩的绘画和分组在返回结果中携带 `mask`。可向 `riloom.asset.read` 传入 `mask.coverage` 来读取独立灰度字节。遮罩的定位与合成方式见[工程格式](project-format.md#compositing-and-masks)。[双层窗 PSD](../../tests/fixtures/masked-window.psd)
+
+<a id="color-import"></a>
+
+### 颜色处理与超色域选择
+
+两个导入命令均接受 `arguments.gamutPolicy`，默认 `reject`。保留 1.0.0 请求及原版本回执。工作区服务在写事务外执行图像解码与转换，同时最多处理两份图像，每份处理上限为 20 秒。并发已满返回 `RESOURCE_BUSY`，计算超时或 ICC 解压超过 16 MiB 返回 `RESOURCE_LIMIT`。发布前再次核对授权、存储世代、草稿和来源。
+
+PNG 按 [PNG 第三版颜色块优先级](https://www.w3.org/TR/png-3/#color-chunk-precendence)选择 cICP、iCCP、sRGB、cHRM 和 gAMA。iCCP 接受与图像类型匹配的 RGB 或灰度 ICC v2/v4，索引图像使用 RGB 配置。PSD 中的 ICC 作用于文档内所有像素层。损坏的选定配置返回 `INVALID_INPUT`，不能用较低优先级的配置替代。
+
+cICP 支持全量程、矩阵系数 0、原色代码 1、9 或 12，传递函数代码 1、6、8、13、14 或 15。其他传递函数和量程返回 `UNSUPPORTED_FEATURE`。无更高优先级的颜色块时，沿用已有的标准 sRGB 色度和伽马标记解释。其他原色或伽马需要完整的 cHRM 与 gAMA。服务将这些显式的颜色参数构造成 ICC 输入，具体存储见[颜色与像素保留](project-format.md#color-management)。
+
+1. 超出工作色域时，失败回执的 `error.code` 为 `UNSUPPORTED_FEATURE`，`details.feature` 为 `out-of-gamut`。`details.asset` 标明素材，`ranges` 逐层返回名称、PSD 来源序号、越界像素数、线性 RGB 最小值与最大值，以及以该层左上角为原点的像素包围框。此次请求不发布素材或变更草稿。
+2. 制作者确认后，使用同一份输入字节和草稿前提，以新 `requestId` 和 `gamutPolicy: "clip-srgb"` 准备候选。CLI 在 `asset import` 后增加 `--gamut-policy clip-srgb`。SDK 用 `artworkImportRequest` 传入 `format`、`source` 字节、`name`、`gamutPolicy` 和请求、工程、存储世代及草稿前提，交给 `client.execute`。MCP 使用对应导入工具的同名参数。
+3. 同请求同输入重投沿用原结果，改变策略复用原请求标识返回 `REQUEST_ID_REUSED`。响应中断先核对原请求。检查返回的 `asset.working` 或 `assets[].working`，通过 `riloom.asset.read` 分别读取原文件、原始通道、配置及工作像素。最后通过 `riloom.project.apply` 应用所选草稿。
 
 ### 工程备份命令
 

@@ -2,6 +2,7 @@ import { useRef } from "react";
 import { layerTree, type LayerNode } from "@riloom/core";
 import { RiloomError } from "@riloom/contracts";
 import type { Editor, EditorState } from "./editor.js";
+import { GamutDialog, ColorProperties } from "./color-panel.js";
 
 function MaskControl({
   name,
@@ -136,7 +137,10 @@ export function DrawingPanel({
           );
         }}
       />
-      {editor.importPending && (
+      {state.gamutChoice && (
+        <GamutDialog editor={editor} choice={state.gamutChoice} />
+      )}
+      {editor.importPending && !state.gamutChoice && !state.loading && (
         <button
           disabled={
             state.loading ||
@@ -246,6 +250,15 @@ export function DrawingProperties({
         <p className="hint">
           {source?.width} × {source?.height} · {source?.bitDepth} 位
         </p>
+        {source?.working && state.project && (
+          <ColorProperties
+            key={source.id}
+            editor={editor}
+            asset={source}
+            working={source.working}
+            projectId={state.project.model.projectId}
+          />
+        )}
         <div className="layer-order">
           <button onClick={() => editor.moveDrawing(item.id, 1)}>上移</button>
           <button onClick={() => editor.moveDrawing(item.id, -1)}>下移</button>

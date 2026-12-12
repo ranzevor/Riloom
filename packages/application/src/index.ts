@@ -29,8 +29,35 @@ import type {
   WorkspacePersistence,
   PsdDecoder,
 } from "./ports.js";
-import { importArtwork, verifyArtwork } from "./artwork.js";
+import {
+  importArtwork,
+  prepareArtwork,
+  verifyArtwork,
+  type ArtworkInput,
+  type PreparedArtwork,
+} from "./artwork.js";
+export {
+  prepareArtwork,
+  type ArtworkInput,
+  type PreparedArtwork,
+} from "./artwork.js";
 export * from "./ports.js";
+
+interface ImportPlan {
+  key: string;
+  inputHash: StateHash;
+  input: ArtworkInput;
+  finish(result: PreparedArtwork | RiloomError): Receipt;
+}
+interface ImportBase {
+  revision: number;
+  stateHash: StateHash;
+  storageGeneration: string;
+}
+interface ImportResult extends ImportBase {
+  source: Buffer;
+  result: PreparedArtwork;
+}
 
 export function hashValue(value: unknown): StateHash {
   return {
@@ -65,7 +92,67 @@ function requireDraft(
     });
   return draft;
 }
+function requireStorage(
+  tx: ProjectTransaction,
+  request: CommandRequest,
+  generation: string,
+) {
+  if (
+    request.expectedStorageGeneration !== undefined &&
+    request.expectedStorageGeneration !== generation
+  )
+    throw new RiloomError(
+      "PERMISSION_DENIED",
+      "工程存储已变化，请重新打开工程",
+    );
+  if (
+    tx.requiresStorageGeneration() &&
+    request.expectedStorageGeneration === undefined
+  )
+    throw new RiloomError(
+      "EFFECT_UNRESOLVED",
+      "请读取恢复后的工程，并以当前存储世代重新准备编辑",
+    );
+}
+function importBase(
+  tx: ProjectTransaction,
+  request: CommandRequest,
+  pinned: ImportBase,
+) {
+  const args = request.arguments;
+  const previous = args.draftId ? tx.draft(args.draftId as string) : null;
+  if (previous)
+    requireDraft(tx, previous.draftId, request.expectedDraftVersion);
+  else if (request.expectedDraftVersion !== 0)
+    throw new RiloomError("REVISION_CONFLICT", "新草稿必须从版本零创建");
+  const baseRevision =
+    (args.baseRevision as number | undefined) ??
+    previous?.baseRevision ??
+    pinned.revision;
+  const baseStateHash =
+    (args.baseStateHash as StateHash | undefined) ??
+    previous?.baseStateHash ??
+    pinned.stateHash;
+  if (
+    previous &&
+    (previous.baseRevision !== baseRevision ||
+      !sameHash(previous.baseStateHash, baseStateHash) ||
+      (args.editorId !== undefined && args.editorId !== previous.editorId))
+  )
+    throw new RiloomError("INVALID_INPUT", "草稿身份和基线在创建后保持固定");
+  const base = tx.modelAt(baseRevision);
+  if (!sameHash(hashValue(base), baseStateHash))
+    throw new RiloomError("REVISION_CONFLICT", "导入来源与工程记录不符");
+  return { base, baseRevision, baseStateHash, previous };
+}
 export class Application {
+  private readonly activeImports = new Map<
+    string,
+    {
+      inputHash: StateHash;
+      result: Promise<PreparedArtwork | RiloomError>;
+    }
+  >();
   constructor(
     readonly workspace: WorkspacePersistence,
     private readonly generation: string,
@@ -78,6 +165,46 @@ export class Application {
     },
   ) {}
   execute(value: unknown): Receipt {
+    const plan = this.plan(value);
+    if (!("input" in plan)) return plan;
+    let result: PreparedArtwork;
+    try {
+      result = prepareArtwork(plan.input, this.decodePsd);
+    } catch (e) {
+      if (e instanceof RiloomError) return plan.finish(e);
+      throw e;
+    }
+    return plan.finish(result);
+  }
+  async executeWithWorker(
+    value: unknown,
+    run: (input: ArtworkInput) => Promise<PreparedArtwork>,
+    reauthorize: () => void,
+  ): Promise<Receipt> {
+    const plan = this.plan(value);
+    if (!("input" in plan)) return plan;
+    // Share only the pure computation. Each caller needs its own live grant
+    // and rechecks the transaction ledger before publishing or replaying.
+    const pending = this.activeImports.get(plan.key) ?? {
+      inputHash: plan.inputHash,
+      result: Promise.resolve()
+        .then(() => run(plan.input))
+        .catch((e: unknown) => {
+          if (e instanceof RiloomError) return e;
+          throw e;
+        }),
+    };
+    this.activeImports.set(plan.key, pending);
+    try {
+      const result = await pending.result;
+      reauthorize();
+      return plan.finish(result);
+    } finally {
+      if (this.activeImports.get(plan.key) === pending)
+        this.activeImports.delete(plan.key);
+    }
+  }
+  private plan(value: unknown): Receipt | ImportPlan {
     const request = validateRequest(value);
     const spec = commands[request.command as keyof typeof commands];
     if (
@@ -236,6 +363,75 @@ export class Application {
         return this.receipt(request, inputHash, result, tx.state().eventCursor);
       });
     }
+    const key = JSON.stringify([request.projectId, request.requestId]);
+    const active = this.activeImports.get(key);
+    if (active && !sameHash(active.inputHash, inputHash))
+      throw new RiloomError("REQUEST_ID_REUSED", "请求标识已用于另一组输入");
+    if (
+      request.command === "riloom.asset.import" ||
+      request.command === "riloom.asset.importPsd"
+    ) {
+      // Pin the source before decoding. All write preconditions (including
+      // request replay) are checked again in the publication transaction.
+      const initial = store.read((tx) => {
+        const previous = tx.receipt(request.requestId);
+        if (previous) return previous;
+        this.requireVersion(request);
+        const { revision, stateHash, storageGeneration } = tx.state();
+        const pinned = { revision, stateHash, storageGeneration };
+        try {
+          requireStorage(tx, request, storageGeneration);
+          importBase(tx, request, pinned);
+        } catch (error) {
+          if (error instanceof RiloomError) return error;
+          throw error;
+        }
+        return pinned;
+      });
+      if (initial instanceof RiloomError)
+        return this.writeProject(request, inputHash, initial);
+      if ("requestId" in initial) return rejectReuse(initial, inputHash);
+      const args = request.arguments;
+      const psd = request.command === "riloom.asset.importPsd";
+      const encoded = (psd ? args.psdBase64 : args.pngBase64) as string;
+      const source = Buffer.from(encoded, "base64");
+      const finish = (result: PreparedArtwork | RiloomError) =>
+        this.writeProject(
+          request,
+          inputHash,
+          result instanceof RiloomError
+            ? result
+            : { ...initial, source, result },
+        );
+      if (source.toString("base64") !== encoded)
+        return finish(
+          new RiloomError(
+            "INVALID_INPUT",
+            psd ? "PSD 编码无效" : "PNG 编码无效",
+          ),
+        );
+      return {
+        key,
+        inputHash,
+        input: {
+          source,
+          name: args.name as string,
+          format: psd ? "psd" : "png",
+          gamutPolicy:
+            args.gamutPolicy === "clip-srgb" ? "clip-srgb" : "reject",
+        },
+        finish,
+      };
+    }
+    return this.writeProject(request, inputHash);
+  }
+  private writeProject(
+    request: CommandRequest,
+    inputHash: StateHash,
+    artwork?: ImportResult | RiloomError,
+  ): Receipt {
+    const spec = commands[request.command as keyof typeof commands];
+    const store = this.workspace.openProject(request.projectId!);
     return store.write((tx) => {
       const previous = tx.receipt(request.requestId);
       if (previous) return rejectReuse(previous, inputHash);
@@ -245,25 +441,14 @@ export class Application {
       let receipt: Receipt;
       try {
         receipt = tx.atomic(() => {
-          if (
-            request.expectedStorageGeneration !== undefined &&
-            request.expectedStorageGeneration !== before.storageGeneration
-          ) {
+          requireStorage(tx, request, before.storageGeneration);
+          if (artwork instanceof RiloomError) throw artwork;
+          if (artwork && artwork.storageGeneration !== before.storageGeneration)
             throw new RiloomError(
               "PERMISSION_DENIED",
-              "工程存储已变化，请重新打开工程",
+              "导入期间工程存储已变化，请重新打开工程",
             );
-          }
-          if (
-            tx.requiresStorageGeneration() &&
-            request.expectedStorageGeneration === undefined
-          ) {
-            throw new RiloomError(
-              "EFFECT_UNRESOLVED",
-              "请读取恢复后的工程，并以当前存储世代重新准备编辑",
-            );
-          }
-          const result = this.edit(tx, request, operationId);
+          const result = this.edit(tx, request, operationId, [], artwork);
           const after = tx.state();
           const output = this.receipt(
             request,
@@ -304,47 +489,20 @@ export class Application {
     request: CommandRequest,
     operationId: string,
     imported: Change[] = [],
+    preparation?: ImportResult,
   ): Record<string, unknown> {
     const args = request.arguments;
     if (
       request.command === "riloom.asset.import" ||
       request.command === "riloom.asset.importPsd"
     ) {
-      const state = tx.state();
+      if (!preparation) throw new RiloomError("INTERNAL_ERROR", "导入未准备");
       const draftId = (args.draftId as string | undefined) ?? randomUUID();
-      const previous = tx.draft(draftId);
-      if (previous) requireDraft(tx, draftId, request.expectedDraftVersion);
-      else if (request.expectedDraftVersion !== 0)
-        throw new RiloomError("REVISION_CONFLICT", "新草稿必须从版本零创建");
-      const baseRevision =
-        (args.baseRevision as number | undefined) ??
-        previous?.baseRevision ??
-        state.revision;
-      const baseStateHash =
-        (args.baseStateHash as StateHash | undefined) ??
-        previous?.baseStateHash ??
-        state.stateHash;
-      if (
-        previous &&
-        (previous.baseRevision !== baseRevision ||
-          !sameHash(previous.baseStateHash, baseStateHash) ||
-          (args.editorId !== undefined && args.editorId !== previous.editorId))
-      )
-        throw new RiloomError(
-          "INVALID_INPUT",
-          "草稿身份和基线在创建后保持固定",
-        );
-      const base = tx.modelAt(baseRevision);
-      if (!sameHash(hashValue(base), baseStateHash))
-        throw new RiloomError("REVISION_CONFLICT", "导入来源与工程记录不符");
-      const psd = request.command === "riloom.asset.importPsd";
-      const encoded = (psd ? args.psdBase64 : args.pngBase64) as string;
-      const source = Buffer.from(encoded, "base64");
-      if (source.toString("base64") !== encoded)
-        throw new RiloomError(
-          "INVALID_INPUT",
-          psd ? "PSD 编码无效" : "PNG 编码无效",
-        );
+      const { base, previous, baseRevision, baseStateHash } = importBase(
+        tx,
+        request,
+        preparation,
+      );
       const current = previous?.changes.length
         ? applyChanges(base, previous.changes).model
         : base;
@@ -352,10 +510,9 @@ export class Application {
         tx,
         current,
         args.name as string,
-        source,
-        psd ? "psd" : "png",
+        preparation.source,
         maxDraftChanges - (previous?.changes.length ?? 0),
-        this.decodePsd,
+        preparation.result,
       );
       const changes = [...(previous?.changes ?? []), ...artwork.changes];
       const saved = this.edit(
@@ -363,6 +520,7 @@ export class Application {
         validateRequest({
           ...request,
           command: "riloom.project.saveDraft",
+          commandVersion: version,
           arguments: {
             draftId,
             editorId:
@@ -384,6 +542,7 @@ export class Application {
         {
           ...request,
           command: "riloom.project.prepareDraft",
+          commandVersion: version,
           expectedDraftVersion: draft.draftVersion,
           arguments: { draftId },
         },
@@ -562,7 +721,11 @@ export class Application {
     return receipt;
   }
   private requireVersion(request: CommandRequest): void {
-    if (request.commandVersion !== version)
+    const spec = commands[request.command as keyof typeof commands];
+    if (
+      request.commandVersion !== version &&
+      (!("version" in spec) || request.commandVersion !== spec.version)
+    )
       throw new RiloomError("UNSUPPORTED_VERSION", "命令版本不受支持");
   }
   private receipt(

@@ -113,6 +113,7 @@ interface PsdRaster extends PsdNode {
 export interface LayeredPsd {
   width: number;
   height: number;
+  iccProfile?: Uint8Array;
   nodes: (PsdGroup | PsdRaster)[];
 }
 export type PsdDecoder = (source: Uint8Array) => LayeredPsd;

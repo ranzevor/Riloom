@@ -8,19 +8,90 @@ import {
   type ProjectModel,
   type PixelMask,
   type BlobRef,
+  type WorkingImage,
+  type GamutPolicy,
 } from "@riloom/contracts";
 import { canonicalJson, changeBlobs } from "@riloom/core";
-import { decodePng } from "@riloom/image";
-import type { ProjectTransaction, PsdDecoder, PsdPixelMask } from "./ports.js";
+import {
+  convertColors,
+  decodePng,
+  type SourceProfile,
+  type Conversion,
+} from "@riloom/image";
+import type {
+  LayeredPsd,
+  ProjectTransaction,
+  PsdDecoder,
+  PsdPixelMask,
+} from "./ports.js";
+
+export interface ArtworkInput {
+  source: Uint8Array;
+  name: string;
+  format: "png" | "psd";
+  gamutPolicy: GamutPolicy;
+}
+function psdProfile(doc: LayeredPsd): SourceProfile | undefined {
+  return doc.iccProfile
+    ? { kind: "icc", bytes: doc.iccProfile, gray: false }
+    : undefined;
+}
+
+export function prepareArtwork(input: ArtworkInput, decodePsd: PsdDecoder) {
+  const { source, name, format, gamutPolicy } = input;
+  try {
+    if (format === "png") {
+      const image = decodePng(source);
+      const profile = image.profile;
+      return {
+        image,
+        doc: undefined,
+        profile,
+        colors: profile
+          ? convertColors(profile, [{ name, ...image }], gamutPolicy)
+          : undefined,
+      };
+    }
+    const doc = decodePsd(source);
+    const profile = psdProfile(doc);
+    const colors = profile
+      ? convertColors(
+          profile,
+          doc.nodes.flatMap((node, psdLayer) =>
+            node.kind === "raster"
+              ? [{ ...node, psdLayer, bitDepth: 8 as const }]
+              : [],
+          ),
+          gamutPolicy,
+        )
+      : undefined;
+    return { image: undefined, doc, profile, colors };
+  } catch (error) {
+    if (error instanceof RiloomError)
+      throw new RiloomError(error.code, error.message, {
+        asset: name,
+        ...error.details,
+      });
+    throw error;
+  }
+}
+export type PreparedArtwork = ReturnType<typeof prepareArtwork>;
+function descriptor(
+  result: Conversion,
+  profile: BlobRef,
+  store: (pixels: Uint8Array) => BlobRef,
+): WorkingImage {
+  const { pixels, ...fields } = result;
+  return { ...fields, profile, pixels: store(pixels) };
+}
 
 export function importArtwork(
   tx: ProjectTransaction,
   model: ProjectModel,
   name: string,
   source: Buffer,
-  format: "png" | "psd",
   capacity: number,
-  decodePsd: PsdDecoder,
+  prepared: PreparedArtwork,
 ) {
   const changes: Change[] = [];
   if (!name.trim()) throw new RiloomError("INVALID_INPUT", "素材名称不能为空");
@@ -40,12 +111,14 @@ export function importArtwork(
         "导入后的草稿超过 256 项修改，请先应用当前草稿或拆分素材",
       );
   }
-  const doc = format === "psd" ? decodePsd(source) : undefined;
-  const neededFormat = doc
-    ? doc.nodes.some((n) => n.mask)
-      ? "1.3.0"
-      : "1.2.0"
-    : "1.1.0";
+  const { doc, image, profile, colors } = prepared;
+  const neededFormat = profile
+    ? "1.4.0"
+    : doc
+      ? doc.nodes.some((n) => n.mask)
+        ? "1.3.0"
+        : "1.2.0"
+      : "1.1.0";
   const target =
     model.formatVersion < neededFormat ? neededFormat : model.formatVersion;
   if (target !== model.formatVersion)
@@ -56,7 +129,6 @@ export function importArtwork(
     });
   if (!doc) {
     requireCapacity(2);
-    const image = decodePng(source);
     const asset: Asset = {
       id: randomUUID(),
       name,
@@ -67,6 +139,15 @@ export function importArtwork(
       pixels: tx.putBlob(image.pixels),
       colorSpace: "srgb",
       colorSource: image.colorSource,
+      ...(profile && colors
+        ? {
+            working: descriptor(
+              colors.get(0)!,
+              tx.putBlob(profile.bytes),
+              (bytes) => tx.putBlob(bytes),
+            ),
+          }
+        : {}),
     };
     const drawing: DrawItem = {
       id: randomUUID(),
@@ -92,6 +173,7 @@ export function importArtwork(
     ),
   );
   const original = tx.putBlob(source);
+  const profileRef = profile && tx.putBlob(profile.bytes);
   const root: LayerGroup = {
     id: randomUUID(),
     name,
@@ -100,7 +182,12 @@ export function importArtwork(
     compositeMode: "isolated",
     drawOrder: rootOrder,
     orderToken: randomUUID(),
-    document: { source: original, width: doc.width, height: doc.height },
+    document: {
+      source: original,
+      width: doc.width,
+      height: doc.height,
+      ...(profileRef ? { profile: profileRef } : {}),
+    },
   };
   changes.push({ type: "addGroup", after: root });
   const parents = new Map<number, string>();
@@ -135,7 +222,14 @@ export function importArtwork(
         height: node.height,
         bitDepth: 8,
         colorSpace: "srgb",
-        colorSource: "assumed-srgb",
+        colorSource: profile ? "icc" : "assumed-srgb",
+        ...(profileRef && colors
+          ? {
+              working: descriptor(colors.get(index)!, profileRef, (bytes) =>
+                tx.putBlob(bytes),
+              ),
+            }
+          : {}),
         source: original,
         psdLayer: index,
         pixels: tx.putBlob(node.pixels),
@@ -207,25 +301,49 @@ function storeMask(
     ...(coverage ? { coverage: tx.putBlob(coverage) } : {}),
   };
 }
+function blobFor(bytes: Uint8Array): BlobRef {
+  return {
+    bytes: bytes.length,
+    hash: {
+      algorithm: "sha256",
+      digest: createHash("sha256").update(bytes).digest("hex"),
+    },
+  };
+}
 function verifyPixels(
   asset: Asset,
   width: number,
   height: number,
-  depth: number,
+  depth: 8 | 16,
   color: string,
   pixels: Uint8Array,
+  profile: SourceProfile | undefined,
 ) {
   if (
     asset.width !== width ||
     asset.height !== height ||
     asset.bitDepth !== depth ||
     asset.colorSource !== color ||
-    createHash("sha256").update(pixels).digest("hex") !==
-      asset.pixels.hash.digest
+    !!profile !== !!asset.working ||
+    blobFor(pixels).hash.digest !== asset.pixels.hash.digest
   )
     throw new RiloomError("INVALID_INPUT", "素材描述与原始图像不一致", {
       asset: asset.name,
     });
+  if (profile && asset.working) {
+    const converted = convertColors(
+      profile,
+      [{ name: asset.name, width, bitDepth: depth, pixels }],
+      asset.working.gamutPolicy,
+    ).get(0)!;
+    const expected = descriptor(converted, blobFor(profile.bytes), blobFor);
+    if (canonicalJson(expected) !== canonicalJson(asset.working))
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "ICC 工作副本与来源或转换配置不符",
+        { asset: asset.name },
+      );
+  }
 }
 export function verifyArtwork(
   tx: ProjectTransaction,
@@ -236,6 +354,9 @@ export function verifyArtwork(
   decodePsd: PsdDecoder,
 ) {
   const known = new Set<string>();
+  for (const asset of base.assets ?? []) known.add(sourceKey(asset));
+  for (const group of base.groups ?? [])
+    if (group.document) known.add(sourceKey(group.document));
   for (const node of [...(base.drawItems ?? []), ...(base.groups ?? [])])
     if (node.mask) known.add(sourceKey(node.mask));
   for (const change of [...oldChanges, ...imported])
@@ -265,6 +386,7 @@ export function verifyArtwork(
         image.bitDepth,
         image.colorSource,
         image.pixels,
+        image.profile,
       );
     } else {
       const key = value.source.hash.digest;
@@ -285,8 +407,9 @@ export function verifyArtwork(
           node.width,
           node.height,
           8,
-          "assumed-srgb",
+          doc.iccProfile ? "icc" : "assumed-srgb",
           node.pixels,
+          psdProfile(doc),
         );
       } else if ("psdLayer" in value) {
         const mask = doc.nodes[value.psdLayer]?.mask;
@@ -304,8 +427,16 @@ export function verifyArtwork(
             "遮罩覆盖数据与原始 PSD 不一致",
             { psdLayer: value.psdLayer },
           );
-      } else if (value.width !== doc.width || value.height !== doc.height)
-        throw new RiloomError("INVALID_INPUT", "PSD 原始画框尺寸不符");
+      } else if (
+        value.width !== doc.width ||
+        value.height !== doc.height ||
+        value.profile?.hash.digest !==
+          (doc.iccProfile && blobFor(doc.iccProfile).hash.digest)
+      )
+        throw new RiloomError(
+          "INVALID_INPUT",
+          "PSD 原始画框尺寸或 ICC 配置不符",
+        );
     }
   }
 }

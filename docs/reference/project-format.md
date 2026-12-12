@@ -44,6 +44,22 @@ Asset 保留原文件字节、未经颜色变换的完整解码通道、位深�
 
 sRGB 素材沿用原通道与精度，几何和分层操作以实际工作副本为像素保护基线。颜色转换候选分别给出原始像素保持与转换结果比较，转换后的 RGBA 不与转换前数值混作同一判据。renderer 解码 sRGB 后预乘 Alpha，在线性空间执行 source-over，显示输出编码为 sRGB 并声明对应色域。目标格式使用同一已选工作副本和输出配置，额外转换作为显式候选处理。
 
+#### 工程 1.4.0 的颜色引用
+
+带源 ICC 或根据 PNG 色彩参数构造 ICC 时，工程使用 1.4.0。保留原来的 `source`、`pixels`、`bitDepth` 和 `psdLayer` 语义。`colorSource` 区分 `icc`、`png-cicp` 和 `png-chrm-gama`，`colorSpace` 表示工作色域。PSD 根分组用 `document.profile` 保留配置，即使文档只有空分组也可读回。各像素层共享该配置，独立存储通道，灰度遮罩不参与颜色变换。
+
+| Asset.working 字段 | 语义 |
+| --- | --- |
+| `profile`、`pixels` | 源 ICC 字节和工作像素的不可变引用。嵌入的配置按原始 ICC 字节保存，PNG 原文件仍包含完整颜色数据块 |
+| `engine`、`intent`、`blackPointCompensation` | `riloom.icc/1+lcms-wasm.1.0.5`、相对色度、关闭黑点补偿 |
+| `target`、`alpha`、`format`、`rounding` | sRGB、直通 Alpha、与原位深对应的 `rgba8` 或小端 `rgba16le`、最近整数舍入 |
+| `mode`、`gamutPolicy` | 保留原通道或执行转换，以及导入时选定的超色域策略 |
+| `changedPixels`、`outOfGamut` | 量化后 RGB 数值发生变化的像素数，以及发生裁切时的越界范围。两者独立计数 |
+
+[Little CMS 的 WASM 绑定](https://www.npmjs.com/package/lcms-wasm/v/1.0.5)按相对色度输出浮点 D50 XYZ。按 Bradford 色适应得到的逆矩阵换算为线性 sRGB，再执行色域检查和 [sRGB 编码](https://registry.color.org/rgb-registry/srgb)。[sRGB 矩阵和曲线](https://registry.color.org/rgb-registry/files/sRGB.pdf)匹配时保留原通道，配置名称不决定转换方式。色域边界为定点色度系数和浮点运算保留舍入容差，随信号幅度同比缩小，见[图像独立预期](../testing/strategy.md#t01)。
+
+未携带新颜色数据的素材沿用 `assumed-srgb` 或 `srgb-chunk`，`pixels` 同时提供工作像素。相同内容可以复用同一不可变文件。视口及后续制作统一通过 `workingPixels` 解析工作引用。工程、历史正逆操作、草稿和候选同时保留源、配置及工作像素引用。已有 1.0.0 至 1.3.0 工程打开时不改写；引入新引用前先执行 `setFormat`，逆操作先移除新引用，再恢复原版本。
+
 <a id="compositing-and-masks"></a>
 
 ### 合成边界与遮罩采样
@@ -94,17 +110,17 @@ ZIP 成员类型限定为常规文件和目录。根 manifest.json 的 files 精
 
 绘画保存素材引用、原点位置、名称、显隐、不透明度和稳定层序。绘画初始覆盖素材的完整矩形，像素范围与画框分别处理。预览在线性 sRGB 中执行预乘 Alpha 合成，再编码为 sRGB 显示。
 
-工程 1.0.0 继续保持原结构和状态身份。首次导入 PNG 时，setFormat 操作将其升级到 1.1.0。对应逆操作在素材和绘画集合为空时恢复原格式。工程数据库版本 2 增加 blobs 登记表，打开版本 1 时在事务中升级。
+工程 1.0.0 继续保持原结构和状态身份。首次导入无需保存颜色配置的 PNG 时，setFormat 操作将其升级到 1.1.0。对应逆操作在素材和绘画集合为空时恢复原格式。工程数据库版本 2 增加 blobs 登记表，打开版本 1 时在事务中升级。
 
 素材先以完整文件发布，再与草稿或模型引用一起登记。备份复制一致性数据库内登记的全部素材，覆盖当前模型、历史、候选和草稿引用。复制后验证字节、内容、文件集合和数据库登记。恢复后的素材由新工程目录独立提供。
 
 ### 分层 PSD 的数据格式
 
-无像素遮罩的分层 PSD 需要工程 1.2.0，带像素遮罩的 PSD 需要 1.3.0。导入命令只在当前版本低于所需版本时加入 `setFormat`。同一批变更中，必须先升级格式，再写入依赖新版本的素材、层级或遮罩。撤销时先移除这些内容，再还原格式。根分组的 `document` 保存原始文件引用及 PSD 画框宽高。图层坐标以原始画框左上角为原点，导入时与工程原点对齐。未保存合成预览的 PSD 同样从独立图层重建画面。每个像素层的 Asset 共享原文件引用，用 `psdLayer` 标识在自底向上、分组优先遍历中的来源序号。`pixels` 指向该层完整的直通 RGBA8 通道。透明区域的 RGB 和部分透明的 Alpha 均予保留。服务通过应用端口装配 `adapters/psd`，适配器使用 MIT 许可的 ag-psd 读取文件记录，通道按 PSD 的原始、行程或 ZIP 编码解码。[PSD 格式](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) · [ag-psd](https://www.npmjs.com/package/ag-psd/v/34.2.5)
+未嵌入 ICC 的 PSD 无像素遮罩时最低需要工程 1.2.0，带像素遮罩时最低需要 1.3.0。带 ICC 的 PSD 使用 1.4.0。导入命令只在当前版本低于所需版本时加入 `setFormat`。同一批变更中，必须先升级格式，再写入依赖新版本的素材、层级或遮罩。撤销时先移除这些内容，再还原格式。根分组的 `document` 保存原始文件引用及 PSD 画框宽高。图层坐标以原始画框左上角为原点，导入时与工程原点对齐。未保存合成预览的 PSD 同样从独立图层重建画面。每个像素层的 Asset 共享原文件引用，用 `psdLayer` 标识在自底向上、分组优先遍历中的来源序号。`pixels` 指向该层完整的直通 RGBA8 通道。透明区域的 RGB 和部分透明的 Alpha 均予保留。服务通过应用端口装配 `adapters/psd`，适配器使用 MIT 许可的 ag-psd 读取文件记录，通道按 PSD 的原始、行程或 ZIP 编码解码。[PSD 格式](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) · [ag-psd](https://www.npmjs.com/package/ag-psd/v/34.2.5)
 
 `groups` 保存分组身份、名称、显隐、透明度、合成模式和同级顺序。分组和绘画通过可选的 `parentId` 指向父组。独立的分组记录保留合法空组。同级的分组和绘画共用 `drawOrder` 与 `orderToken` 排序。普通半透明组在透明背景上完成内部合成，再将组透明度施加一次。备份和历史同时保留原文件与图层像素，撤销首次导入可恢复先前的工程格式。
 
-工程 1.3.0 的绘画和分组可带 `mask`。`source` 与 `psdLayer` 定位原 PSD 和源节点，`coverage` 引用从上至下、逐行紧排的 8 位灰度原通道，每个像素一字节。零面积遮罩只使用 `defaultColor`。服务按源 PSD 验证遮罩的宽高、默认灰度及覆盖数据。原图层的 RGBA、遮罩平面和原 PSD 均可通过 `riloom.asset.read` 分别读取。
+自工程 1.3.0 起，绘画和分组可带 `mask`。`source` 与 `psdLayer` 定位原 PSD 和源节点，`coverage` 引用从上至下、逐行紧排的 8 位灰度原通道，每个像素一字节。零面积遮罩只使用 `defaultColor`。服务按源 PSD 验证遮罩的宽高、默认灰度及覆盖数据。原图层的 RGBA、遮罩平面和原 PSD 均可通过 `riloom.asset.read` 分别读取。
 
 `left`、`top`、`width`、`height` 定义遮罩矩形。导入时按 PSD 的文档画框定位。联动绘画的 `left` 和 `top` 保存为相对绘画左上角的偏移，移动绘画时遮罩随之移动。`linked=false` 的绘画遮罩和分组遮罩使用工程坐标。矩形外的覆盖率取 `defaultColor / 255`，矩形内取对应字节除以 255。`density` 为 0 至 1 的强度，有效覆盖率为 `1 - density × (1 - 覆盖率)`。`disabled=true` 时有效覆盖率为 1。像素层在预乘合成前应用自身遮罩，分组在子项合成后施加自身遮罩与透明度。备份、恢复和共享撤销重做沿用同一批不可变引用。[PSD 遮罩记录](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) · [PSD 矩形与联动标记](https://mail.gnome.org/archives/commits-list/2017-September/msg02005.html)
 

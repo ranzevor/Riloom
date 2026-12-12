@@ -11,6 +11,7 @@ export type Json =
   null | boolean | number | string | Json[] | { [key: string]: Json };
 export type StateHash = { algorithm: "sha256"; digest: string };
 export const version = "1.0.0";
+export const assetImportVersion = "1.1.0";
 const id = {
   type: "string",
   minLength: 1,
@@ -51,6 +52,59 @@ export const blobSchema = {
   },
 } as const;
 export type BlobRef = FromSchema<typeof blobSchema>;
+export const colorEngine = "riloom.icc/1+lcms-wasm.1.0.5";
+const gamutPolicy = { enum: ["reject", "clip-srgb"] } as const;
+export type GamutPolicy = FromSchema<typeof gamutPolicy>;
+const count = { type: "integer", minimum: 0, maximum: 8_000_000 } as const;
+const gamutRange = {
+  type: "object",
+  additionalProperties: false,
+  required: ["pixels", "min", "max", "x", "y", "width", "height"],
+  properties: {
+    pixels: { ...count, minimum: 1 },
+    min: { type: "number" },
+    max: { type: "number" },
+    x: count,
+    y: count,
+    width: { ...count, minimum: 1 },
+    height: { ...count, minimum: 1 },
+  },
+} as const;
+export type GamutRange = FromSchema<typeof gamutRange>;
+const workingSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "profile",
+    "pixels",
+    "engine",
+    "intent",
+    "blackPointCompensation",
+    "target",
+    "alpha",
+    "format",
+    "rounding",
+    "gamutPolicy",
+    "mode",
+    "changedPixels",
+  ],
+  properties: {
+    profile: blobSchema,
+    pixels: blobSchema,
+    engine: { const: colorEngine },
+    intent: { const: "relative-colorimetric" },
+    blackPointCompensation: { const: false },
+    target: { const: "srgb" },
+    alpha: { const: "straight" },
+    format: { enum: ["rgba8", "rgba16le"] },
+    rounding: { const: "nearest" },
+    gamutPolicy,
+    mode: { enum: ["preserve", "convert"] },
+    changedPixels: count,
+    outOfGamut: gamutRange,
+  },
+} as const;
+export type WorkingImage = FromSchema<typeof workingSchema>;
 export const assetSchema = {
   type: "object",
   additionalProperties: false,
@@ -75,7 +129,10 @@ export const assetSchema = {
     psdLayer: { type: "integer", minimum: 0, maximum: 255 },
     pixels: blobSchema,
     colorSpace: { const: "srgb" },
-    colorSource: { enum: ["assumed-srgb", "srgb-chunk"] },
+    colorSource: {
+      enum: ["assumed-srgb", "srgb-chunk", "icc", "png-cicp", "png-chrm-gama"],
+    },
+    working: workingSchema,
   },
 } as const;
 export type Asset = FromSchema<typeof assetSchema>;
@@ -172,6 +229,7 @@ export const groupSchema = {
       required: ["source", "width", "height"],
       properties: {
         source: blobSchema,
+        profile: blobSchema,
         width: assetSchema.properties.width,
         height: assetSchema.properties.height,
       },
@@ -204,7 +262,13 @@ const updateChange = <T extends string, S>(type: T, schema: S) =>
     required: ["type", "before", "after"],
     properties: { type: { const: type }, before: schema, after: schema },
   }) as const;
-export const projectFormats = ["1.0.0", "1.1.0", "1.2.0", "1.3.0"] as const;
+export const projectFormats = [
+  "1.0.0",
+  "1.1.0",
+  "1.2.0",
+  "1.3.0",
+  "1.4.0",
+] as const;
 export const changeSchema = {
   oneOf: [
     addChange("addParameter", parameterSchema),
@@ -273,6 +337,7 @@ export type ErrorCode =
   | "REQUEST_ID_REUSED"
   | "UNSUPPORTED_VERSION"
   | "UNSUPPORTED_FEATURE"
+  | "RESOURCE_LIMIT"
   | "RESOURCE_BUSY"
   | "DATA_CORRUPT"
   | "NOT_FOUND"
@@ -393,7 +458,9 @@ export const commands = {
   "riloom.asset.import": {
     scope: "project",
     kind: "prepare",
-    description: "导入 PNG 素材并准备绘画草稿",
+    version: assetImportVersion,
+    description:
+      "导入 PNG 并准备绘画草稿。超出 sRGB 时默认拒绝，仅在制作者选定裁切时传入 gamutPolicy=clip-srgb。",
     schema: object(
       {
         name: { type: "string", minLength: 1, maxLength: 120 },
@@ -402,6 +469,7 @@ export const commands = {
           minLength: 12,
           maxLength: maxEncodedArtworkLength,
         },
+        gamutPolicy,
         draftId: id,
         editorId: id,
         baseRevision: integer,
@@ -413,7 +481,9 @@ export const commands = {
   "riloom.asset.importPsd": {
     scope: "project",
     kind: "prepare",
-    description: "导入分层 PSD 并准备工程草稿",
+    version: assetImportVersion,
+    description:
+      "导入分层 PSD 并准备工程草稿。超出 sRGB 时返回逐层范围，仅在制作者选定裁切时传入 gamutPolicy=clip-srgb。",
     schema: object(
       {
         name: { type: "string", minLength: 1, maxLength: 120 },
@@ -422,6 +492,7 @@ export const commands = {
           minLength: 36,
           maxLength: maxEncodedArtworkLength,
         },
+        gamutPolicy,
         draftId: id,
         editorId: id,
         baseRevision: integer,
@@ -628,7 +699,11 @@ export const requestSchema = (command: CommandName) => {
     properties: {
       requestId: id,
       command: { const: command },
-      commandVersion: { type: "string", pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+      commandVersion: {
+        type: "string",
+        pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+        default: "version" in spec ? spec.version : version,
+      },
       workspaceId: id,
       projectId: id,
       expectedRevision: integer,

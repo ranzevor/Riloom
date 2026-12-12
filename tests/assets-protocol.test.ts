@@ -9,7 +9,11 @@ import {
   startService,
   type RunningService,
 } from "../apps/service/dist/index.js";
-import { RiloomClient } from "../packages/sdk/dist/index.js";
+import {
+  artworkImportRequest,
+  RiloomClient,
+} from "../packages/sdk/dist/index.js";
+import { colorPsd, profile, colorPng } from "./color-fixtures.js";
 import type {
   Receipt,
   Candidate,
@@ -80,6 +84,16 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
   const mcp = new Client({ name: "asset-protocol", version: "1.0.0" });
   await mcp.connect(transport);
   const catalog = await mcp.listTools();
+  for (const name of ["riloom.asset.import", "riloom.asset.importPsd"]) {
+    expect(
+      catalog.tools.find((tool) => tool.name === name)?.inputSchema.properties,
+    ).toMatchObject({
+      commandVersion: { default: "1.1.0" },
+      arguments: {
+        properties: { gamutPolicy: { enum: ["reject", "clip-srgb"] } },
+      },
+    });
+  }
   expect(
     catalog.tools.find((tool) => tool.name === "riloom.asset.import")
       ?.annotations?.readOnlyHint,
@@ -143,7 +157,7 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
   expect(Buffer.from(read.result.data as string, "base64")).toEqual(data);
   const filename = path.join(directory, "input.png");
   writeFileSync(filename, source);
-  async function cliImport(filename: string): Promise<Receipt> {
+  async function cliImport(filename: string, clip = false): Promise<Receipt> {
     const child = spawn(
       process.execPath,
       [
@@ -156,6 +170,7 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
         projectId,
         "--source",
         filename,
+        ...(clip ? ["--gamut-policy", "clip-srgb"] : []),
         "--json",
       ],
       { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
@@ -216,4 +231,79 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
   expect(Buffer.from(readReceipt.result.data as string, "base64")).toEqual(
     Buffer.from([128, 128, 255, 255]),
   );
+  const icc = colorPsd(profile(), true);
+  const args = artworkImportRequest({
+    projectId,
+    expectedDraftVersion: 0,
+    expectedStorageGeneration: state.storageGeneration,
+    requestId: "icc-protocol",
+    format: "psd",
+    source: icc,
+    name: "广色域",
+  });
+  const { command: iccTool, ...toolInput } = args;
+  const rejected = await mcp.callTool({ name: iccTool, arguments: toolInput });
+  expect(rejected.isError).toBe(true);
+  expect(rejected.structuredContent).toMatchObject({
+    error: {
+      details: {
+        feature: "out-of-gamut",
+        ranges: [
+          { psdLayer: 3, pixels: 1 },
+          { psdLayer: 4, pixels: 1 },
+        ],
+      },
+    },
+  });
+  expect(await client.execute(args)).toEqual(rejected.structuredContent);
+  const clip = {
+    ...args,
+    requestId: "icc-clip",
+    arguments: { ...args.arguments, gamutPolicy: "clip-srgb" },
+  };
+  const converted = success(await client.execute(clip));
+  const { command: clipTool, ...clipArgs } = clip;
+  expect(
+    (await mcp.callTool({ name: clipTool, arguments: clipArgs }))
+      .structuredContent,
+  ).toEqual(converted);
+  const fromHttp = await fetch(launch.origin + "/api/v1/commands", {
+    method: "POST",
+    headers: {
+      Origin: launch.origin,
+      Cookie: cookie,
+      "Content-Type": "application/json",
+      "X-Riloom-CSRF": session.csrf,
+    },
+    body: JSON.stringify(clip),
+  });
+  expect(await fromHttp.json()).toEqual(converted);
+  const iccFile = path.join(directory, "input.psd");
+  writeFileSync(iccFile, icc);
+  const throughCli = await cliImport(iccFile, true);
+  const first = (converted.result.assets as Asset[])[0]!;
+  expect((throughCli.result.assets as Asset[])[0]!.working).toEqual(
+    first.working,
+  );
+  for (const [blob, expected] of [
+    [first.pixels, Buffer.from([141, 90, 66, 255, 255, 0, 0, 0])],
+    [first.working!.profile, profile()],
+    [first.working!.pixels, Buffer.from([150, 87, 61, 255, 255, 0, 0, 0])],
+  ] as const) {
+    const { command: name, ...reader } = request(
+      "riloom.asset.read",
+      { blob },
+      { projectId },
+    );
+    const result = await mcp.callTool({ name, arguments: reader });
+    const content = success(result.structuredContent as unknown as Receipt);
+    expect(Buffer.from(content.result.data as string, "base64")).toEqual(
+      expected,
+    );
+  }
+  writeFileSync(filename, colorPng([141, 90, 66, 255]));
+  expect((await cliImport(filename)).result.asset).toMatchObject({
+    colorSource: "icc",
+    working: { mode: "convert", changedPixels: 1, gamutPolicy: "reject" },
+  });
 }, 60000);

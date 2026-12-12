@@ -49,13 +49,23 @@
           "milestone": "M2",
           "designDocuments": [
             "docs/reference/project-format.md",
-            "docs/reference/integrations-and-delivery.md"
+            "docs/reference/commands-and-tasks.md",
+            "docs/reference/integrations-and-delivery.md",
+            "docs/design/studio.md"
           ],
           "plannedModules": [
+            "contracts",
             "core",
+            "image",
             "application",
             "storage",
-            "adapters/psd"
+            "adapters/psd",
+            "renderer",
+            "apps/service",
+            "apps/studio",
+            "apps/cli",
+            "apps/mcp",
+            "sdk"
           ],
           "acceptanceIds": [
             "T01"

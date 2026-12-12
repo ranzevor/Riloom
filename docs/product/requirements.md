@@ -34,7 +34,7 @@
 
 **异常与恢复**
 
-损坏像素、资源超限及不能表达的混合效果给出具体对象和处理原因。超色域转换按[颜色契约](../reference/project-format.md#color-management)由制作者选择处理，合法空分组进入工程。
+损坏像素、资源超限及不能表达的混合效果给出具体对象和处理原因。超色域转换按[颜色契约](../reference/project-format.md#color-management)由制作者选择处理，合法空分组进入工程。超色域诊断给出受影响的图层、像素数量和范围。取消导入保留已有草稿，明确选择裁切后才准备新候选。各入口沿用[同一颜色处理参数](../reference/commands-and-tasks.md#color-import)。
 
 [T01 分层导入与重开](../testing/strategy.md#t01)。
 
