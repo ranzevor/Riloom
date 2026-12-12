@@ -651,6 +651,69 @@ it("imports a layered PSD in Studio, toggles one layer and reopens the saved hie
     .toBeCloseTo((0.5 * 128) / 255, 2);
 });
 
+it("picks the displayed pixel at fractional mask edges and respects both horizontal layer edges", async () => {
+  const { page } = await setup();
+  await openProject(page);
+  const canvas = page.getByLabel("模型画布");
+  const resize = async (size: number) => {
+    await canvas.evaluate((node, size) => {
+      node.style.width = node.style.height = size + "px";
+    }, size);
+    await expect
+      .poll(() =>
+        canvas.evaluate((node: HTMLCanvasElement) => [node.width, node.height]),
+      )
+      .toEqual([size, size]);
+  };
+  await resize(192);
+  await page
+    .getByLabel("PSD 或 PNG 文件", { exact: true })
+    .setInputFiles(path.resolve("tests/fixtures/masked-window.psd"));
+  const alpha = (128 * 192) / 255 ** 2;
+  const pick = async (column: number, row: number, layer: string) => {
+    await canvas.evaluate(
+      (node, { column, row }) => {
+        const box = node.getBoundingClientRect();
+        node.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            bubbles: true,
+            clientX: box.left + column + 0.125,
+            clientY: box.top + row + 0.125,
+          }),
+        );
+      },
+      { column, row },
+    );
+    await expect
+      .poll(() => page.locator(".layer-row .selected").textContent())
+      .toBe(layer);
+  };
+  // Column 35 spans x=46.67..48. Its center is outside the linked blue mask.
+  await expect
+    .poll(() => samplePixel(page, 47, 22))
+    .toEqual([expect.closeTo(alpha, 2), 0, 0, expect.closeTo(alpha, 2)]);
+  await pick(34, 16, "蓝光");
+  await pick(35, 16, "底色");
+  await resize(320);
+  // Row centers 7.5 and 47.5 land exactly on the layer's top and bottom.
+  await expect
+    .poll(() => samplePixel(page, 12, 6))
+    .toEqual([expect.closeTo(alpha, 2), 0, 0, expect.closeTo(alpha, 2)]);
+  expect(await samplePixel(page, 12, 38)).toEqual([0, 0, 0, 0]);
+  await resize(440);
+  // At 55/32 scale, column 27 is exactly on the left edge of the blue mask.
+  const blue = (128 * 128) / 255 ** 2;
+  await expect
+    .poll(() => samplePixel(page, 16, 12))
+    .toEqual([
+      expect.closeTo(alpha * (1 - blue), 2),
+      0,
+      expect.closeTo(alpha * blue, 2),
+      expect.closeTo(alpha, 2),
+    ]);
+  await pick(27, 20, "蓝光");
+});
+
 it("renders nested PSD masks once, retries a missing plane and restores the saved mask state", async () => {
   const { page, projectId, client } = await setup();
   await page.addInitScript(() => {

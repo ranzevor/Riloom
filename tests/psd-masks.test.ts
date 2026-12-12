@@ -264,7 +264,28 @@ it("restores the mask planes from a backup and can undo and redo back to an unma
   );
   const plain = project.project(projectId).model;
   expect(plain.formatVersion).toBe("1.2.0");
-  applyImport(success(importFile()).result);
+  const result = success(importFile()).result;
+  const draft = result.draft as Draft;
+  const [upgrade, ...writes] = draft.changes;
+  expect(upgrade).toEqual({
+    type: "setFormat",
+    before: "1.2.0",
+    after: "1.3.0",
+  });
+  expect(
+    project.save(
+      projectId,
+      [...writes, upgrade!],
+      { expectedDraftVersion: draft.draftVersion },
+      {
+        draftId: draft.draftId,
+        editorId: draft.editorId,
+        editGeneration: draft.editGeneration + 1,
+      },
+    ),
+  ).toMatchObject({ status: "failed", error: { code: "INVALID_INPUT" } });
+  expect(project.project(projectId).model).toEqual(plain);
+  applyImport(result);
   const masked = project.project(projectId);
   const ref = masked.model.drawItems!.find((d) => d.mask)!.mask!.coverage!;
   const original = read(ref);
@@ -530,7 +551,13 @@ it.each([true, false])(
 );
 it("handles uniform masks without an empty blob and rejects broken channels without a partial import", () => {
   const { project, projectId, importFile, applyImport, read } = setup();
+  const shifted = rawFile({ compression: 0, data: samples });
+  const start = shifted.indexOf(samples);
+  expect(start).toBeGreaterThan(2);
+  // One byte later the header would look like raw data and lose the first sample.
+  shifted.writeUInt16BE(0x0100, start - 2);
   for (const bytes of [
+    shifted,
     rawFile({ compression: 0, data: samples.subarray(0, 3) }),
     rawFile({ compression: 0, data: samples }, {}, true),
     rawFile({ compression: 0, data: samples }, { right: 30004, bottom: 30004 }),

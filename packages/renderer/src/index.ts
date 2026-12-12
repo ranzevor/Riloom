@@ -156,38 +156,56 @@ function isolationDepth(nodes: LayerNode[]): number {
 const vertex = `#version 300 es
 in vec2 corner;
 uniform vec2 viewport;
+uniform vec4 view;
 uniform vec2 origin;
 uniform vec2 size;
-out vec2 uv;
 void main() {
-  vec2 point = origin + corner * size;
+  // Cover every candidate pixel. The fragment shader decides edge membership.
+  vec2 first = floor(view.xy + origin * view.z);
+  vec2 last = ceil(view.xy + (origin + size) * view.z);
+  vec2 point = mix(first, last, corner);
   gl_Position = vec4(point / viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
-  uv = corner;
 }`;
 const maskShader = `uniform sampler2D coverageImage;
 uniform vec4 maskBounds;
 uniform float maskDefault;
 uniform float maskDensity;
+uniform vec4 view;
+vec2 sourcePixel(vec2 origin) {
+  vec2 offset = vec2(gl_FragCoord.x, view.w - gl_FragCoord.y) - view.xy;
+  vec2 pixel = floor(offset / view.z - origin);
+  // GPU division can round across an exact texel edge. Test the projected
+  // boundaries so the lower edge is included and the upper edge is excluded.
+  vec2 low = (origin + pixel) * view.z;
+  vec2 high = (origin + pixel + 1.0) * view.z;
+  return pixel + step(high, offset) - (1.0 - step(low, offset));
+}
+bool inside(vec2 point, vec2 extent) {
+  return all(greaterThanEqual(point, vec2(0.0))) && all(lessThan(point, extent));
+}
 float maskFactor() {
   if (maskDensity == 0.0) return 1.0;
-  vec2 offset = (gl_FragCoord.xy - maskBounds.xy) * vec2(1.0, -1.0);
+  vec2 offset = sourcePixel(maskBounds.xy);
   float value = maskDefault;
-  if (all(greaterThanEqual(offset, vec2(0.0))) && all(lessThan(offset, maskBounds.zw)))
-    value = texture(coverageImage, offset / maskBounds.zw).r;
+  if (inside(offset, maskBounds.zw))
+    value = texelFetch(coverageImage, ivec2(offset), 0).r;
   return mix(1.0, value, maskDensity);
 }`;
 const fragment = `#version 300 es
 precision highp float;
 uniform sampler2D image;
 uniform float opacity;
-in vec2 uv;
+uniform vec2 origin;
+uniform vec2 size;
 out vec4 color;
 ${maskShader}
 vec3 linearColor(vec3 c) {
   return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
 }
 void main() {
-  vec4 pixel = texture(image, uv);
+  vec2 offset = sourcePixel(origin);
+  if (!inside(offset, size)) discard;
+  vec4 pixel = texelFetch(image, ivec2(offset), 0);
   float alpha = pixel.a * opacity * maskFactor();
   color = vec4(linearColor(pixel.rgb) * alpha, alpha);
 }`;
@@ -221,6 +239,17 @@ export interface ViewTransform {
   width: number;
   height: number;
 }
+// WebGL evaluates coverage at the center of the framebuffer pixel.
+export function viewportPoint(
+  view: ViewTransform,
+  x: number,
+  y: number,
+): [number, number] {
+  const coordinate = (pixel: number, origin: number) =>
+    Math.fround(Math.fround(Math.floor(pixel) + 0.5 - origin) / view.scale);
+  return [coordinate(x, view.x), coordinate(y, view.y)];
+}
+
 export class SceneRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly maxTextureSize: number;
@@ -363,7 +392,6 @@ export class SceneRenderer {
     node: DrawItem | LayerGroup,
     program: WebGLProgram,
     masks: MaskPixels | undefined,
-    view: ViewTransform,
     used: Set<string>,
   ): boolean {
     const gl = this.gl,
@@ -380,10 +408,10 @@ export class SceneRenderer {
     const [left, top] = maskOrigin(node, mask);
     gl.uniform4f(
       gl.getUniformLocation(program, "maskBounds"),
-      view.x + left * view.scale,
-      view.height - view.y - top * view.scale,
-      mask.width * view.scale,
-      mask.height * view.scale,
+      left,
+      top,
+      mask.width,
+      mask.height,
     );
     gl.uniform1f(
       gl.getUniformLocation(program, "maskDefault"),
@@ -472,12 +500,13 @@ export class SceneRenderer {
       this.width = width;
       this.height = height;
     }
-    const scale =
-      Math.min(width / model.canvas.width, height / model.canvas.height) * zoom;
+    const scale = Math.fround(
+      Math.min(width / model.canvas.width, height / model.canvas.height) * zoom,
+    );
     const transform = {
       scale,
-      x: (width - model.canvas.width * scale) / 2,
-      y: (height - model.canvas.height * scale) / 2,
+      x: Math.fround((width - model.canvas.width * scale) / 2),
+      y: Math.fround((height - model.canvas.height * scale) / 2),
       width,
       height,
     };
@@ -488,12 +517,20 @@ export class SceneRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    this.bind(this.layers);
+    for (const program of [this.groupProgram, this.layers]) {
+      this.bind(program);
+      gl.uniform4f(
+        gl.getUniformLocation(program, "view"),
+        transform.x,
+        transform.y,
+        scale,
+        height,
+      );
+    }
     gl.uniform2f(gl.getUniformLocation(this.layers, "viewport"), width, height);
     const drawLayer = (item: DrawItem) => {
       const source = sources.get(item.assetId);
-      if (!source || !this.bindMask(item, this.layers, masks, transform, used))
-        return;
+      if (!source || !this.bindMask(item, this.layers, masks, used)) return;
       if (
         source.asset.width > this.maxTextureSize ||
         source.asset.height > this.maxTextureSize
@@ -558,13 +595,13 @@ export class SceneRenderer {
       } else this.sampling(texture);
       gl.uniform2f(
         gl.getUniformLocation(this.layers, "origin"),
-        transform.x + item.x * scale,
-        transform.y + item.y * scale,
+        item.x,
+        item.y,
       );
       gl.uniform2f(
         gl.getUniformLocation(this.layers, "size"),
-        source.asset.width * scale,
-        source.asset.height * scale,
+        source.asset.width,
+        source.asset.height,
       );
       gl.uniform1f(gl.getUniformLocation(this.layers, "opacity"), item.opacity);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -591,7 +628,7 @@ export class SceneRenderer {
             gl.getUniformLocation(this.groupProgram, "opacity"),
             node.opacity,
           );
-          if (this.bindMask(node, this.groupProgram, masks, transform, used))
+          if (this.bindMask(node, this.groupProgram, masks, used))
             gl.drawArrays(gl.TRIANGLES, 0, 6);
           this.bind(this.layers);
         }

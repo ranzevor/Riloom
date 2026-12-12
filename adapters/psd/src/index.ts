@@ -18,6 +18,72 @@ function unsupported(message: string): never {
   throw new RiloomError("UNSUPPORTED_FEATURE", message);
 }
 
+// ag-psd retries an invalid compression word one byte to either side, even
+// in strict mode. Check each header at the offset declared by its PSD record.
+function checkLayerChannels(info: Buffer) {
+  if (info.length < 2) invalid("PSD 图层计数不完整");
+  const count = Math.abs(info.readInt16BE(0));
+  const tables: number[] = [];
+  let pos = 2;
+  for (let i = 0; i < count; i++) {
+    pos += 16; // rectangle
+    if (pos + 2 > info.length) invalid("PSD 图层记录不完整");
+    tables.push(pos);
+    pos += 2 + 6 * info.readUInt16BE(pos) + 12; // channel table and blending fields
+    if (pos + 4 > info.length) invalid("PSD 图层记录不完整");
+    pos += 4 + info.readUInt32BE(pos);
+    if (pos > info.length) invalid("PSD 图层附加数据不完整");
+  }
+  for (const [index, table] of tables.entries()) {
+    const channels = info.readUInt16BE(table);
+    for (let i = 0; i < channels; i++) {
+      const entry = table + 2 + 6 * i;
+      const bytes = info.readUInt32BE(entry + 2);
+      if (bytes === 0) continue;
+      if (
+        bytes < 2 ||
+        pos + bytes > info.length ||
+        info.readUInt16BE(pos) > 3
+      ) {
+        const kind = info.readInt16BE(entry) === -2 ? "遮罩" : "像素";
+        invalid(
+          `PSD 第 ${index + 1} 个图层记录的${kind}通道长度或压缩方式无效`,
+        );
+      }
+      pos += bytes;
+    }
+  }
+}
+function checkLayerSection(section: Buffer) {
+  if (!section.length) return;
+  if (section.length < 4) invalid("PSD 图层数据段不完整");
+  const size = section.readUInt32BE(0);
+  if (size + 4 > section.length) invalid("PSD 图层数据段不完整");
+  if (size) {
+    checkLayerChannels(section.subarray(4, 4 + size));
+    if (section.readInt16BE(4) !== 0) return;
+  }
+  // The layer table can instead be stored in a global tagged block.
+  let pos = 4 + size + (size % 2);
+  if (pos + 4 > section.length) return;
+  pos += 4 + section.readUInt32BE(pos);
+  while (pos + 12 <= section.length) {
+    if (section[pos] === 0) {
+      pos++;
+      continue;
+    }
+    const key = section.toString("ascii", pos + 4, pos + 8);
+    const bytes = section.readUInt32BE(pos + 8);
+    pos += 12;
+    if (key === "Layr" || key === "Lr16" || key === "Lr32") {
+      if (pos + bytes > section.length) invalid("PSD 图层数据段不完整");
+      checkLayerChannels(section.subarray(pos, pos + bytes));
+      return;
+    }
+    pos += bytes;
+  }
+}
+
 // Check the outer sections before the parser skips the unused merged preview.
 function checkEnvelope(file: Buffer) {
   if (
@@ -41,7 +107,10 @@ function checkEnvelope(file: Buffer) {
   let pos = 26;
   for (let section = 0; section < 3; section++) {
     if (pos + 4 > file.length) invalid("PSD 数据段不完整");
-    pos += 4 + file.readUInt32BE(pos);
+    const end = pos + 4 + file.readUInt32BE(pos);
+    if (end > file.length) invalid("PSD 数据段不完整");
+    if (section === 2) checkLayerSection(file.subarray(pos + 4, end));
+    pos = end;
   }
   // Photoshop can omit the merged image when Maximize Compatibility is off.
   if (pos === file.length) return;

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   SceneRenderer,
   hitTest,
+  viewportPoint,
   type PixelSource,
   type ScenePixels,
   type ViewTransform,
@@ -169,14 +170,12 @@ export function Viewport({
         onPointerDown={(event) => {
           if (!view) return;
           const bounds = event.currentTarget.getBoundingClientRect();
-          const x =
-            (((event.clientX - bounds.left) * view.width) / bounds.width -
-              view.x) /
-            view.scale;
-          const y =
-            (((event.clientY - bounds.top) * view.height) / bounds.height -
-              view.y) /
-            view.scale;
+          if (!bounds.width || !bounds.height) return;
+          const [x, y] = viewportPoint(
+            view,
+            ((event.clientX - bounds.left) * view.width) / bounds.width,
+            ((event.clientY - bounds.top) * view.height) / bounds.height,
+          );
           const id = hitTest(
             model.drawItems ?? [],
             images,

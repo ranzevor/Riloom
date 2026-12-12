@@ -223,9 +223,22 @@ export function applyChanges(
           : "drawing";
     if (
       (kind !== "parameter" && model.formatVersion === "1.0.0") ||
-      (kind === "group" && model.formatVersion < "1.2.0")
+      (kind === "group" && model.formatVersion < "1.2.0") ||
+      (change.type === "addAsset" &&
+        change.after.psdLayer !== undefined &&
+        model.formatVersion < "1.2.0") ||
+      ((change.type === "addDrawItem" || change.type === "updateDrawItem") &&
+        change.after.parentId !== undefined &&
+        model.formatVersion < "1.2.0")
     )
       throw new RiloomError("INVALID_INPUT", "请先更新工程格式");
+    if (
+      change.type === "addGroup" ||
+      change.type === "updateGroup" ||
+      change.type === "addDrawItem" ||
+      change.type === "updateDrawItem"
+    )
+      validateMask(change.after.mask, model);
     const collection: (Parameter | Asset | DrawItem | LayerGroup)[] =
       kind === "parameter"
         ? model.parameters

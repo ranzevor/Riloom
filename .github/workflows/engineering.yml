@@ -32,7 +32,25 @@ jobs:
         with:
           node-version: "24.22.1"
       - name: Install pnpm
+        if: runner.os != 'Windows'
         run: npm install --global pnpm@12.10.1 --ignore-scripts
+      - name: Install pnpm for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'pnpm'
+          $package = "@pnpm/exe.win32-$($env:RUNNER_ARCH.ToLowerInvariant())"
+          npm install --prefix "$prefix" --ignore-scripts --no-save --package-lock=false "${package}@12.10.1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Join-Path $prefix "node_modules/$package"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
+      - name: Verify pnpm on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = pnpm --version
+          if ($LASTEXITCODE -ne 0 -or "$version" -ne '12.10.1') { throw "Unexpected pnpm version '$version'" }
+          Write-Output "pnpm $version"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build
