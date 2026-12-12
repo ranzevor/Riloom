@@ -100,9 +100,13 @@ ZIP 成员类型限定为常规文件和目录。根 manifest.json 的 files 精
 
 ### 分层 PSD 的数据格式
 
-导入 PSD 时，`setFormat` 将工程升级到 1.2.0。根分组的 `document` 保存原始文件引用及 PSD 画框宽高。图层坐标以原始画框左上角为原点，导入时与工程原点对齐。未保存合成预览的 PSD 同样从独立图层重建画面。每个像素层的 Asset 共享原文件引用，用 `psdLayer` 标识在自底向上、分组优先遍历中的来源序号。`pixels` 指向该层完整的直通 RGBA8 通道。透明区域的 RGB 和部分透明的 Alpha 均予保留。服务通过应用端口装配 `adapters/psd`，适配器使用 MIT 许可的 ag-psd 读取文件记录，通道按 PSD 的原始、行程或 ZIP 编码解码。[PSD 格式](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) · [ag-psd](https://www.npmjs.com/package/ag-psd/v/34.2.5)
+无像素遮罩的分层 PSD 需要工程 1.2.0，带像素遮罩的 PSD 需要 1.3.0。导入命令只在当前版本低于所需版本时加入 `setFormat`。同一批变更中，必须先升级格式，再写入依赖新版本的素材、层级或遮罩。撤销时先移除这些内容，再还原格式。根分组的 `document` 保存原始文件引用及 PSD 画框宽高。图层坐标以原始画框左上角为原点，导入时与工程原点对齐。未保存合成预览的 PSD 同样从独立图层重建画面。每个像素层的 Asset 共享原文件引用，用 `psdLayer` 标识在自底向上、分组优先遍历中的来源序号。`pixels` 指向该层完整的直通 RGBA8 通道。透明区域的 RGB 和部分透明的 Alpha 均予保留。服务通过应用端口装配 `adapters/psd`，适配器使用 MIT 许可的 ag-psd 读取文件记录，通道按 PSD 的原始、行程或 ZIP 编码解码。[PSD 格式](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) · [ag-psd](https://www.npmjs.com/package/ag-psd/v/34.2.5)
 
 `groups` 保存分组身份、名称、显隐、透明度、合成模式和同级顺序。分组和绘画通过可选的 `parentId` 指向父组。独立的分组记录保留合法空组。同级的分组和绘画共用 `drawOrder` 与 `orderToken` 排序。普通半透明组在透明背景上完成内部合成，再将组透明度施加一次。备份和历史同时保留原文件与图层像素，撤销首次导入可恢复先前的工程格式。
+
+工程 1.3.0 的绘画和分组可带 `mask`。`source` 与 `psdLayer` 定位原 PSD 和源节点，`coverage` 引用从上至下、逐行紧排的 8 位灰度原通道，每个像素一字节。零面积遮罩只使用 `defaultColor`。服务按源 PSD 验证遮罩的宽高、默认灰度及覆盖数据。原图层的 RGBA、遮罩平面和原 PSD 均可通过 `riloom.asset.read` 分别读取。
+
+`left`、`top`、`width`、`height` 定义遮罩矩形。导入时按 PSD 的文档画框定位。联动绘画的 `left` 和 `top` 保存为相对绘画左上角的偏移，移动绘画时遮罩随之移动。`linked=false` 的绘画遮罩和分组遮罩使用工程坐标。矩形外的覆盖率取 `defaultColor / 255`，矩形内取对应字节除以 255。`density` 为 0 至 1 的强度，有效覆盖率为 `1 - density × (1 - 覆盖率)`。`disabled=true` 时有效覆盖率为 1。像素层在预乘合成前应用自身遮罩，分组在子项合成后施加自身遮罩与透明度。备份、恢复和共享撤销重做沿用同一批不可变引用。[PSD 遮罩记录](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) · [PSD 矩形与联动标记](https://mail.gnome.org/archives/commits-list/2017-September/msg02005.html)
 
 ## 4. 持久化与原子提交
 

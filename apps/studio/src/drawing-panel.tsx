@@ -3,6 +3,31 @@ import { layerTree, type LayerNode } from "@riloom/core";
 import { RiloomError } from "@riloom/contracts";
 import type { Editor, EditorState } from "./editor.js";
 
+function MaskControl({
+  name,
+  enabled,
+  busy,
+  onChange,
+}: {
+  name: string;
+  enabled: boolean;
+  busy: boolean;
+  onChange: (enabled: boolean) => void;
+}) {
+  return (
+    <label className="checkbox-label">
+      <input
+        type="checkbox"
+        aria-label={name + "的像素遮罩"}
+        checked={enabled}
+        disabled={busy}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      像素遮罩
+    </label>
+  );
+}
+
 function LayerRows({
   nodes,
   editor,
@@ -19,6 +44,14 @@ function LayerRows({
       <details className="layer-group" key={node.id} open>
         <summary>{node.name}</summary>
         <div className="layer-children">
+          {node.mask && (
+            <MaskControl
+              name={node.name}
+              enabled={!node.mask.disabled}
+              busy={busy}
+              onChange={(enabled) => editor.setMaskEnabled(node.id, enabled)}
+            />
+          )}
           <LayerRows
             nodes={node.children}
             editor={editor}
@@ -202,6 +235,14 @@ export function DrawingProperties({
           />
           显示图层
         </label>
+        {item.mask && (
+          <MaskControl
+            name={item.name}
+            enabled={!item.mask.disabled}
+            busy={busy}
+            onChange={(enabled) => editor.setMaskEnabled(item.id, enabled)}
+          />
+        )}
         <p className="hint">
           {source?.width} × {source?.height} · {source?.bitDepth} 位
         </p>

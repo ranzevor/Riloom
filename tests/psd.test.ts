@@ -426,14 +426,21 @@ it("opens a PSD with no merged preview and preserves odd-width channel padding",
   const info = section(
     Buffer.concat([Buffer.from([0xff, 0xff]), record, ...channels]),
   );
-  const raster = decodePsd(
-    Buffer.concat([header, section(Buffer.concat([info, Buffer.alloc(4)]))]),
-  ).nodes[0];
+  const file = Buffer.concat([
+    header,
+    section(Buffer.concat([info, Buffer.alloc(4)])),
+  ]);
+  const raster = decodePsd(file).nodes[0];
   if (raster?.kind !== "raster") throw Error("expected a raster layer");
   expect(Array.from(raster.pixels)).toEqual([
     9, 10, 11, 12, 8, 9, 10, 11, 7, 8, 9, 10, 6, 7, 8, 9, 5, 6, 7, 8, 4, 5, 6,
     7,
   ]);
+  // The preceding row pad is zero. Neither it nor the next pixel can supply a header.
+  const offset = file.indexOf(channels[1]!);
+  expect(offset).toBeGreaterThan(0);
+  file.writeUInt16BE(4, offset);
+  expect(() => decodePsd(file)).toThrow("像素通道长度或压缩方式无效");
 });
 it("preserves an empty-group deletion when Studio resumes a saved PSD draft", async () => {
   const { projectId, input } = setup();

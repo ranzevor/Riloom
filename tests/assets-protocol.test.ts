@@ -14,6 +14,8 @@ import type {
   Receipt,
   Candidate,
   Asset,
+  DrawItem,
+  LayerGroup,
   ProjectState,
 } from "../packages/contracts/dist/index.js";
 import {
@@ -181,13 +183,37 @@ it("shares PNG and layered PSD imports across real MCP, HTTP, CLI and SDK entry 
   const cliPsd = await cliImport(psdFile);
   expect(cliPsd.result.assets).toHaveLength(5);
   expect(cliPsd.result.groups).toHaveLength(5);
+  const maskedFile = path.resolve("tests/fixtures/masked-window.psd");
+  const cliMasked = await cliImport(maskedFile);
+  expect(
+    (cliMasked.result.groups as LayerGroup[]).filter((group) => group.mask),
+  ).toHaveLength(2);
   const psd = request(
     "riloom.asset.importPsd",
-    { name: "航行", psdBase64: readFileSync(psdFile).toString("base64") },
+    { name: "双层窗", psdBase64: readFileSync(maskedFile).toString("base64") },
     { projectId, expectedDraftVersion: 0 },
   );
   const { command: psdName, ...psdArgs } = psd;
   const psdResult = await mcp.callTool({ name: psdName, arguments: psdArgs });
   expect(psdResult.isError).toBe(false);
-  expect(await client.execute(psd)).toEqual(psdResult.structuredContent);
+  const replay = success(await client.execute(psd));
+  expect(replay).toEqual(psdResult.structuredContent);
+  const mask = (replay.result.drawings as DrawItem[]).find(
+    (drawing) => drawing.mask,
+  )!.mask!;
+  expect(mask.coverage).toEqual(
+    (cliMasked.result.drawings as DrawItem[]).find((drawing) => drawing.mask)!
+      .mask!.coverage,
+  );
+  const { command: readName, ...readArgs } = request(
+    "riloom.asset.read",
+    { blob: mask.coverage, offset: 10, length: 4 },
+    { projectId },
+  );
+  const readMask = await mcp.callTool({ name: readName, arguments: readArgs });
+  expect(readMask.isError).toBe(false);
+  const readReceipt = success(readMask.structuredContent as unknown as Receipt);
+  expect(Buffer.from(readReceipt.result.data as string, "base64")).toEqual(
+    Buffer.from([128, 128, 255, 255]),
+  );
 }, 60000);

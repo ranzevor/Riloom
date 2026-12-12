@@ -287,7 +287,7 @@ function Workbench({ editor }: { editor: Editor }) {
                 name: state.project.model.name,
                 canvas: state.project.model.canvas,
                 formatVersion: state.formatVersion,
-                ...(state.formatVersion === "1.2.0"
+                ...(state.formatVersion >= "1.2.0"
                   ? { groups: state.groups }
                   : {}),
                 parameters: state.parameters,

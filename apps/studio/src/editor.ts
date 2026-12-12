@@ -474,6 +474,23 @@ export class Editor {
       ),
     );
   }
+  setMaskEnabled(id: string, enabled: boolean) {
+    const owner =
+      this.state.drawItems.find((d) => d.id === id) ??
+      this.state.groups.find((g) => g.id === id);
+    if (!owner?.mask || owner.mask.disabled === !enabled) return;
+    const mask = { ...owner.mask, disabled: !enabled };
+    if ("assetId" in owner) this.updateDrawing(id, { mask });
+    else
+      this.edited(
+        this.state.parameters,
+        this.state.assets,
+        this.state.drawItems,
+        this.state.groups.map((group) =>
+          group.id === id ? { ...group, mask } : group,
+        ),
+      );
+  }
   removeDrawing(id: string) {
     if (
       this.edited(
@@ -966,6 +983,18 @@ export class Editor {
         ] as const)
           if (change.before[key] !== change.after[key])
             Object.assign(after, { [key]: change.after[key] });
+        const beforeMask = canonicalJson(change.before.mask ?? null);
+        const afterMask = canonicalJson(change.after.mask ?? null);
+        if (beforeMask !== afterMask) {
+          const currentMask = canonicalJson(current.mask ?? null);
+          if (currentMask !== beforeMask && currentMask !== afterMask)
+            throw new RiloomError(
+              "REVISION_CONFLICT",
+              "绘画遮罩已被其他入口修改",
+            );
+          if (change.after.mask) after.mask = change.after.mask;
+          else delete after.mask;
+        }
         if (change.before.parentId !== change.after.parentId) {
           if (change.after.parentId === undefined) delete after.parentId;
           else after.parentId = change.after.parentId;

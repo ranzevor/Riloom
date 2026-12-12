@@ -20,7 +20,7 @@ export function Viewport({
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const renderer = useRef<SceneRenderer | null>(null);
-  const { assets, projectId } = model;
+  const { assets, drawItems, groups, projectId } = model;
   const reads = useMemo(
     () => new Map<string, Promise<Uint8Array>>(),
     [editor, projectId],
@@ -40,13 +40,18 @@ export function Viewport({
   const error = loadError ?? renderError;
   const [zoom, setZoom] = useState(1);
   const [view, setView] = useState<ViewTransform | null>(null);
-  const scene = useRef({ model, images, zoom });
-  scene.current = { model, images, zoom };
+  const scene = useRef({ model, images, zoom, buffers });
+  scene.current = { model, images, zoom, buffers };
   useEffect(() => {
     let active = true;
     const references = new Map(
       (assets ?? []).map(({ pixels }) => [pixels.hash.digest, pixels]),
     );
+    for (const node of [...(drawItems ?? []), ...(groups ?? [])]) {
+      const mask = node.mask;
+      if (mask?.coverage && !mask.disabled && mask.density > 0)
+        references.set(mask.coverage.hash.digest, mask.coverage);
+    }
     for (const digest of reads.keys())
       if (!references.has(digest)) reads.delete(digest);
     setLoadError(null);
@@ -78,7 +83,7 @@ export function Viewport({
     return () => {
       active = false;
     };
-  }, [assets, editor, projectId, reads, loadAttempt]);
+  }, [assets, drawItems, groups, editor, projectId, reads, loadAttempt]);
   useEffect(() => {
     const element = canvas.current!;
     const draw = () => {
@@ -86,7 +91,12 @@ export function Viewport({
         renderer.current ??= new SceneRenderer(element);
         const current = scene.current;
         setView(
-          renderer.current.draw(current.model, current.images, current.zoom),
+          renderer.current.draw(
+            current.model,
+            current.images,
+            current.zoom,
+            current.buffers,
+          ),
         );
         setRenderError(null);
       } catch (reason) {
@@ -122,7 +132,7 @@ export function Viewport({
   useEffect(() => {
     if (renderer.current) {
       try {
-        setView(renderer.current.draw(model, images, zoom));
+        setView(renderer.current.draw(model, images, zoom, buffers));
         setRenderError(null);
       } catch (reason) {
         setView(null);
@@ -131,7 +141,7 @@ export function Viewport({
         );
       }
     }
-  }, [model, images, zoom]);
+  }, [model, images, zoom, buffers]);
   const item = model.drawItems?.find((drawing) => drawing.id === selected);
   const asset = model.assets?.find((source) => source.id === item?.assetId);
   return (
@@ -159,15 +169,19 @@ export function Viewport({
         onPointerDown={(event) => {
           if (!view) return;
           const bounds = event.currentTarget.getBoundingClientRect();
-          const x =
-            (((event.clientX - bounds.left) * view.width) / bounds.width -
-              view.x) /
-            view.scale;
+          if (!bounds.width || !bounds.height) return;
+          const x = ((event.clientX - bounds.left) * view.width) / bounds.width;
           const y =
-            (((event.clientY - bounds.top) * view.height) / bounds.height -
-              view.y) /
-            view.scale;
-          const id = hitTest(model.drawItems ?? [], images, x, y, model.groups);
+            ((event.clientY - bounds.top) * view.height) / bounds.height;
+          const id = hitTest(
+            model.drawItems ?? [],
+            images,
+            x,
+            y,
+            model.groups,
+            buffers,
+            view,
+          );
           if (id) editor.selectDrawing(id);
         }}
       />

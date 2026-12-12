@@ -7,6 +7,7 @@ import type {
   CommandRequest,
   Draft,
   ProjectModel,
+  PixelMask,
   ProjectState,
   Receipt,
   RegisteredProject,
@@ -83,7 +84,14 @@ export interface WorkspacePersistence {
   projectGeneration(projectId: string): string;
   close(): void;
 }
+export interface PsdPixelMask extends Omit<
+  PixelMask,
+  "source" | "psdLayer" | "coverage"
+> {
+  coverage?: Uint8Array;
+}
 interface PsdNode {
+  mask?: PsdPixelMask;
   name: string;
   parent: number | null;
   order: number;

@@ -79,6 +79,42 @@ export const assetSchema = {
   },
 } as const;
 export type Asset = FromSchema<typeof assetSchema>;
+const maskCoordinate = {
+  type: "integer",
+  minimum: -4294967295,
+  maximum: 4294967295,
+} as const;
+const maskExtent = { type: "integer", minimum: 0, maximum: 32768 } as const;
+const pixelMaskSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "source",
+    "psdLayer",
+    "left",
+    "top",
+    "width",
+    "height",
+    "defaultColor",
+    "linked",
+    "disabled",
+    "density",
+  ],
+  properties: {
+    source: blobSchema,
+    psdLayer: assetSchema.properties.psdLayer,
+    coverage: blobSchema,
+    left: maskCoordinate,
+    top: maskCoordinate,
+    width: maskExtent,
+    height: maskExtent,
+    defaultColor: { enum: [0, 255] },
+    linked: { type: "boolean" },
+    disabled: { type: "boolean" },
+    density: { type: "number", minimum: 0, maximum: 1 },
+  },
+} as const;
+export type PixelMask = FromSchema<typeof pixelMaskSchema>;
 export const drawItemSchema = {
   type: "object",
   additionalProperties: false,
@@ -97,6 +133,7 @@ export const drawItemSchema = {
     id,
     name: { type: "string", minLength: 1, maxLength: 120 },
     assetId: id,
+    mask: pixelMaskSchema,
     parentId: id,
     x: { type: "number" },
     y: { type: "number" },
@@ -122,6 +159,7 @@ export const groupSchema = {
   properties: {
     id,
     parentId: id,
+    mask: pixelMaskSchema,
     name: drawItemSchema.properties.name,
     visible: drawItemSchema.properties.visible,
     opacity: drawItemSchema.properties.opacity,
@@ -166,6 +204,7 @@ const updateChange = <T extends string, S>(type: T, schema: S) =>
     required: ["type", "before", "after"],
     properties: { type: { const: type }, before: schema, after: schema },
   }) as const;
+export const projectFormats = ["1.0.0", "1.1.0", "1.2.0", "1.3.0"] as const;
 export const changeSchema = {
   oneOf: [
     addChange("addParameter", parameterSchema),
@@ -179,14 +218,14 @@ export const changeSchema = {
     addChange("addGroup", groupSchema),
     removeChange("removeGroup", groupSchema),
     updateChange("updateGroup", groupSchema),
-    updateChange("setFormat", { enum: ["1.0.0", "1.1.0", "1.2.0"] } as const),
+    updateChange("setFormat", { enum: projectFormats } as const),
   ],
 } as const;
 export type Change = FromSchema<typeof changeSchema>;
 export type Canvas = { width: number; height: number };
 export interface ProjectModel {
   projectId: string;
-  formatVersion: "1.0.0" | "1.1.0" | "1.2.0";
+  formatVersion: (typeof projectFormats)[number];
   name: string;
   canvas: Canvas;
   parameters: Parameter[];
