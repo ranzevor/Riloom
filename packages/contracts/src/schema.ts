@@ -10,6 +10,7 @@ import {
   paintCommands,
   paintProvenanceSchema,
   type PaintPreparation,
+  type PaintPrepareArgs,
   type PaintResult,
 } from "./paint.js";
 export { blobSchema, type BlobRef, type StateHash } from "./references.js";
@@ -377,6 +378,8 @@ export interface Receipt {
   result: Record<string, unknown>;
   artifactRefs: BlobRef[];
   eventCursor: number;
+  paintSource?: Pick<PaintPrepareArgs, "sourceRevision" | "sourceStateHash"> &
+    Pick<CommandRequest, "expectedStorageGeneration">;
   beforeRevision?: number;
   afterRevision?: number;
   stateHash?: StateHash;

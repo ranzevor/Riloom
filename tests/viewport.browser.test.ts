@@ -24,6 +24,7 @@ import type {
 import {
   temporaryDirectory,
   removeDirectory,
+  parameter,
   request,
   success,
 } from "./helpers.js";
@@ -433,6 +434,102 @@ it("prepares paint with the keyboard, opts in to a local provider and recovers a
   expect(errors).toEqual([]);
 });
 
+it("reopens A after A, B, A and reuses that candidate across an unrelated revision", async () => {
+  const {
+    page,
+    client,
+    projectId,
+    dialog,
+    button,
+    open,
+    upload,
+    read,
+    png,
+    red,
+    errors,
+  } = await startPaint();
+  const before = await read();
+  await button("全画框可编辑").click();
+  await button("准备补画").click();
+  await button("导入补画结果").waitFor();
+  await upload(png(red));
+  await dialog.getByText("回导差异").waitFor();
+  const picker = dialog.getByLabel("已登记的返回图");
+  const marked = (index: number) =>
+    picker
+      .locator("option")
+      .nth(index)
+      .filter({ hasText: "当前候选" })
+      .waitFor({ state: "attached" });
+  await upload(png(Buffer.alloc(red.length, Buffer.from([0, 0, 255, 255]))));
+  await marked(1);
+  await picker.selectOption({ index: 0 });
+  const chosen = await picker.inputValue();
+  await button("使用已登记的返回图").click();
+  await marked(0);
+  await button("应用补画候选").waitFor();
+  await page.reload();
+  await open();
+  await marked(0);
+  expect(await picker.inputValue()).toBe(chosen);
+  const scope = {
+    projectId,
+    expectedStorageGeneration: before.storageGeneration,
+  };
+  const draft = success(
+    await client.execute(
+      request(
+        "riloom.project.saveDraft",
+        {
+          draftId: crypto.randomUUID(),
+          editorId: "other",
+          baseRevision: before.revision,
+          baseStateHash: before.stateHash,
+          editGeneration: 1,
+          changes: [{ type: "addParameter", after: parameter() }],
+        },
+        { ...scope, expectedDraftVersion: 0 },
+      ),
+    ),
+  ).result.draft as Draft;
+  const draftScope = { ...scope, expectedDraftVersion: draft.draftVersion };
+  const candidate = success(
+    await client.execute(
+      request(
+        "riloom.project.prepareDraft",
+        { draftId: draft.draftId },
+        draftScope,
+      ),
+    ),
+  ).result.candidate as Candidate;
+  success(
+    await client.execute(
+      request(
+        "riloom.project.apply",
+        { draftId: draft.draftId, candidateId: candidate.candidateId },
+        {
+          ...draftScope,
+          expectedRevision: before.revision,
+          expectedStateHash: before.stateHash,
+        },
+      ),
+    ),
+  );
+  await button("复用返回图并重新准备").waitFor();
+  expect(await picker.inputValue()).toBe(chosen);
+  await button("复用返回图并重新准备").click();
+  await button("应用补画候选").click();
+  await dialog.waitFor({ state: "hidden" });
+  const { model } = await read();
+  expect(model.parameters).toEqual([parameter()]);
+  const asset = model.assets!.find(
+    (a) => a.id === model.drawItems![0]!.assetId,
+  )!;
+  expect(asset.paint!.returnAssetRef.hash.digest).toBe(chosen);
+  expect(await readArtifact(client, projectId, asset.pixels)).toEqual(red);
+  expect(errors).toEqual([]);
+});
+
 it("uses a narrow paint workspace and keeps the old draft intact on a failed reimport", async () => {
   const { page, dialog, button, upload, read, png, red, errors } =
     await startPaint();
@@ -460,14 +557,22 @@ it("uses a narrow paint workspace and keeps the old draft intact on a failed rei
     .toMatch(/受保护\s+3/);
   await button("准备补画").click();
   await button("导入补画结果").waitFor();
+  // Register the same rejected image before and after a valid return.
+  const invalid = png(red.subarray(0, 36), 3);
+  await upload(invalid);
+  await dialog.getByRole("alert").filter({ hasText: /3 × 3/ }).waitFor();
+  expect(await button("应用补画候选").isDisabled()).toBe(true);
   await upload(png(red));
   await dialog.getByText("回导差异").waitFor();
   await expect.poll(width).toBe(0);
   const before = await read();
-  await upload(png(red.subarray(0, 36), 3));
+  await upload(invalid);
   await dialog.getByRole("alert").filter({ hasText: /3 × 3/ }).waitFor();
   expect((await read()).revision).toBe(before.revision);
   expect(await button("应用上次候选").isEnabled()).toBe(true);
+  expect(
+    await dialog.getByLabel("已登记的返回图").locator("option").count(),
+  ).toBe(2);
   await expect.poll(width).toBe(0);
   await button("应用上次候选").click();
   await dialog.waitFor({ state: "hidden" });

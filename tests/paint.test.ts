@@ -10,6 +10,7 @@ import {
   prepareArtwork,
 } from "../packages/application/dist/index.js";
 import { rasterizeSelection } from "../packages/authoring/dist/index.js";
+import { checkStoredJobs } from "../packages/storage/dist/paint.js";
 import {
   type Asset,
   type Candidate,
@@ -233,6 +234,45 @@ function setup(bytes = image(), psd = false) {
   };
 }
 describe("T02 full-frame work and protection", () => {
+  it("includes centers on either side of a decimal diagonal without widening it", () => {
+    const size = { width: 2, height: 1 };
+    for (const [a, b] of [
+      [0.1, 0.9],
+      [0.01, 0.54],
+      [1e-7, 0.8],
+      [0.125, 0.875],
+    ] as const) {
+      for (const left of [false, true]) {
+        for (const dx of [-Number.EPSILON, 0, Number.EPSILON]) {
+          // The diagonal is x = y + dx. Its side at (0.5,0.5) is known
+          // without computing a floating-point intersection.
+          const triangle = [
+            { x: a + dx, y: a },
+            { x: b + dx, y: b },
+            left ? { x: a + dx, y: b } : { x: b + dx, y: a },
+          ];
+          const included = left ? dx >= 0 : dx <= 0;
+          for (const points of [triangle, triangle.toReversed()]) {
+            const masks = rasterizeSelection(size, {
+              editable: [points],
+              protected: [points],
+            });
+            expect([...masks.editable]).toEqual([Number(included), 0]);
+            expect(masks.protected).toEqual(masks.editable);
+          }
+        }
+      }
+    }
+    const antiDiagonal = [
+      { x: 0.9, y: 0.1 },
+      { x: 0.1, y: 0.9 },
+      { x: 0.9, y: 0.9 },
+    ];
+    expect([
+      ...rasterizeSelection(size, { editable: [antiDiagonal], protected: [] })
+        .editable,
+    ]).toEqual([1, 0]);
+  });
   it("uses pixel centers, closed boundaries and even-odd holes in source texels", () => {
     const masks = rasterizeSelection(frame, {
       editable: [rect(0.5, 0.5, 3, 2), rect(1, 1, 2, 1)],
@@ -686,6 +726,71 @@ describe("T02 optional local provider", () => {
       throw new Error("missing assembly");
     return computed;
   };
+  it.each([8, 16] as const)(
+    "keeps RGBA%i boundary samples in both return paths",
+    async (depth) => {
+      const original =
+        depth === 8
+          ? Buffer.from([200, 30, 90, 1, 70, 80, 90, 0])
+          : Buffer.from([
+              200, 12, 30, 29, 90, 9, 1, 0, 70, 28, 80, 21, 90, 39, 0, 0,
+            ]);
+      const red = Buffer.from(
+        depth === 8 ? [255, 0, 0, 255] : [255, 255, 0, 0, 0, 0, 255, 255],
+      );
+      const t = setup(image(original, 2, 1, depth));
+      const expectedPixels = Buffer.concat([
+        original.subarray(0, red.length),
+        red,
+      ]);
+      const range = {
+        editable: [rect(0, 0, 2, 1)],
+        protected: [
+          [
+            { x: 0.1, y: 0.1 },
+            { x: 0.9, y: 0.9 },
+            { x: 0.9, y: 0.1 },
+          ],
+        ],
+      };
+      for (const local of [false, true]) {
+        const draft = t.prepare(range);
+        expect([...t.read(draft.paintPreparation!.protectedMaskRef)]).toEqual([
+          1, 0,
+        ]);
+        if (local) {
+          const id = t.test.execute(t.jobRequest(draft)).result.jobId as string;
+          await dispatchPaintJob(t.test.store, t.projectId, id, provider);
+          expect(t.job(id).status).toBe("succeeded");
+        } else {
+          const ref = t.register(
+            draft,
+            image(Buffer.concat([red, red]), 2, 1, depth),
+          );
+          success(t.test.execute(t.receive(draft, ref)));
+        }
+        const saved = t.get(draft);
+        const result = (saved.draft as Draft).paintResult!;
+        expect(result).toMatchObject({
+          changedPixels: 1,
+          protectedChanges: 1,
+          outsideChanges: 0,
+        });
+        expect([...PNG.sync.read(t.read(result.differenceRef)).data]).toEqual([
+          246, 161, 44, 255, 16, 174, 153, 255,
+        ]);
+        t.apply(saved);
+        const model = t.state().model;
+        const assetId = model.drawItems!.find(
+          (d) => d.id === t.item.id,
+        )!.assetId;
+        expect(
+          t.read(model.assets!.find((a) => a.id === assetId)!.pixels),
+        ).toEqual(expectedPixels);
+        t.history("undo");
+      }
+    },
+  );
   it("checks each authorized input and budget and reuses an accepted operation across service restart", async () => {
     const t = setup(),
       draft = t.prepare(),
@@ -744,6 +849,53 @@ describe("T02 optional local provider", () => {
     t.restore(backup);
     expect(t.job(jobId)).toEqual(complete);
     expect(t.test.store.projectsWithPaintJobs()).toEqual([]);
+  });
+  it("checks successful jobs against their own candidate even after later returns", async () => {
+    const t = setup(),
+      draft = t.prepare();
+    const id = t.test.execute(t.jobRequest(draft)).result.jobId as string;
+    await dispatchPaintJob(t.test.store, t.projectId, id, provider);
+    const job = t.job(id);
+    expect(job.status).toBe("succeeded");
+    const result = job.result!;
+    const v2 = t.get(draft).draft as Draft;
+    const blue = image(Buffer.alloc(48, Buffer.from([0, 0, 255, 255])));
+    const next = success(
+      t.test.execute(t.receive(v2, t.register(v2, blue))),
+    ).result;
+    const later = next.paintResult as PaintResult;
+    expect(later.candidateId).not.toBe(result.candidateId);
+    const store = t.test.store.openProject(t.projectId);
+    const replace = (value: PaintJob) =>
+      store.write((tx) => tx.savePaintJob(value));
+    const missing = {
+      ...result.finalImageRef,
+      hash: { ...result.finalImageRef.hash, digest: "c".repeat(64) },
+    };
+    replace({ ...job, result: { ...result, finalImageRef: missing } });
+    expect(() => t.backup()).toThrow(/DATA_CORRUPT/);
+    const verify = () => store.read((tx) => checkStoredJobs(tx, t.projectId));
+    for (const patch of [
+      { finalImageRef: later.finalImageRef },
+      { returnAssetRef: later.returnAssetRef },
+      { differenceRef: v2.paintPreparation!.selectionPreviewRef },
+      { jobId: randomUUID() },
+      { ...later, jobId: id },
+    ]) {
+      replace({ ...job, result: { ...result, ...patch } });
+      expect(verify).toThrow(expect.objectContaining({ code: "DATA_CORRUPT" }));
+    }
+    replace({ ...job, draftVersion: 2, result: { ...later, jobId: id } });
+    expect(verify).toThrow(expect.objectContaining({ code: "DATA_CORRUPT" }));
+    replace(job);
+    t.apply(next);
+    t.restore(t.backup());
+    expect(t.job(id)).toEqual(job);
+    expect(PNG.sync.read(t.read(result.finalImageRef)).data).toEqual(expected);
+    expect((t.get(draft).draft as Draft).paintResult).toEqual(later);
+    expect(
+      PNG.sync.read(t.read(later.finalImageRef)).data.subarray(20, 24),
+    ).toEqual(Buffer.from([0, 0, 255, 255]));
   });
   it.each(["cancel", "discard"])(
     "rejects a late provider response after %s before marking the worker stopped",

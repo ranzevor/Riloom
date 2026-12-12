@@ -92,7 +92,9 @@ Controller、Mesh 和 Keyform 的几何配置遵循[控制与关键形算法](au
 
 派生 Asset 的 source 是组装后的 sRGB PNG，pixels 为对应的直通通道。paint 保存原准备、draftId、returnAssetRef 和 differenceRef。sourceAssetId 与 sourceRevision 定位来源修订中的原素材，sourcePixels 单独指向其工作像素。dependencyHash 覆盖素材身份和内容、画框、工作颜色配置、绘画遮罩、祖先分组和遮罩。回导候选按需先将格式升至 1.5.0，再添加派生素材并更新所选绘画的 assetId。逆操作先恢复引用，再移除派生素材和还原版本。
 
-SQLite 的 project.sqlite 在首份补画草稿成功保存的事务中使用 user_version 3，新增返回素材、未完成分段和提供方任务表。旧工程仅打开时不触发这次升级。模型撤销不删除补画记录或回退数据库版本。持有这些记录的工程及备份需要支持该数据库版本的客户端。备份校验核对来源修订、掩码、候选正逆操作、任务与原回执以及各内容引用。
+SQLite 的 project.sqlite 在首份补画草稿成功保存的事务中使用 user_version 3，新增返回素材、未完成分段和提供方任务表。旧工程仅打开时不触发这次升级。模型撤销不删除补画记录或回退数据库版本。持有这些记录的工程及备份需要支持该数据库版本的客户端。
+
+备份校验核对来源修订、掩码、候选正逆操作、任务与原回执以及各内容引用。每个成功任务绑定其输入草稿版本递增一次时发布的候选。返回图、最终图和差异图的引用必须与该候选一致且内容可读。同一草稿后来再次回导时，早期任务仍指向当时的候选。
 
 具体字段与命令见[补画与草稿命令](commands-and-tasks.md#paint-and-draft-commands)。
 

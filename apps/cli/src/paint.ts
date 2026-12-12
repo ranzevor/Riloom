@@ -142,12 +142,38 @@ export async function paintCommand(
         "请提供包含 editable 与 protected 多边形的选区 JSON",
       );
     }
+    let original: Receipt["paintSource"];
+    if (values["request-id"] !== undefined) {
+      try {
+        const lookup = await query(
+          cmd(
+            "project.getOperation",
+            { requestId },
+            { requestId: randomUUID() },
+          ),
+        );
+        const prior = lookup.result.operation as Receipt;
+        if (prior.command === "riloom.authoring.paint.prepare") {
+          // Older successful receipts already have the revision in the preparation.
+          original =
+            prior.paintSource ??
+            (prior.result.paintPreparation as Receipt["paintSource"]);
+        }
+      } catch (error) {
+        if (!(error instanceof RiloomError && error.code === "NOT_FOUND"))
+          throw error;
+      }
+    }
+    // Always submit the supplied drawing and selection. The service compares
+    // their complete request hash before returning a recorded outcome.
     return client.execute(
       paintPrepareRequest({
         ...scope,
+        expectedStorageGeneration:
+          original?.expectedStorageGeneration ?? state.storageGeneration,
         editorId: "cli",
-        sourceRevision: state.revision,
-        sourceStateHash: state.stateHash,
+        sourceRevision: original?.sourceRevision ?? state.revision,
+        sourceStateHash: original?.sourceStateHash ?? state.stateHash,
         drawItemId: value(values, "drawing"),
         selection,
       }),
@@ -170,7 +196,7 @@ export async function paintCommand(
       cmd("project.getDraft", { draftId }, { requestId: randomUUID() }),
     );
     const draft = receipt.result.draft as Draft;
-    if (!draft.paintPreparation)
+    if (draft.kind !== "paint" || !draft.paintPreparation)
       throw new RiloomError("INVALID_INPUT", "请指定补画草稿");
     return { draft, prep: draft.paintPreparation, receipt };
   };
@@ -263,6 +289,7 @@ export async function paintCommand(
       );
     }
     case "paint discard":
+      await load();
       return client.execute(
         cmd("project.discardDraft", { draftId }, { expectedDraftVersion }),
       );

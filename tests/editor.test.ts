@@ -2,6 +2,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { Editor, type Execute } from "../apps/studio/src/editor.js";
 import {
+  dispatchPaintJob,
+  prepareArtwork,
+} from "../packages/application/dist/index.js";
+import { localSolid } from "../adapters/image-provider/dist/index.js";
+import { decodePsd } from "../adapters/psd/dist/index.js";
+import {
   RiloomError,
   type Change,
   type Draft,
@@ -64,6 +70,99 @@ async function savedBoatReorder() {
   return { f, editor, projectId, sail, lamp };
 }
 describe("Studio editing", () => {
+  it.each(["finish", "cancel"])(
+    "follows an earlier resumed paint job through %s",
+    async (action) => {
+      const { f, editor } = setup();
+      const { projectId } = f.create();
+      await editor.open(projectId);
+      await editor.importPng(
+        "绣片",
+        colorPng([2, 2, 3, 1, 0, 7, 6, 0], []).toString("base64"),
+      );
+      await editor.apply();
+      const paint = editor.paintSession();
+      await paint.open();
+      await paint.prepare({
+        editable: [
+          [
+            { x: 0, y: 0 },
+            { x: 2, y: 0 },
+            { x: 2, y: 1 },
+            { x: 0, y: 1 },
+          ],
+        ],
+        protected: [],
+      });
+      const detail = () => paint.getSnapshot().detail!;
+      const start = async (r: number) => {
+        await paint.run({ r, g: 0, b: 0, a: 255 }, 20000);
+        return detail().activeJob!;
+      };
+      const first = await start(255);
+      await dispatchPaintJob(f.store, projectId, first.jobId, async () => {
+        throw new RiloomError("RESOURCE_BUSY", "稍后重试");
+      });
+      await paint.poll();
+      const failed = detail().jobs[0]!;
+      expect(failed.status).toBe("failed");
+      const second = await start(120);
+      await paint.control(second, "cancel");
+      await dispatchPaintJob(f.store, projectId, second.jobId, async () => {
+        throw new Error("cancelled job ran");
+      });
+      await paint.poll();
+      expect(detail().activeJob).toBeUndefined();
+      success(
+        f.execute(
+          request(
+            "riloom.job.resume",
+            { jobId: first.jobId },
+            {
+              projectId,
+              expectedJobVersion: failed.jobVersion,
+              expectedStorageGeneration: f.project(projectId).storageGeneration,
+            },
+          ),
+        ),
+      );
+      await paint.refresh();
+      expect(detail().jobs.map((j) => j.status)).toEqual([
+        "queued",
+        "cancelled",
+      ]);
+      expect(detail().activeJob?.jobId).toBe(first.jobId);
+      const seen: string[] = [];
+      await dispatchPaintJob(f.store, projectId, first.jobId, async (work) => {
+        await paint.poll();
+        const active = detail().activeJob!;
+        seen.push(active.status);
+        if (action === "cancel") {
+          f.apply(projectId, [{ type: "addParameter", after: parameter() }]);
+          await paint.refresh();
+          await paint.control(detail().activeJob!, "cancel");
+          seen.push(detail().activeJob!.status);
+        }
+        const output = prepareArtwork(work, decodePsd, localSolid);
+        if (!("kind" in output) || output.kind !== "paint-assembly")
+          throw new Error("missing result");
+        return output;
+      });
+      await paint.poll();
+      expect(seen).toEqual(
+        action === "cancel" ? ["running", "cancelling"] : ["running"],
+      );
+      expect(detail().activeJob).toBeUndefined();
+      expect(detail().jobs[0]!.status).toBe(
+        action === "cancel" ? "cancelled" : "succeeded",
+      );
+      expect(detail().draft.draftVersion).toBe(action === "cancel" ? 1 : 2);
+      expect(detail().draft.paintResult?.jobId).toBe(
+        action === "cancel" ? undefined : first.jobId,
+      );
+      paint.dispose();
+    },
+  );
   it("recovers interrupted paint preparation, registration, return and application with the original request identities", async () => {
     const pending = new Map<string, string>();
     const calls = new Map<string, string[]>();

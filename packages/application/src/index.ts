@@ -631,6 +631,18 @@ export class Application {
           details: error.details,
         };
       }
+      // A CLI retry must recover the original implicit preconditions, even
+      // when preparation failed before a draft could be created.
+      if (request.command === "riloom.authoring.paint.prepare") {
+        const { sourceRevision, sourceStateHash } = request.arguments;
+        receipt.paintSource = {
+          sourceRevision: sourceRevision as number,
+          sourceStateHash: sourceStateHash as StateHash,
+          ...(request.expectedStorageGeneration !== undefined
+            ? { expectedStorageGeneration: request.expectedStorageGeneration }
+            : {}),
+        };
+      }
       tx.saveReceipt(receipt);
       return receipt;
     });

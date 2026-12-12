@@ -186,12 +186,74 @@ export function checkStoredPaint(
     )
       throw new RiloomError("DATA_CORRUPT", "补画草稿缺少对应候选");
     validatePaintCandidate(tx, draft, candidate, model);
+    if (draft.paintResult.jobId !== undefined) {
+      const job = tx.paintJob(draft.paintResult.jobId);
+      if (
+        job?.status !== "succeeded" ||
+        job.result?.candidateId !== candidate.candidateId
+      )
+        throw new RiloomError("DATA_CORRUPT", "补画草稿缺少对应的成功任务");
+    }
   }
 }
+
+function checkJobResult(tx: ProjectTransaction, job: PaintJob, draft: Draft) {
+  const result = job.result;
+  if (job.status !== "succeeded") {
+    if (result !== undefined)
+      throw new RiloomError("DATA_CORRUPT", "未成功的补画任务包含候选结果");
+    return;
+  }
+  // A later import may have moved the draft forward. Validate against
+  // the immutable candidate published by this job, not the newest one.
+  const candidate = result?.candidateId && tx.candidate(result.candidateId);
+  const asset =
+    candidate && candidate.changes.find((c) => c.type === "addAsset")?.after;
+  const prep = draft.paintPreparation!;
+  const last = draft.draftVersion - (draft.draftStatus === "editing" ? 0 : 1);
+  if (
+    !result ||
+    !candidate ||
+    !asset ||
+    !asset.paint ||
+    result.jobId !== job.jobId ||
+    candidate.candidateId !== result.candidateId ||
+    candidate.draftId !== draft.draftId ||
+    candidate.draftVersion !== job.draftVersion + 1 ||
+    candidate.draftVersion > last ||
+    (candidate.draftVersion === last &&
+      canonicalJson(draft.paintResult) !== canonicalJson(result)) ||
+    ![
+      result.changedPixels,
+      result.protectedChanges,
+      result.outsideChanges,
+    ].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+    result.changedPixels > prep.editablePixels ||
+    result.protectedChanges > prep.protectedPixels ||
+    result.outsideChanges >
+      prep.frame.width * prep.frame.height -
+        prep.editablePixels -
+        prep.protectedPixels ||
+    canonicalJson(result.finalImageRef ?? null) !==
+      canonicalJson(asset.source) ||
+    canonicalJson(result.returnAssetRef ?? null) !==
+      canonicalJson(asset.paint.returnAssetRef) ||
+    canonicalJson(result.differenceRef ?? null) !==
+      canonicalJson(asset.paint.differenceRef)
+  )
+    throw new RiloomError("DATA_CORRUPT", "补画任务结果与发布的候选不符");
+  tx.requireBlobs([
+    result.finalImageRef,
+    result.returnAssetRef,
+    result.differenceRef,
+  ]);
+}
+
 export function checkStoredJobs(tx: ProjectTransaction, projectId: string) {
   for (const job of tx.paintJobs()) {
     const op = tx.receipt(job.requestId),
       draft = tx.draft(job.inputs.draftId);
+    const accepted = op?.result.job as PaintJob | undefined;
     validateRequest({
       projectId,
       command: "riloom.authoring.paint.run",
@@ -206,20 +268,22 @@ export function checkStoredJobs(tx: ProjectTransaction, projectId: string) {
       job.draftVersion > draft.draftVersion ||
       !op ||
       op.operationId !== job.rootOperationId ||
+      op.command !== "riloom.authoring.paint.run" ||
       op.status !== "accepted" ||
       op.result.jobId !== job.jobId ||
+      !accepted ||
+      accepted.jobId !== job.jobId ||
+      accepted.draftVersion !== job.draftVersion ||
+      accepted.deadline !== job.deadline ||
       !sameHash(op.inputHash, job.inputHash) ||
-      canonicalJson(job.inputs) !==
-        canonicalJson((op.result.job as PaintJob).inputs) ||
+      canonicalJson(job.inputs) !== canonicalJson(accepted.inputs) ||
       canonicalJson(job.inputs.authorizedInputs.editImageRef) !==
         canonicalJson(draft.paintPreparation.editImageRef) ||
       !Number.isSafeInteger(job.deadline) ||
       !Number.isSafeInteger(job.leaseEpoch) ||
-      !Number.isSafeInteger(job.cancelGeneration) ||
-      (job.status === "succeeded" &&
-        (!job.result ||
-          tx.candidate(job.result.candidateId)?.draftId !== draft.draftId))
+      !Number.isSafeInteger(job.cancelGeneration)
     )
       throw new RiloomError("DATA_CORRUPT", "补画任务与操作或草稿不符");
+    checkJobResult(tx, job, draft);
   }
 }

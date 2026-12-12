@@ -22,7 +22,47 @@ export const paintColors = {
   outside: [214, 79, 129, 255],
 } as const;
 
-type Edge = { low: PaintPoint; high: PaintPoint };
+type Edge = { low: number; high: number; crossing: (cy: number) => number };
+
+function crossingAt(low: PaintPoint, high: PaintPoint) {
+  if (low.x === high.x) return () => low.x;
+  const values = [low.x, low.y, high.x, high.y];
+  // On the half-texel grid the products fit exactly and any crossing
+  // on a center has an exactly representable half-integer quotient.
+  if (values.every((v) => Number.isInteger(2 * v)))
+    return (cy: number) =>
+      low.x + ((high.x - low.x) * (cy - low.y)) / (high.y - low.y);
+
+  // Use the decimal coordinates of the serialized selection. For each
+  // crossing all that matters is whether x + 1/2 is integral (a center)
+  // or falls strictly between two consecutive integers.
+  const parts = values.map((v) => {
+    const [decimal, exponent = "0"] = String(v).split("e");
+    const [whole, fraction = ""] = decimal!.split(".");
+    return {
+      digits: BigInt(whole! + fraction),
+      places: fraction.length - Number(exponent),
+    };
+  });
+  const places = Math.max(0, ...parts.map((p) => p.places));
+  const unit = 10n ** BigInt(places);
+  const scaled = (i: number) => {
+    const p = parts[i]!;
+    return p.digits * 10n ** BigInt(places - p.places);
+  };
+  const x0 = scaled(0),
+    y0 = scaled(1);
+  const dx = scaled(2) - x0,
+    dy = scaled(3) - y0;
+  const denominator = 2n * unit * dy;
+  const intercept = (2n * x0 + unit) * dy - 2n * y0 * dx;
+  const slope = unit * dx;
+  return (cy: number) => {
+    const numerator = intercept + BigInt(2 * cy) * slope;
+    const column = numerator / denominator;
+    return Number(column) - (column * denominator === numerator ? 0.5 : 0);
+  };
+}
 function span(mask: Uint8Array, row: number, left: number, right: number) {
   const start = Math.ceil(left - 0.5),
     end = Math.floor(right - 0.5);
@@ -71,7 +111,11 @@ function rasterize(width: number, height: number, paths: PaintPoint[][]) {
       } else {
         if (Number.isInteger(high.y - 0.5) && Number.isInteger(high.x - 0.5))
           mask[(high.y - 0.5) * width + high.x - 0.5] = 1;
-        edges.push({ low, high });
+        edges.push({
+          low: low.y,
+          high: high.y,
+          crossing: crossingAt(low, high),
+        });
         visits += Math.ceil(high.y - low.y);
         if (visits > maxImagePixels)
           throw new RiloomError(
@@ -82,23 +126,20 @@ function rasterize(width: number, height: number, paths: PaintPoint[][]) {
       a = b;
     }
   }
-  edges.sort((a, b) => a.low.y - b.low.y);
+  edges.sort((a, b) => a.low - b.low);
   const active: Edge[] = [],
     crossings: number[] = [];
   let next = 0;
   for (let y = 0; y < height; y++) {
     const cy = y + 0.5;
-    while (next < edges.length && edges[next]!.low.y <= cy)
+    while (next < edges.length && edges[next]!.low <= cy)
       active.push(edges[next++]!);
     crossings.length = 0;
     let size = 0;
     for (const edge of active) {
-      const { low, high } = edge;
-      if (high.y <= cy) continue;
+      if (edge.high <= cy) continue;
       active[size++] = edge;
-      crossings.push(
-        low.x + ((high.x - low.x) * (cy - low.y)) / (high.y - low.y),
-      );
+      crossings.push(edge.crossing(cy));
     }
     active.length = size;
     crossings.sort((a, b) => a - b);

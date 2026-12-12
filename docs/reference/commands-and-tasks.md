@@ -287,7 +287,9 @@ pnpm start -- paint receive --workspace ./.local/workspace --project <project-id
 pnpm start -- paint apply --workspace ./.local/workspace --project <project-id> --draft <draft-id> --draft-version 2 --candidate <candidate-id> --json
 ```
 
-`paint receive` 先登记再回导，`paint register` 只登记。也可用 `paint run` 代替回导，指定同样的工程、草稿、版本和 `--color ff0000ff --allow-edit-image --max-pixels 12 --timeout-ms 20000 --wait`。示例预算覆盖 4×3 图像。使用 `job get --job <job-id>` 查询，`job cancel` 或 `job resume` 另传 `--job-version`。结束未应用草稿用 `paint discard`。写入可指定 `--request-id`，响应未知时保留原输入和请求身份。
+`paint receive` 先登记再回导，`paint register` 只登记。也可用 `paint run` 代替回导，指定同样的工程、草稿、版本和 `--color ff0000ff --allow-edit-image --max-pixels 12 --timeout-ms 20000 --wait`。示例预算覆盖 4×3 图像。使用 `job get --job <job-id>` 查询，`job cancel` 或 `job resume` 另传 `--job-version`。`paint discard` 只终结指定版本的补画草稿。传入普通编辑草稿时返回 `INVALID_INPUT`，保留原草稿及版本。
+
+写入可指定 `--request-id`，响应未知时保留原输入和请求身份。补画准备的成功与失败回执均以 `paintSource` 记录原请求的 sourceRevision、sourceStateHash 和请求提供的 expectedStorageGeneration。`paint prepare` 重用请求标识时先用 `riloom.project.getOperation` 查询原回执，再按原前提提交本次绘画和选区。工程修订已推进时仍可取回原结果。更换绘画或选区却沿用原标识会返回 `REQUEST_ID_REUSED`。若要基于当前修订另建准备，请使用新标识。
 
 SDK 的 paintPrepareRequest、paintReceiveRequest、paintRunRequest 构造请求，交给 RiloomClient.execute。registerPaintReturn 固定源字节并处理大文件分段，readArtifact 校验完整内容。waitForPaintJob 等待终态，中止等待只停止客户端轮询。停止工作需调用任务取消命令。MCP 工具与服务命令同名，共用[补画契约](../../packages/contracts/src/paint.ts)。
 

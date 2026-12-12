@@ -24,6 +24,7 @@ interface Detail {
   sourceChanges: string[];
   returnAssetRefs: BlobRef[];
   jobs: PaintJob[];
+  activeJob: PaintJob | undefined;
 }
 export interface PaintView {
   current: ProjectState;
@@ -35,6 +36,7 @@ export interface PaintView {
   retry: boolean;
   notice: string | null;
   ready: boolean;
+  retainedCandidateId: string | null;
   applied?: boolean;
 }
 function encode(data: Uint8Array) {
@@ -88,6 +90,7 @@ export class PaintSession {
       retry: false,
       notice: null,
       ready: false,
+      retainedCandidateId: null,
     };
   }
   subscribe = (listener: () => void) => {
@@ -177,6 +180,8 @@ export class PaintSession {
       detail.draft.paintPreparation
     ) {
       drawingId = detail.draft.paintPreparation.drawItemId;
+      // Resuming a job updates its existing record, not its insertion order.
+      detail.activeJob = detail.jobs.find(active);
       detail.sourceChanges = paintSourceChanges(
         detail.base,
         current.model,
@@ -242,12 +247,22 @@ export class PaintSession {
       throw error;
     }
     this.checkProject();
-    if (receipt.error)
+    if (receipt.error) {
+      if (request.command === "riloom.authoring.paint.receive") {
+        const draft = this.state.detail?.draft;
+        if (
+          draft?.draftId === request.arguments.draftId &&
+          draft?.draftVersion === request.expectedDraftVersion &&
+          draft?.paintResult
+        )
+          this.publish({ retainedCandidateId: draft.paintResult.candidateId });
+      }
       throw new RiloomError(
         receipt.error.code,
         receipt.error.message,
         receipt.error.details,
       );
+    }
     await accept(receipt.result);
   }
   retry() {
@@ -277,7 +292,7 @@ export class PaintSession {
   }
   async poll() {
     const detail = this.state.detail,
-      job = detail?.jobs.find(active);
+      job = detail?.activeJob;
     if (!detail || !job || this.state.busy || this.pending || this.disposed)
       return;
     const epoch = this.epoch;

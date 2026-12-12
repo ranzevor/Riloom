@@ -108,9 +108,7 @@ function PaintDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const { current, detail, drawingId } = view;
   const locked = !!view.busy || view.retry;
-  const job = detail?.jobs.at(-1);
-  const running =
-    job && ["queued", "running", "cancelling"].includes(job.status);
+  const running = !!detail?.activeJob;
   const end = () => {
     dialog.current?.close();
     close();
@@ -673,7 +671,10 @@ function FrameEditor({
 function useRegisteredInput({ view, locked }: PanelProps) {
   const { draft, returnAssetRefs: refs } = view.detail!;
   const [choice, setChoice] = useState("");
-  const ref = refs.find((item) => item.hash.digest === choice) ?? refs.at(-1);
+  const ref =
+    refs.find((item) => item.hash.digest === choice) ??
+    draft.paintResult?.returnAssetRef ??
+    refs.at(-1);
   const picker =
     refs.length > 1 ? (
       <label className="paint-files">
@@ -741,7 +742,7 @@ function Transfer({
   locked,
   conflict,
 }: PanelProps & { conflict: boolean }) {
-  const { draft, jobs } = view.detail!;
+  const { draft, jobs, activeJob } = view.detail!;
   const prep = draft.paintPreparation!,
     result = draft.paintResult;
   const input = useRef<HTMLInputElement>(null);
@@ -749,9 +750,8 @@ function Transfer({
     [allowed, setAllowed] = useState(false);
   const [color, setColor] = useState("#ff0000"),
     [seconds, setSeconds] = useState(20);
-  const job = jobs.at(-1);
-  const active =
-    !!job && ["queued", "running", "cancelling"].includes(job.status);
+  const job = activeJob ?? jobs.at(-1);
+  const active = !!activeJob;
   const name = "riloom-" + draft.draftId.slice(0, 8);
   const { ref: latest, picker } = useRegisteredInput({ session, view, locked });
   const shown =
@@ -802,7 +802,7 @@ function Transfer({
           </button>
         </div>
       </div>
-      {!conflict && (
+      {(!conflict || active) && (
         <div className="paint-return">
           <h3>补画方式</h3>
           <div className="paint-tabs">
@@ -821,12 +821,12 @@ function Transfer({
               图像提供方
             </button>
           </div>
-          {active ? (
+          {activeJob ? (
             <div role="status">
-              <p>{taskLabels[job.status]}</p>
+              <p>{taskLabels[activeJob.status]}</p>
               <button
-                onClick={() => void session.control(job, "cancel")}
-                disabled={locked || job.status === "cancelling"}
+                onClick={() => void session.control(activeJob, "cancel")}
+                disabled={locked || activeJob.status === "cancelling"}
               >
                 取消任务
               </button>
@@ -957,14 +957,8 @@ function PaintActions({
   conflict,
 }: PanelProps & { conflict: boolean }) {
   const [confirm, setConfirm] = useState(false);
-  const { draft, jobs, returnAssetRefs } = view.detail!;
-  const previous =
-    !!draft.paintResult &&
-    returnAssetRefs.at(-1)?.hash.digest !==
-      draft.paintResult.returnAssetRef.hash.digest;
-  const job = jobs.at(-1);
-  const processing =
-    job && ["queued", "running", "cancelling"].includes(job.status);
+  const { draft, activeJob } = view.detail!;
+  const previous = draft.paintResult?.candidateId === view.retainedCandidateId;
   return confirm ? (
     <div>
       <p>丢弃这份草稿并停止其在途任务？</p>
@@ -992,7 +986,7 @@ function PaintActions({
       </button>
       <button
         className="primary"
-        disabled={locked || !draft.paintResult || conflict || processing}
+        disabled={locked || !draft.paintResult || conflict || !!activeJob}
         onClick={() => void session.apply()}
       >
         {previous ? "应用上次候选" : "应用补画候选"}
