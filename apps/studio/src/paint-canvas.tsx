@@ -78,9 +78,9 @@ export function PaintCanvas({
   const [error, setError] = useState(""),
     [retry, setRetry] = useState(0);
   const [overlayError, setOverlayError] = useState("");
-  const [overlayDigest, setOverlayDigest] = useState("");
+  const [paintedOverlay, setPaintedOverlay] = useState<string | Uint8Array>();
   const overlayKey =
-    overlay && !(overlay instanceof Uint8Array) ? overlay.hash.digest : "";
+    overlay instanceof Uint8Array ? overlay : overlay?.hash.digest;
   const { width, height, bitDepth } = asset;
   const ref = workingPixels(asset);
   const fit = Math.max(
@@ -89,6 +89,7 @@ export function PaintCanvas({
   );
   const scale = magnify ?? fit;
   const pixels = loaded?.key === ref.hash.digest ? loaded.data : null;
+  const loading = !pixels || overlayKey !== paintedOverlay;
   const rgba = pixels
     ? sample(pixels, point.x + point.y * width, bitDepth)
     : null;
@@ -134,16 +135,17 @@ export function PaintCanvas({
     let current = true;
     const canvas = highlight.current!;
     setOverlayError("");
-    setOverlayDigest("");
     const render = async () => {
       const context = canvas.getContext("2d");
       if (!context) throw new Error("无法显示选区");
       context.clearRect(0, 0, width, height);
+      setPaintedOverlay(undefined);
       if (!overlay) return;
       if (overlay instanceof Uint8Array) {
         const image = context.createImageData(width, height);
         image.data.set(overlay);
         context.putImageData(image, 0, 0);
+        setPaintedOverlay(overlay);
         return;
       }
       const bytes = await session.readBytes(overlay);
@@ -154,7 +156,7 @@ export function PaintCanvas({
       try {
         if (current) {
           context.drawImage(image, 0, 0);
-          setOverlayDigest(overlay.hash.digest);
+          setPaintedOverlay(overlay.hash.digest);
         }
       } finally {
         image.close();
@@ -217,6 +219,7 @@ export function PaintCanvas({
               height: Math.max(1, height * scale),
             }}
             role="group"
+            aria-busy={loading && !error && !overlayError}
             tabIndex={0}
             aria-label={"补画画布 · " + label}
             aria-describedby="paint-key-hint"
@@ -303,7 +306,7 @@ export function PaintCanvas({
             <button onClick={() => setRetry(retry + 1)}>重新读取</button>
           </div>
         ) : (
-          (!pixels || (!!overlayKey && overlayKey !== overlayDigest)) && (
+          loading && (
             <span className="paint-load" role="status">
               {!pixels ? "读取工作像素…" : "读取" + label + "…"}
             </span>

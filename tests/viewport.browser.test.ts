@@ -264,39 +264,75 @@ it("prepares a full-frame PNG, downloads, reopens and compares protected paint b
   await page.reload();
   await open();
   await dialog.getByText("回导差异").waitFor();
-  await button("差异").click();
-  expect(
-    await dialog.getByLabel("已登记的返回图").locator("option").count(),
-  ).toBe(2);
-  await expect
-    .poll(() =>
-      dialog.locator(".paint-overlay").evaluate((element) => {
-        const g = (element as HTMLCanvasElement).getContext("2d")!;
-        return [
-          g.getImageData(1, 1, 1, 1).data[1],
-          g.getImageData(2, 1, 1, 1).data[0],
-          g.getImageData(0, 2, 1, 1).data[2],
-        ];
-      }),
-    )
-    .toEqual([174, 246, 129]);
-  await expect
-    .poll(() => dialog.locator(".paint-legend").innerText())
-    .toMatch(/实际修改\s+2\s*保护区变化\s+1\s*选区外变化\s+9/);
+  const ready = (mode: "difference" | "final") =>
+    dialog.locator(".paint-image." + mode + '[aria-busy="false"]');
+  await ready("final").waitFor();
+  const draftId = await dialog
+    .getByLabel("补画草稿", { exact: true })
+    .inputValue();
+  const draft = success(
+    await client.execute(
+      request("riloom.project.getDraft", { draftId }, { projectId }),
+    ),
+  ).result.draft as Draft;
+  const difference = draft.paintResult!.differenceRef.hash.digest;
+  let release!: () => void, markRequested!: () => void;
+  const requested = new Promise<void>((resolve) => {
+    markRequested = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/v1/commands", async (route) => {
+    const input = route.request().postDataJSON();
+    if (
+      input.command === "riloom.asset.read" &&
+      input.arguments.blob.hash.digest === difference
+    ) {
+      markRequested();
+      await gate;
+    }
+    await route.continue();
+  });
+  try {
+    await button("差异").click();
+    await requested;
+    await dialog.locator('.paint-image.difference[aria-busy="true"]').waitFor();
+    expect(
+      await dialog.getByLabel("已登记的返回图").locator("option").count(),
+    ).toBe(2);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  const colors = await ready("difference")
+    .locator(".paint-overlay")
+    .evaluate((element) => {
+      const g = (element as HTMLCanvasElement).getContext("2d")!;
+      const data = g.getImageData(0, 0, 4, 3).data;
+      const channel = (x: number, y: number, index: number) =>
+        data[(y * 4 + x) * 4 + index];
+      return [channel(1, 1, 1), channel(2, 1, 0), channel(0, 2, 2)];
+    });
+  expect(colors).toEqual([174, 246, 129]);
+  expect(await dialog.locator(".paint-legend").innerText()).toMatch(
+    /实际修改\s+2\s*保护区变化\s+1\s*选区外变化\s+9/,
+  );
   await button("最终画面").click();
-  await expect
-    .poll(() =>
-      dialog
-        .locator(".paint-original")
-        .evaluate((element) =>
-          Array.from(
-            (element as HTMLCanvasElement)
-              .getContext("2d")!
-              .getImageData(1, 1, 1, 1).data,
-          ),
-        ),
-    )
-    .toEqual([255, 0, 0, 255]);
+  const finalPixels = await ready("final").evaluate((element) => {
+    const pixel = (selector: string) =>
+      Array.from(
+        element
+          .querySelector<HTMLCanvasElement>(selector)!
+          .getContext("2d")!
+          .getImageData(1, 1, 1, 1).data,
+      );
+    return { base: pixel(".paint-original"), overlay: pixel(".paint-overlay") };
+  });
+  expect(finalPixels).toEqual({
+    base: [255, 0, 0, 255],
+    overlay: [0, 0, 0, 0],
+  });
   await button("应用补画候选").click();
   await dialog.waitFor({ state: "hidden" });
   const next = await read();
