@@ -147,8 +147,8 @@ async function setup() {
   return { page, projectId, client };
 }
 
-async function startPaint() {
-  const { page, projectId, client } = await setup();
+async function startPaint(context?: Awaited<ReturnType<typeof setup>>) {
+  const { page, projectId, client } = context ?? (await setup());
   const dialog = page.getByRole("dialog", { name: "全画框补画" });
   const button = (name: string) =>
     dialog.getByRole("button", { name, exact: true });
@@ -170,14 +170,8 @@ async function startPaint() {
     await page.getByRole("button", { name: "补画", exact: true }).click();
     await dialog.waitFor();
   };
-  await page.goto(await client.browserLink());
-  await page.getByRole("button", { name: "画布" }).click();
-  await page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
-    name: "绣片.png",
-    mimeType: "image/png",
-    buffer: png(raw),
-  });
-  await page.getByRole("button", { name: "绣片", exact: true }).waitFor();
+  await openProject(page);
+  await importImage(page, "绣片", png(raw));
   await open();
   await button("应用草稿").click();
   await button("准备补画").waitFor();
@@ -202,6 +196,43 @@ async function startPaint() {
     errors,
   };
 }
+it("waits for the project to accept the first paint import", async () => {
+  const context = await setup();
+  const { page } = context;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let imports = 0;
+  await page.route("**/api/v1/commands", async (route) => {
+    const { command } = route.request().postDataJSON() as CommandRequest;
+    if (command === "riloom.project.open") await gate;
+    if (command === "riloom.asset.import") imports++;
+    await route.continue();
+  });
+  const checkOpening = async () => {
+    await page.waitForRequest(
+      (req) =>
+        req.url().endsWith("/api/v1/commands") &&
+        req.postDataJSON().command === "riloom.project.open",
+    );
+    const importer = page.getByRole("button", {
+      name: "导入 PSD 或 PNG",
+      exact: true,
+    });
+    expect(await importer.isDisabled()).toBe(true);
+    expect(imports).toBe(0);
+  };
+  const [, { read, errors }] = await Promise.all([
+    checkOpening().finally(release),
+    startPaint(context),
+  ]);
+  await page.unrouteAll({ behavior: "wait" });
+  expect(imports).toBe(1);
+  expect((await read()).model.drawItems).toMatchObject([{ name: "绣片" }]);
+  expect(errors).toEqual([]);
+});
+
 it("prepares a full-frame PNG, downloads, reopens and compares protected paint before applying and undoing", async () => {
   const {
     page,
