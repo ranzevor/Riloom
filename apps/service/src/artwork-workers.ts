@@ -8,7 +8,12 @@ type Reply =
 // Only pure image data crosses this boundary. No project handles or write commands.
 export class ArtworkWorkers {
   private readonly active = new Set<Worker>();
-  async run(input: ArtworkJob): Promise<ArtworkResult> {
+  async run(
+    input: ArtworkJob,
+    signal?: AbortSignal,
+    timeoutMs = 20000,
+  ): Promise<ArtworkResult> {
+    if (signal?.aborted) throw new RiloomError("CANCELLED", "补画任务已停止");
     if (this.active.size >= 2)
       throw new RiloomError(
         "RESOURCE_BUSY",
@@ -21,8 +26,11 @@ export class ArtworkWorkers {
     });
     this.active.add(worker);
     let timer: NodeJS.Timeout | undefined;
+    let abort: (() => void) | undefined;
     try {
       return await new Promise<ArtworkResult>((resolve, reject) => {
+        abort = () => reject(new RiloomError("CANCELLED", "补画任务已停止"));
+        signal?.addEventListener("abort", abort, { once: true });
         const failed = () =>
           reject(
             new RiloomError("INTERNAL_ERROR", "图像处理进程异常结束", {
@@ -32,11 +40,15 @@ export class ArtworkWorkers {
         timer = setTimeout(
           () =>
             reject(
-              new RiloomError("RESOURCE_LIMIT", "图像处理超过 20 秒", {
-                asset: input.name,
-              }),
+              new RiloomError(
+                "RESOURCE_LIMIT",
+                timeoutMs < 20000 ? "补画任务已超时" : "图像处理超过 20 秒",
+                {
+                  asset: input.name,
+                },
+              ),
             ),
-          20000,
+          Math.min(20000, timeoutMs),
         );
         worker.once("error", failed);
         worker.once("exit", failed);
@@ -50,6 +62,7 @@ export class ArtworkWorkers {
       });
     } finally {
       clearTimeout(timer);
+      if (abort) signal?.removeEventListener("abort", abort);
       await worker.terminate();
       this.active.delete(worker);
     }

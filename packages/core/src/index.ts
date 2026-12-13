@@ -147,6 +147,35 @@ export function validateModel(model: ProjectModel): void {
   for (const asset of model.assets ?? []) {
     validateAssetShape(asset);
     validateColor(asset, model);
+    if (asset.paint) {
+      const {
+        frame,
+        sourcePixels,
+        editableMaskRef,
+        protectedMaskRef,
+        output,
+        editablePixels,
+        protectedPixels,
+        sourceAssetId,
+      } = asset.paint;
+      const size = asset.width * asset.height;
+      if (
+        model.formatVersion < "1.5.0" ||
+        asset.psdLayer !== undefined ||
+        asset.working ||
+        asset.colorSource !== "srgb-chunk" ||
+        frame.width !== asset.width ||
+        frame.height !== asset.height ||
+        sourcePixels.bytes !== asset.pixels.bytes ||
+        editableMaskRef.bytes !== size ||
+        protectedMaskRef.bytes !== size ||
+        editablePixels === 0 ||
+        editablePixels + protectedPixels > size ||
+        output.format !== (asset.bitDepth === 8 ? "rgba8" : "rgba16le") ||
+        sourceAssetId === asset.id
+      )
+        throw new RiloomError("INVALID_INPUT", "补画来源、画框或工作格式无效");
+    }
     if (
       (asset.psdLayer !== undefined && model.formatVersion < "1.2.0") ||
       !asset.name.trim() ||
@@ -218,6 +247,7 @@ export function validateModel(model: ProjectModel): void {
 export function requiredFormat(change: Change): ProjectModel["formatVersion"] {
   switch (change.type) {
     case "addAsset":
+      if (change.after.paint) return "1.5.0";
       if (change.after.working) return "1.4.0";
       return change.after.psdLayer === undefined ? "1.1.0" : "1.2.0";
     case "addGroup":
@@ -248,6 +278,8 @@ export function applyChanges(
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");
+      if (change.after < "1.5.0" && model.assets?.some((asset) => asset.paint))
+        throw new RiloomError("INVALID_INPUT", "工程仍包含补画派生素材");
       if (
         change.after < "1.4.0" &&
         (model.assets?.some((asset) => asset.working) ||
@@ -395,11 +427,29 @@ export function asJson(value: unknown): Json {
   return JSON.parse(canonicalJson(value)) as Json;
 }
 
+export function paintBlobs(
+  prep: import("@riloom/contracts").PaintPreparation,
+): BlobRef[] {
+  return [
+    prep.sourcePixels,
+    prep.editableMaskRef,
+    prep.protectedMaskRef,
+    prep.editImageRef,
+    prep.selectionPreviewRef,
+  ];
+}
 function assetBlobs(asset: Asset): BlobRef[] {
   return [
     asset.source,
     asset.pixels,
     ...(asset.working ? [asset.working.profile, asset.working.pixels] : []),
+    ...(asset.paint
+      ? [
+          ...paintBlobs(asset.paint),
+          asset.paint.returnAssetRef,
+          asset.paint.differenceRef,
+        ]
+      : []),
   ];
 }
 function layerBlobs(node: LayerGroup | DrawItem): BlobRef[] {

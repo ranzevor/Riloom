@@ -4,7 +4,12 @@ import { spawn } from "node:child_process";
 import { readFileSync, mkdirSync, lstatSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { artworkImportRequest, RiloomClient } from "@riloom/sdk";
+import {
+  artworkImportRequest,
+  RiloomClient,
+  waitForPaintJob,
+} from "@riloom/sdk";
+import { paintCommand, paintOptions, exitCode } from "./paint.js";
 import { serviceEntryPoint } from "@riloom/service";
 import { runMcp } from "@riloom/mcp";
 import {
@@ -74,6 +79,7 @@ async function main(): Promise<void> {
     args: raw,
     allowPositionals: true,
     options: {
+      ...paintOptions,
       workspace: { type: "string" },
       json: { type: "boolean" },
       input: { type: "string" },
@@ -106,6 +112,34 @@ async function main(): Promise<void> {
     return;
   }
   try {
+    const print = async (result: import("@riloom/contracts").Receipt) => {
+      if (values.wait && result.result.jobId && result.scope.projectId) {
+        const job = await waitForPaintJob(
+          client,
+          result.scope.projectId,
+          result.result.jobId as string,
+        );
+        console.log(
+          JSON.stringify(
+            { status: job.status, jobId: job.jobId, job, receipt: result },
+            null,
+            values.json ? undefined : 2,
+          ),
+        );
+        if (job.status !== "succeeded")
+          process.exitCode = exitCode(
+            job.status === "cancelled" ? "CANCELLED" : job.error?.code,
+          );
+        return;
+      }
+      console.log(JSON.stringify(result, null, values.json ? undefined : 2));
+      if (result.status === "failed")
+        process.exitCode = exitCode(result.error?.code);
+    };
+    if (positionals[0] === "paint" || positionals[0] === "job") {
+      await print(await paintCommand(client, positionals.join(" "), values));
+      return;
+    }
     if (!positionals.length || positionals[0] === "studio") {
       const url = await client.browserLink();
       console.log(values.json ? JSON.stringify({ url }) : url);
@@ -253,7 +287,7 @@ async function main(): Promise<void> {
       if (!command)
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 studio、mcp、project create/list/get、asset import、backup、call 或 stop",
+          "请选择 studio、mcp、project create/list/get、asset import、paint、job、backup、call 或 stop",
         );
       request = {
         requestId: randomUUID(),
@@ -275,10 +309,7 @@ async function main(): Promise<void> {
             : {},
       };
     }
-    const result = await client.execute(request);
-    console.log(JSON.stringify(result, null, values.json ? undefined : 2));
-    if (result.status === "failed")
-      process.exitCode = result.error?.code === "REVISION_CONFLICT" ? 3 : 5;
+    await print(await client.execute(request));
   } finally {
     client.close();
   }
@@ -289,12 +320,5 @@ void main().catch((error) => {
   if (process.argv.includes("--json"))
     console.log(JSON.stringify({ error: { code, message } }));
   else console.error(message);
-  process.exitCode =
-    code === "INVALID_INPUT"
-      ? 2
-      : code === "REVISION_CONFLICT"
-        ? 3
-        : code === "RESOURCE_BUSY"
-          ? 4
-          : 5;
+  process.exitCode = exitCode(code);
 });

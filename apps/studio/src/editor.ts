@@ -25,6 +25,9 @@ import {
   type RegisteredProject,
 } from "@riloom/contracts";
 
+import { paintSourceChanges } from "@riloom/authoring";
+import { PaintSession } from "./paint-session.js";
+
 export interface EditorState {
   gamutChoice: {
     name: string;
@@ -241,7 +244,7 @@ export class Editor {
         projectId,
       );
       for (const draft of result.items as Draft[]) {
-        if (draft.draftStatus === "editing")
+        if (draft.draftStatus === "editing" && draft.kind !== "paint")
           choices.push({
             draftId: draft.draftId,
             baseRevision: draft.baseRevision,
@@ -287,7 +290,7 @@ export class Editor {
             projectId,
           );
           const saved = result.draft as Draft;
-          if (saved.draftStatus === "editing") {
+          if (saved.draftStatus === "editing" && saved.kind !== "paint") {
             draft = saved;
             base = result.base as ProjectModel;
           }
@@ -662,6 +665,51 @@ export class Editor {
       this.publish({ loading: false });
     }
   }
+  paintSession() {
+    if (!this.state.project) throw new RiloomError("NOT_FOUND", "请打开工程");
+    return new PaintSession(
+      this,
+      this.execute,
+      this.editorId,
+      this.storage,
+      this.state.project,
+    );
+  }
+  pendingPaintSource(id: string) {
+    if (!this.base || !this.changes().length) return false;
+    if (!this.base.drawItems?.some((d) => d.id === id))
+      return this.state.drawItems.some((d) => d.id === id);
+    const local = {
+      ...this.base,
+      drawItems: this.state.drawItems,
+      assets: this.state.assets,
+      groups: this.state.groups,
+    };
+    return paintSourceChanges(this.base, local, id).length > 0;
+  }
+  acceptPaint(project: ProjectState, id: string) {
+    const current = this.state.project;
+    if (
+      !current ||
+      current.model.projectId !== project.model.projectId ||
+      current.storageGeneration !== project.storageGeneration ||
+      current.revision > project.revision
+    )
+      return;
+    if (
+      this.changes().length ||
+      this.state.saving ||
+      this.state.generation !== this.state.savedGeneration
+    )
+      this.publish({
+        project,
+        error: "补画已应用。原编辑草稿已保留，可基于当前工程重新准备。",
+      });
+    else {
+      this.acceptProject(project);
+      this.selectDrawing(id);
+    }
+  }
   async readPixels(reference: BlobRef, projectId: string): Promise<Uint8Array> {
     const output = new Uint8Array(reference.bytes);
     let offset = 0;
@@ -673,12 +721,17 @@ export class Editor {
           projectId,
         )
       ).result;
-      const chunk = Uint8Array.from(atob(result.data as string), (character) =>
-        character.charCodeAt(0),
-      );
-      if (!chunk.length || offset + chunk.length > output.length)
+      const chunk = atob(result.data as string);
+      if (
+        !chunk.length ||
+        offset + chunk.length > output.length ||
+        result.offset !== offset ||
+        result.bytes !== reference.bytes ||
+        result.nextOffset !== offset + chunk.length
+      )
         throw new Error("素材响应长度无效");
-      output.set(chunk, offset);
+      for (let at = 0; at < chunk.length; at++)
+        output[offset + at] = chunk.charCodeAt(at);
       offset += chunk.length;
     }
     return output;

@@ -11,7 +11,14 @@ export {
   type Conversion,
 } from "./color.js";
 export type { SourceProfile } from "./profile.js";
-import { RiloomError, maxImagePixels, maxSourceBytes } from "@riloom/contracts";
+import {
+  RiloomError,
+  maxImagePixels,
+  maxSourceBytes,
+  maxPaintBytes,
+} from "@riloom/contracts";
+import { convertColors } from "./color.js";
+export { encodeRgbaPng } from "./encode.js";
 export { maxImagePixels } from "@riloom/contracts";
 export const maxPngBytes = maxSourceBytes;
 
@@ -96,6 +103,49 @@ function embeddedProfile(chunk: Buffer, gray: boolean): SourceProfile {
 export function decodePng(input: Uint8Array) {
   if (!input.byteLength || input.byteLength > maxPngBytes)
     throw new RiloomError("INVALID_INPUT", "PNG 文件须在 16 MiB 以内");
+  return decodeFile(input);
+}
+
+export function decodePaintPng(input: Uint8Array) {
+  if (!input.length || input.length > maxPaintBytes)
+    throw new RiloomError("RESOURCE_LIMIT", "补画 PNG 须在 64 MiB 以内");
+  const image = decodeFile(input);
+  if (input[25] !== 6 || (input[24] !== 8 && input[24] !== 16))
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "返回文件需要直通 RGBA8 或 RGBA16 PNG",
+      {
+        expected: "RGBA",
+        actualColorType: input[25]!,
+        actualBitDepth: input[24]!,
+      },
+    );
+  // Test the selected profile using the same transform classifier as import.
+  // Never convert or clip returned pixels during a fixed-sRGB round trip.
+  if (image.profile) {
+    const probe = convertColors(
+      image.profile,
+      [
+        {
+          name: "补画返回图",
+          width: 1,
+          bitDepth: image.bitDepth,
+          pixels: new Uint8Array(image.bitDepth / 2),
+        },
+      ],
+      "reject",
+    ).get(0)!;
+    if (probe.mode !== "preserve")
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "返回图的颜色配置与 sRGB 工作副本不符",
+        { expected: "srgb", actual: image.colorSource },
+      );
+  }
+  return image;
+}
+
+function decodeFile(input: Uint8Array) {
   const source = Buffer.from(input);
   if (
     source.length < 33 ||

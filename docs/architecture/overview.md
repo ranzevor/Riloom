@@ -73,6 +73,8 @@ Riloom/
 
 应用目录随对应功能建立。
 
+全画框补画的选区栅格化、源依赖比较和逐通道组装由 [authoring](../../packages/authoring/src/index.ts) 提供。Studio 的即时选区和服务 Worker 共用同一算法。[应用服务](../../packages/application/src/paint.ts)核对工作像素、来源和草稿版本，负责候选发布。PNG 编解码在 image 中处理。[本地纯色适配器](../../adapters/image-provider/src/index.ts)仅接收授权的编辑副本和填充参数、预算。工作区服务调度[单步补画任务](../../packages/application/src/paint-jobs.ts)，在工作区启动和工程重开时接续已受理的本地计算。
+
 ## 3. 依赖规则与模块责任
 
 - contracts 使用平台无关类型及 JSON Schema；core 依赖 contracts。

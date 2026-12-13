@@ -38,7 +38,10 @@ export async function runMcp(client: RiloomClient): Promise<Server> {
         annotations: {
           readOnlyHint: command.kind === "query",
           destructiveHint:
-            command.kind === "apply" || name === "riloom.project.restore",
+            command.kind === "apply" ||
+            name === "riloom.project.restore" ||
+            name === "riloom.project.discardDraft" ||
+            name === "riloom.job.cancel",
           idempotentHint: true,
           openWorldHint: false,
         },

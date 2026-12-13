@@ -5,18 +5,27 @@ import { spawn } from "node:child_process";
 import { PNG } from "pngjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { paintCommand } from "../apps/cli/dist/paint.js";
 import {
   startService,
   type RunningService,
 } from "../apps/service/dist/index.js";
 import {
   artworkImportRequest,
+  paintPrepareRequest,
+  paintReceiveRequest,
+  readArtifact,
+  registerPaintReturn,
   RiloomClient,
 } from "../packages/sdk/dist/index.js";
+import { randomUUID } from "node:crypto";
 import { colorPsd, profile, colorPng } from "./color-fixtures.js";
 import type {
   Receipt,
+  BlobRef,
+  PaintJob,
   Candidate,
+  CommandRequest,
   Asset,
   Draft,
   DrawItem,
@@ -26,6 +35,7 @@ import type {
 import {
   temporaryDirectory,
   removeDirectory,
+  parameter,
   request,
   success,
 } from "./helpers.js";
@@ -52,7 +62,7 @@ afterEach(async () => {
   }
 });
 
-async function setup() {
+async function openWorkspace() {
   directory = temporaryDirectory();
   const workspace = path.join(directory, "workspace");
   service = await startService({
@@ -74,6 +84,15 @@ async function setup() {
     ),
   );
   const projectId = created.result.projectId as string;
+  const state = success(
+    await client.execute(request("riloom.project.get", {}, { projectId })),
+  ).result.project as ProjectState;
+  return { directory, workspace, client, projectId, state };
+}
+
+async function setup() {
+  const project = await openWorkspace();
+  const { workspace, directory, projectId } = project;
   transport = new StdioClientTransport({
     command: process.execPath,
     args: [
@@ -86,44 +105,20 @@ async function setup() {
   });
   const mcp = new Client({ name: "asset-protocol", version: "1.0.0" });
   await mcp.connect(transport);
-  const state = success(
-    await client.execute(request("riloom.project.get", {}, { projectId })),
-  ).result.project as ProjectState;
+  const entry = cliEntry(directory, projectId);
   async function cliImport(filename: string, clip = false): Promise<Receipt> {
-    const child = spawn(
-      process.execPath,
-      [
-        path.resolve("apps/cli/dist/index.js"),
+    return success(
+      await entry([
         "asset",
         "import",
-        "--workspace",
-        workspace,
-        "--project",
-        projectId,
         "--source",
         filename,
         ...(clip ? ["--gamut-policy", "clip-srgb"] : []),
-        "--json",
-      ],
-      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+      ]),
     );
-    let stdout = "",
-      stderr = "";
-    child.stdout.on("data", (value) => {
-      stdout += value;
-    });
-    child.stderr.on("data", (value) => {
-      stderr += value;
-    });
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
-    expect(exitCode, stderr + stdout).toBe(0);
-    return success(JSON.parse(stdout) as Receipt);
   }
 
-  return { directory, client, projectId, mcp, state, cliImport };
+  return { ...project, mcp, cliImport };
 }
 async function browserCommands(client: RiloomClient) {
   const launch = new URL(await client.browserLink());
@@ -146,6 +141,350 @@ async function browserCommands(client: RiloomClient) {
       body: JSON.stringify(command),
     });
 }
+
+function cliEntry(directory: string, projectId: string) {
+  return async (args: string[], code = 0) => {
+    const child = spawn(
+      process.execPath,
+      [
+        path.resolve("apps/cli/dist/index.js"),
+        ...args,
+        "--project",
+        projectId,
+        "--workspace",
+        path.join(directory, "workspace"),
+        "--json",
+      ],
+      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "",
+      stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const exit = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    expect(exit, stderr + stdout).toBe(code);
+    return JSON.parse(stdout) as Receipt;
+  };
+}
+
+it("limits paint discard to paint drafts and replays CLI preparation with its original source", async () => {
+  const { client, directory, projectId, state } = await openWorkspace();
+  const entry = cliEntry(directory, projectId);
+  const scope = {
+    projectId,
+    expectedStorageGeneration: state.storageGeneration,
+  };
+  const call = async (
+    name: string,
+    args: Record<string, unknown>,
+    extra: Partial<CommandRequest> = {},
+  ) =>
+    success(
+      await client.execute(
+        request("riloom.project." + name, args, { ...scope, ...extra }),
+      ),
+    ).result;
+  const input = path.join(directory, "selection.json");
+  const selection = {
+    editable: [
+      [
+        { x: 0, y: 0 },
+        { x: 1, y: 0 },
+        { x: 1, y: 1 },
+        { x: 0, y: 1 },
+      ],
+    ],
+    protected: [],
+  };
+  const imp = success(
+    await client.execute(
+      artworkImportRequest({
+        ...scope,
+        requestId: randomUUID(),
+        expectedDraftVersion: 0,
+        format: "png",
+        name: "画片",
+        source: colorPng([1, 2, 3, 255, 10, 20, 30, 1], []),
+      }),
+    ),
+  ).result;
+  const apply = async (
+    model: ProjectState,
+    draft: Draft,
+    candidate: Candidate,
+  ) =>
+    (
+      await call(
+        "apply",
+        { draftId: draft.draftId, candidateId: candidate.candidateId },
+        {
+          expectedRevision: model.revision,
+          expectedStateHash: model.stateHash,
+          expectedDraftVersion: draft.draftVersion,
+        },
+      )
+    ).project as ProjectState;
+  const project = await apply(
+    state,
+    imp.draft as Draft,
+    imp.candidate as Candidate,
+  );
+  const ordinary = (
+    await call(
+      "saveDraft",
+      {
+        draftId: randomUUID(),
+        editorId: "sdk",
+        baseRevision: project.revision,
+        baseStateHash: project.stateHash,
+        editGeneration: 1,
+        changes: [{ type: "addParameter", after: parameter() }],
+      },
+      { expectedDraftVersion: 0 },
+    )
+  ).draft as Draft;
+  const discard = (id: string) => [
+    "paint",
+    "discard",
+    "--draft",
+    id,
+    "--draft-version",
+    "1",
+  ];
+  expect((await entry(discard(ordinary.draftId), 2)).error?.code).toBe(
+    "INVALID_INPUT",
+  );
+  expect((await call("getDraft", { draftId: ordinary.draftId })).draft).toEqual(
+    ordinary,
+  );
+  const drawing = project.model.drawItems![0]!.id;
+  const id = randomUUID(),
+    failedId = randomUUID();
+  const cli = (requestId: string, drawItem = drawing) =>
+    paintCommand(client, "paint prepare", {
+      project: projectId,
+      input,
+      drawing: drawItem,
+      "request-id": requestId,
+    });
+  writeFileSync(input, JSON.stringify(selection));
+  const prepared = success(
+    await entry([
+      "paint",
+      "prepare",
+      "--drawing",
+      drawing,
+      "--input",
+      input,
+      "--request-id",
+      id,
+    ]),
+  );
+  const paint = prepared.result.draft as Draft;
+  expect(await cli(id)).toEqual(prepared);
+  const blocked = JSON.stringify({
+    ...selection,
+    protected: selection.editable,
+  });
+  writeFileSync(input, blocked);
+  const failed = await cli(failedId);
+  expect(failed.error?.code).toBe("INVALID_INPUT");
+  const candidate = (
+    await call(
+      "prepareDraft",
+      { draftId: ordinary.draftId },
+      { expectedDraftVersion: 1 },
+    )
+  ).candidate as Candidate;
+  const changed = await apply(project, ordinary, candidate);
+  expect(changed.revision).toBe(project.revision + 1);
+  expect(await cli(failedId)).toEqual(failed);
+  await expect(cli(id)).rejects.toMatchObject({ code: "REQUEST_ID_REUSED" });
+  writeFileSync(input, JSON.stringify(selection));
+  expect(await cli(id)).toEqual(prepared);
+  await expect(cli(id, "other")).rejects.toMatchObject({
+    code: "REQUEST_ID_REUSED",
+  });
+  const terminal = success(await entry(discard(paint.draftId)));
+  expect(terminal.result.draft).toMatchObject({
+    draftStatus: "discarded",
+    draftVersion: 2,
+  });
+  expect(await cli(id)).toEqual(prepared);
+  expect((await call("getDraft", { draftId: paint.draftId })).draft).toEqual(
+    terminal.result.draft,
+  );
+}, 60000);
+
+it("hands a paint draft from the SDK to CLI export, MCP return and HTTP application, then waits for the local provider", async () => {
+  const { client, directory, projectId, mcp, state } = await setup();
+  const browser = await browserCommands(client);
+  const entry = cliEntry(directory, projectId);
+  const raw = Buffer.from([17, 20, 31, 1, 70, 80, 90, 0]);
+  const png = (pixels: Buffer) =>
+    PNG.sync.write(
+      Object.assign(new PNG(), { width: 2, height: 1, data: pixels, gamma: 0 }),
+    );
+  const scope = {
+    projectId,
+    expectedStorageGeneration: state.storageGeneration,
+  };
+  const imp = success(
+    await client.execute(
+      artworkImportRequest({
+        ...scope,
+        requestId: randomUUID(),
+        expectedDraftVersion: 0,
+        source: png(raw),
+        name: "线条",
+        format: "png",
+      }),
+    ),
+  );
+  const apply = (s: ProjectState, draft: Draft, candidate: Candidate) =>
+    request(
+      "riloom.project.apply",
+      { draftId: draft.draftId, candidateId: candidate.candidateId },
+      {
+        ...scope,
+        expectedRevision: s.revision,
+        expectedStateHash: s.stateHash,
+        expectedDraftVersion: draft.draftVersion,
+      },
+    );
+  const model = success(
+    await client.execute(
+      apply(
+        state,
+        imp.result.draft as Draft,
+        imp.result.candidate as Candidate,
+      ),
+    ),
+  ).result.project as ProjectState;
+  const prepare = (s: ProjectState) =>
+    paintPrepareRequest({
+      ...scope,
+      requestId: randomUUID(),
+      editorId: "sdk",
+      sourceRevision: s.revision,
+      sourceStateHash: s.stateHash,
+      drawItemId: s.model.drawItems![0]!.id,
+      selection: {
+        editable: [
+          [
+            { x: 0, y: 0 },
+            { x: 1, y: 0 },
+            { x: 1, y: 1 },
+            { x: 0, y: 1 },
+          ],
+        ],
+        protected: [],
+      },
+    });
+  const prep = success(await client.execute(prepare(model)));
+  const draft = prep.result.draft as Draft;
+  const external = path.join(directory, "edit.png");
+  const download = [
+    "paint",
+    "export",
+    "--draft",
+    draft.draftId,
+    "--output",
+    external,
+  ];
+  await entry(download);
+  expect(readFileSync(external)).toEqual(
+    await readArtifact(client, projectId, draft.paintPreparation!.editImageRef),
+  );
+  const red = png(Buffer.from([255, 0, 0, 255, 255, 0, 0, 255]));
+  writeFileSync(external, red);
+  await entry(download, 2);
+  const { tools } = await mcp.listTools();
+  expect(tools.map((t) => t.name)).toEqual(
+    expect.arrayContaining([
+      "riloom.authoring.paint.prepare",
+      "riloom.authoring.paint.receive",
+      "riloom.authoring.paint.run",
+      "riloom.job.cancel",
+    ]),
+  );
+  const registered = success(
+    await registerPaintReturn(client, {
+      ...scope,
+      requestId: randomUUID(),
+      draftId: draft.draftId,
+      expectedDraftVersion: 1,
+      source: readFileSync(external),
+    }),
+  );
+  const { command, ...input } = paintReceiveRequest({
+    ...scope,
+    requestId: randomUUID(),
+    draftId: draft.draftId,
+    expectedDraftVersion: 1,
+    returnAssetRef: registered.result.returnAssetRef as BlobRef,
+  });
+  const result = await mcp.callTool({ name: command, arguments: input });
+  expect(result.isError).toBe(false);
+  const returned = success(result.structuredContent as unknown as Receipt);
+  const sent = await browser(
+    apply(
+      model,
+      returned.result.draft as Draft,
+      returned.result.candidate as Candidate,
+    ),
+  );
+  expect(sent.ok).toBe(true);
+  const updated = success((await sent.json()) as Receipt).result
+    .project as ProjectState;
+  const working = updated.model.assets!.at(-1)!;
+  expect(await readArtifact(client, projectId, working.pixels)).toEqual(
+    Buffer.from([255, 0, 0, 255, 70, 80, 90, 0]),
+  );
+  const again = success(await client.execute(prepare(updated))).result
+    .draft as Draft;
+  const provider = [
+    "paint",
+    "run",
+    "--draft",
+    again.draftId,
+    "--draft-version",
+    "1",
+    "--color",
+    "3571c5ff",
+    "--max-pixels",
+    "2",
+    "--timeout-ms",
+    "15000",
+  ];
+  await entry(provider, 2);
+  const done = (await entry([
+    ...provider,
+    "--allow-edit-image",
+    "--wait",
+  ])) as unknown as { status: string; job: PaintJob; receipt: Receipt };
+  expect(done.receipt.status).toBe("accepted");
+  expect(done.status).toBe("succeeded");
+  expect(done.job.result).toMatchObject({
+    changedPixels: 1,
+    outsideChanges: 1,
+  });
+  const next = await entry([
+    "paint",
+    "receive",
+    "--source",
+    external,
+    "--draft",
+    again.draftId,
+    "--draft-version",
+    "2",
+  ]);
+  expect(next.result.draftVersion).toBe(3);
+  expect(readFileSync(external)).toEqual(red);
+}, 60000);
 
 it("shares large PNG imports across real MCP, HTTP, CLI and SDK entry points", async () => {
   const { directory, client, projectId, mcp, state, cliImport } = await setup();
