@@ -44,6 +44,7 @@ import {
   hashValue,
   sameHash,
   validatePaintCandidate,
+  verifyGeometryChanges,
   type CreateProjectInput,
   type HistoryGroup,
   type ProjectPersistence,
@@ -636,9 +637,10 @@ function validateStoredProject(
       if (!model || !sameHash(hashValue(model), stateHash))
         throw new RiloomError("DATA_CORRUPT", "编辑来源与工程历史不一致");
       const calculated = changes.length
-        ? applyChanges(model, changes).inverse
-        : [];
-      if (canonicalJson(calculated) !== canonicalJson(inverse))
+        ? applyChanges(model, changes)
+        : { model, inverse: [] };
+      verifyGeometryChanges(model, changes, calculated.model);
+      if (canonicalJson(calculated.inverse) !== canonicalJson(inverse))
         throw new RiloomError("DATA_CORRUPT", "编辑逆操作不一致");
     };
     const drafts = tx.drafts();

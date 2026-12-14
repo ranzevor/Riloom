@@ -6,6 +6,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   artworkImportRequest,
+  geometryPrepareRequest,
+  poseRequest,
   RiloomClient,
   waitForPaintJob,
 } from "@riloom/sdk";
@@ -157,7 +159,47 @@ async function main(): Promise<void> {
       request = JSON.parse(
         readFileSync(values.input, "utf8"),
       ) as CommandRequest;
-    else if (positionals[0] === "asset" && positionals[1] === "import") {
+    else if (positionals[0] === "geometry") {
+      const action = positionals[1];
+      if (
+        positionals.length !== 2 ||
+        !values.project ||
+        (action !== "prepare" && action !== "pose") ||
+        (action === "prepare" && !values.input)
+      )
+        throw new RiloomError(
+          "INVALID_INPUT",
+          "请选择 geometry prepare 或 pose，指定 --project，并用 --input 提供 JSON 输入",
+        );
+      let data: Record<string, unknown> = {};
+      if (values.input) {
+        try {
+          if (!lstatSync(values.input).isFile()) throw new Error();
+          const content: unknown = JSON.parse(
+            readFileSync(values.input, "utf8"),
+          );
+          if (!content || typeof content !== "object" || Array.isArray(content))
+            throw new Error();
+          data = content as Record<string, unknown>;
+        } catch {
+          throw new RiloomError(
+            "INVALID_INPUT",
+            "几何输入需要包含 JSON 对象的常规文件",
+          );
+        }
+      }
+      const input = {
+        ...data,
+        projectId: values.project,
+        requestId: values["request-id"] ?? randomUUID(),
+      };
+      request =
+        action === "prepare"
+          ? geometryPrepareRequest(
+              input as Parameters<typeof geometryPrepareRequest>[0],
+            )
+          : poseRequest(input);
+    } else if (positionals[0] === "asset" && positionals[1] === "import") {
       if (!values.source || !values.project)
         throw new RiloomError(
           "INVALID_INPUT",
@@ -287,7 +329,7 @@ async function main(): Promise<void> {
       if (!command)
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 studio、mcp、project create/list/get、asset import、paint、job、backup、call 或 stop",
+          "请选择 studio、mcp、project create/list/get、asset import、geometry、paint、job、backup、call 或 stop",
         );
       request = {
         requestId: randomUUID(),

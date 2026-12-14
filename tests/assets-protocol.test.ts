@@ -12,6 +12,8 @@ import {
 } from "../apps/service/dist/index.js";
 import {
   artworkImportRequest,
+  geometryPrepareRequest,
+  poseRequest,
   paintPrepareRequest,
   paintReceiveRequest,
   readArtifact,
@@ -712,3 +714,122 @@ it("shares ICC diagnostics, clipping and draft verification across clients", asy
     working: { mode: "convert", changedPixels: 1, gamutPolicy: "reject" },
   });
 }, 60000);
+
+it("shares one versioned geometry candidate and world pose across CLI, MCP, SDK and Studio's HTTP transport", async () => {
+  const { client, mcp, projectId, state, directory } = await setup();
+  const cli = cliEntry(directory, projectId);
+  const commands = await browserCommands(client);
+  const scope = {
+    projectId,
+    expectedStorageGeneration: state.storageGeneration,
+  };
+  const imported = success(
+    await client.execute(
+      artworkImportRequest({
+        ...scope,
+        requestId: randomUUID(),
+        expectedDraftVersion: 0,
+        format: "png",
+        name: "双翼",
+        source: colorPng([255, 0, 0, 1, 0, 0, 255, 255], []),
+      }),
+    ),
+  ).result;
+  const draft = imported.draft as Draft;
+  const drawing = imported.drawing as DrawItem;
+  const args = {
+    expectedStorageGeneration: state.storageGeneration,
+    draftId: draft.draftId,
+    editorId: draft.editorId,
+    expectedDraftVersion: draft.draftVersion,
+    baseRevision: state.revision,
+    baseStateHash: state.stateHash,
+    edits: [
+      {
+        op: "grid" as const,
+        drawItemId: drawing.id,
+        meshId: "wings",
+        columns: 3,
+        rows: 2,
+      },
+    ],
+  };
+  const input = path.join(directory, "grid.json");
+  writeFileSync(input, JSON.stringify(args));
+  const requestId = randomUUID();
+  const cliReceipt = success(
+    await cli([
+      "geometry",
+      "prepare",
+      "--input",
+      input,
+      "--request-id",
+      requestId,
+    ]),
+  );
+  const replay = geometryPrepareRequest({ ...args, requestId, projectId });
+  expect(success(await client.execute(replay))).toEqual(cliReceipt);
+  const { command, ...body } = replay;
+  const tools = await mcp.listTools();
+  expect(tools.tools.map((t) => t.name)).toEqual(
+    expect.arrayContaining([command, "riloom.evaluate.pose"]),
+  );
+  expect(
+    (await mcp.callTool({ name: command, arguments: body })).structuredContent,
+  ).toEqual(cliReceipt);
+  const version = (cliReceipt.result.draft as Draft).draftVersion;
+  const preview = poseRequest({
+    projectId,
+    requestId: randomUUID(),
+    draftId: draft.draftId,
+    draftVersion: version,
+  });
+  const { command: query, ...params } = preview;
+  const pose = success(await client.execute(preview)).result.geometry;
+  expect(pose).toMatchObject({
+    meshes: [
+      {
+        vertices: [
+          [drawing.x, drawing.y],
+          [drawing.x + 1, drawing.y],
+          [drawing.x + 2, drawing.y],
+          [drawing.x, drawing.y + 1],
+          [drawing.x + 1, drawing.y + 1],
+          [drawing.x + 2, drawing.y + 1],
+        ],
+      },
+    ],
+  });
+  const inspection = await mcp.callTool({ name: query, arguments: params });
+  expect(
+    (inspection.structuredContent as unknown as Receipt).result.geometry,
+  ).toEqual(pose);
+  expect(
+    success(await cli(["geometry", "pose"])).result.geometry,
+  ).toMatchObject({ meshes: [] });
+  const applied = await commands(
+    request(
+      "riloom.project.apply",
+      {
+        draftId: draft.draftId,
+        candidateId: (cliReceipt.result.candidate as Candidate).candidateId,
+      },
+      {
+        ...scope,
+        expectedDraftVersion: version,
+        expectedRevision: state.revision,
+        expectedStateHash: state.stateHash,
+      },
+    ),
+  );
+  expect(applied.ok).toBe(true);
+  expect(
+    success((await applied.json()) as Receipt).result.project,
+  ).toMatchObject({
+    revision: state.revision + 1,
+    model: { formatVersion: "1.6.0" },
+  });
+  expect(success(await cli(["geometry", "pose"])).result.geometry).toEqual(
+    pose,
+  );
+}, 30000);

@@ -1,3 +1,5 @@
+import { geometryDependencies } from "./geometry.js";
+export * from "./geometry.js";
 import {
   RiloomError,
   maxImagePixels,
@@ -236,6 +238,7 @@ export interface PaintSource {
   asset: Asset;
   frame: PaintFrame;
   ancestors: LayerGroup[];
+  geometry?: NonNullable<ReturnType<typeof geometryDependencies>>;
 }
 export function paintSource(
   model: ProjectModel,
@@ -262,12 +265,20 @@ export function paintSource(
     width: asset.width,
     height: asset.height,
   };
-  return { drawing, asset, frame, ancestors };
+  const geometry = geometryDependencies(model, drawItemId);
+  return {
+    drawing,
+    asset,
+    frame,
+    ancestors,
+    ...(geometry ? { geometry } : {}),
+  };
 }
 
 export function paintDependencies(source: PaintSource) {
   const { drawing, asset, frame, ancestors } = source;
   return {
+    ...(source.geometry ? { 网格和控制: source.geometry } : {}),
     源素材: [asset.id, asset.source, asset.psdLayer ?? null, asset.pixels],
     画框和原点: frame,
     工作像素和颜色配置: [
@@ -298,7 +309,12 @@ export function paintSourceChanges(
   if (!current.drawItems?.some((item) => item.id === drawItemId))
     return ["绘画已移除"];
   const next = paintDependencies(paintSource(current, drawItemId));
-  return (Object.keys(prev) as (keyof typeof prev)[]).filter(
-    (key) => canonicalJson(prev[key]) !== canonicalJson(next[key]),
+  return (Object.keys({ ...prev, ...next }) as (keyof typeof prev)[]).filter(
+    (key) =>
+      canonicalJson(prev[key] ?? null) !== canonicalJson(next[key] ?? null),
   );
 }
+
+export * from "./remesh.js";
+
+export { captureKey } from "./capture.js";

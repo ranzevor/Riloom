@@ -1,13 +1,20 @@
 import {
   applyChanges,
+  replayChanges,
   orderedDrawItems,
   canonicalJson,
   requiredFormat,
+  validateGeometry,
 } from "@riloom/core";
 import {
   RiloomError,
   assetImportVersion,
   type GamutRange,
+  type Mesh,
+  type Controller,
+  type GeometryEdit,
+  geometryFormat,
+  maxDraftChanges,
   type BackupInfo,
   type Asset,
   type DrawItem,
@@ -25,7 +32,15 @@ import {
   type RegisteredProject,
 } from "@riloom/contracts";
 
-import { paintSourceChanges } from "@riloom/authoring";
+import { paintSourceChanges, prepareGeometry } from "@riloom/authoring";
+import { evaluatePose } from "@riloom/evaluation";
+import {
+  drawingFormat,
+  isGeometry,
+  rebaseGeometry,
+  sameGeometry,
+  type GeometryStep,
+} from "./geometry-history.js";
 import { PaintSession } from "./paint-session.js";
 
 export interface EditorState {
@@ -48,6 +63,8 @@ export interface EditorState {
   assets: Asset[];
   groups: LayerGroup[];
   drawItems: DrawItem[];
+  meshes: Mesh[];
+  controllers: Controller[];
   selectedDrawing: string | null;
   selected: string | null;
   generation: number;
@@ -105,6 +122,8 @@ export class Editor {
     assets: [],
     groups: [],
     drawItems: [],
+    meshes: [],
+    controllers: [],
     selectedDrawing: null,
     selected: null,
     generation: 0,
@@ -317,6 +336,7 @@ export class Editor {
         this.storage.setItem("riloom.draft." + projectId, this.draftId);
         this.publish({
           project,
+          ...this.resumeGeometry(viewModel, draft?.changes ?? []),
           formatVersion: viewModel.formatVersion,
           parameters: structuredClone(parameters),
           assets: structuredClone(viewModel.assets ?? []),
@@ -376,35 +396,64 @@ export class Editor {
     drawItems = this.state.drawItems,
     groups = this.state.groups,
   ) {
-    if (this.importPending || this.rebasing) return false;
-    if (
-      this.state.loading ||
-      this.state.recovering ||
-      this.state.applying ||
-      this.state.rechecking ||
-      !this.state.project
-    )
-      return false;
+    if (!this.canEdit()) return false;
+    if (this.state.meshes.length || this.state.controllers.length) {
+      try {
+        const model = {
+          ...this.viewModel(),
+          parameters,
+          drawItems,
+          assets,
+          groups,
+        };
+        validateGeometry(model);
+        evaluatePose(model);
+      } catch (error) {
+        this.showError(error);
+        return false;
+      }
+    }
+    this.scheduleEdit({ parameters, assets, groups, drawItems });
+    return true;
+  }
+  private canEdit() {
+    return (
+      !!this.state.project &&
+      !this.importPending &&
+      !this.rebasing &&
+      !this.state.loading &&
+      !this.state.recovering &&
+      !this.state.applying &&
+      !this.state.rechecking
+    );
+  }
+  private scheduleEdit(patch: Partial<EditorState>) {
     this.publish({
-      parameters,
-      assets,
-      groups,
-      drawItems,
+      ...patch,
       generation: this.state.generation + 1,
       error: null,
     });
     clearTimeout(this.timer);
     this.timer = setTimeout(() => void this.save(), 650);
-    return true;
   }
   changes(): Change[] {
     if (!this.base) return [];
+    const anchor = this.geometry?.model ?? this.base;
+    return [
+      ...(this.geometry?.changes ?? []),
+      ...this.fieldChanges(anchor, this.state.formatVersion),
+    ];
+  }
+  private fieldChanges(
+    base: ProjectModel,
+    format: ProjectModel["formatVersion"],
+  ): Change[] {
     const result: Change[] = [],
       current = new Map(
         this.state.parameters.map((parameter) => [parameter.id, parameter]),
       );
     const positions = new Map(
-      this.base.parameters.map((parameter, index) => [parameter.id, index]),
+      base.parameters.map((parameter, index) => [parameter.id, index]),
     );
     const retained = new Set<string>();
     let lastPosition = -1;
@@ -415,7 +464,7 @@ export class Editor {
         lastPosition = index;
       }
     }
-    for (const before of this.base.parameters) {
+    for (const before of base.parameters) {
       const after = current.get(before.id);
       if (!after || !retained.has(before.id))
         result.push({ type: "removeParameter", before });
@@ -434,11 +483,9 @@ export class Editor {
       });
       length++;
     }
-    const beforeAssets = this.base.assets ?? [],
-      beforeDrawings = this.base.drawItems ?? [];
-    const oldGroups = new Map(
-      this.base.groups?.map((group) => [group.id, group]),
-    );
+    const beforeAssets = base.assets ?? [],
+      beforeDrawings = base.drawItems ?? [];
+    const oldGroups = new Map(base.groups?.map((group) => [group.id, group]));
     for (const after of this.state.groups) {
       const before = oldGroups.get(after.id);
       oldGroups.delete(after.id);
@@ -463,11 +510,134 @@ export class Editor {
         result.push({ type: "removeAsset", before });
     for (const before of oldGroups.values())
       result.push({ type: "removeGroup", before });
-    const before = this.base.formatVersion,
-      after = this.state.formatVersion;
+    const before = base.formatVersion,
+      after = format;
     if (before < after) result.unshift({ type: "setFormat", before, after });
     if (before > after) result.push({ type: "setFormat", before, after });
     return result;
+  }
+
+  private geometry: GeometryStep | null = null;
+  private earlier: (Change[] | null)[] = [];
+  private later: (Change[] | null)[] = [];
+  get canUndoGeometry() {
+    return this.earlier.length > 0;
+  }
+  get canRedoGeometry() {
+    return this.later.length > 0;
+  }
+  private resumeGeometry(model: ProjectModel, changes: Change[]) {
+    this.geometry = changes.some(isGeometry) ? { model, changes } : null;
+    this.earlier = this.geometry ? [null] : [];
+    let previousEnd = -1;
+    for (const [i, c] of changes.entries()) {
+      if (!isGeometry(c)) continue;
+      if (previousEnd >= 0 && c.gestureStart)
+        this.earlier.push(changes.slice(0, previousEnd + 1));
+      previousEnd = i;
+    }
+    this.later = [];
+    return { meshes: model.meshes ?? [], controllers: model.controllers ?? [] };
+  }
+  get hasNewRevision() {
+    return this.state.project?.revision !== this.baseRevision;
+  }
+  get originalModel() {
+    return this.base;
+  }
+  viewModel(): ProjectModel {
+    if (!this.base) throw new RiloomError("NOT_FOUND", "请打开工程");
+    const {
+      parameters,
+      assets,
+      drawItems,
+      groups,
+      meshes,
+      controllers,
+      formatVersion,
+    } = this.state;
+    const { projectId, name, canvas } = this.base;
+    return {
+      projectId,
+      name,
+      canvas,
+      parameters,
+      formatVersion,
+      ...(formatVersion >= "1.1.0" ? { assets, drawItems } : {}),
+      ...(formatVersion >= "1.2.0" ? { groups } : {}),
+      ...(formatVersion >= geometryFormat ? { meshes, controllers } : {}),
+    };
+  }
+  geometryDetails: unknown;
+  editGeometry(edits: GeometryEdit | GeometryEdit[]) {
+    this.geometryDetails = undefined;
+    if (!this.base) return false;
+    try {
+      const { model, changes } = prepareGeometry(
+        this.viewModel(),
+        Array.isArray(edits) ? edits : [edits],
+      );
+      const step = sameGeometry(model, this.base)
+        ? null
+        : { model, changes: [...this.changes(), ...changes] };
+      return this.useGeometry(step, this.earlier);
+    } catch (error) {
+      if (error instanceof RiloomError) this.geometryDetails = error.details;
+      this.showError(error);
+      return false;
+    }
+  }
+  navigateGeometry(direction: "undo" | "redo") {
+    const stack = direction === "undo" ? this.earlier : this.later;
+    if (!stack.length || !this.base) return;
+    try {
+      const changes = stack.at(-1);
+      const step = changes
+        ? { changes, model: replayChanges(this.base, changes).model }
+        : null;
+      this.useGeometry(
+        step,
+        direction === "undo" ? this.later : this.earlier,
+        stack,
+      );
+    } catch (error) {
+      this.showError(error);
+    }
+  }
+  private useGeometry(
+    step: GeometryStep | null,
+    undo: (Change[] | null)[],
+    from?: (Change[] | null)[],
+  ) {
+    if (!this.base || !this.canEdit()) return false;
+    const anchor = step?.model ?? this.base;
+    const formatVersion = drawingFormat(
+      anchor,
+      this.fieldChanges(anchor, anchor.formatVersion),
+    );
+    const changes = [
+      ...(step?.changes ?? []),
+      ...this.fieldChanges(anchor, formatVersion),
+    ];
+    if (changes.length > maxDraftChanges)
+      throw new RiloomError(
+        "RESOURCE_LIMIT",
+        "草稿修改已达上限，请先应用或撤回部分操作",
+      );
+    const model = changes.length
+      ? applyChanges(this.base, changes).model
+      : this.base;
+    evaluatePose(model);
+    if (from) from.pop();
+    else this.later = [];
+    undo.push(this.geometry?.changes ?? null);
+    this.geometry = step;
+    this.scheduleEdit({
+      formatVersion,
+      meshes: model.meshes ?? [],
+      controllers: model.controllers ?? [],
+    });
+    return true;
   }
   selectDrawing(id: string) {
     this.publish({ selectedDrawing: id, selected: null });
@@ -507,6 +677,13 @@ export class Editor {
       );
   }
   removeDrawing(id: string) {
+    const mesh = this.state.meshes.find((m) => m.drawItemId === id);
+    if (mesh) {
+      this.showError(
+        new RiloomError("INVALID_INPUT", "请先移除绘画关联的网格 " + mesh.id),
+      );
+      return;
+    }
     if (
       this.edited(
         this.state.parameters,
@@ -648,6 +825,8 @@ export class Editor {
       this.pendingImport = null;
       this.publish({
         formatVersion: model.formatVersion,
+        meshes: model.meshes ?? [],
+        controllers: model.controllers ?? [],
         parameters: model.parameters,
         assets: model.assets ?? [],
         groups: model.groups ?? [],
@@ -679,12 +858,7 @@ export class Editor {
     if (!this.base || !this.changes().length) return false;
     if (!this.base.drawItems?.some((d) => d.id === id))
       return this.state.drawItems.some((d) => d.id === id);
-    const local = {
-      ...this.base,
-      drawItems: this.state.drawItems,
-      assets: this.state.assets,
-      groups: this.state.groups,
-    };
+    const local = this.viewModel();
     return paintSourceChanges(this.base, local, id).length > 0;
   }
   acceptPaint(project: ProjectState, id: string) {
@@ -884,6 +1058,7 @@ export class Editor {
       );
     this.publish({
       project,
+      ...this.resumeGeometry(project.model, []),
       formatVersion: project.model.formatVersion,
       parameters: structuredClone(project.model.parameters),
       assets: structuredClone(project.model.assets ?? []),
@@ -972,6 +1147,22 @@ export class Editor {
           projectId: this.state.project.model.projectId,
         })
       ).result.project as ProjectState;
+      if (changes.some(isGeometry)) {
+        const step = rebaseGeometry(this.base, project.model, changes);
+        const { model } = step;
+        this.acceptProject(project, false);
+        this.publish({
+          ...this.resumeGeometry(model, step.changes),
+          formatVersion: model.formatVersion,
+          parameters: model.parameters,
+          assets: model.assets ?? [],
+          groups: model.groups ?? [],
+          drawItems: model.drawItems ?? [],
+          generation: 1,
+        });
+        await this.save();
+        return;
+      }
       const parameters = structuredClone(project.model.parameters);
       for (const change of changes) {
         if (change.type === "addParameter") {
@@ -1006,6 +1197,7 @@ export class Editor {
       let targetFormat = latest.formatVersion;
       for (const change of changes) {
         if (
+          isGeometry(change) ||
           change.type === "addParameter" ||
           change.type === "removeParameter" ||
           change.type === "updateParameter"
@@ -1121,6 +1313,7 @@ export class Editor {
       const rebased = pending.length
         ? applyChanges(latest, pending).model
         : latest;
+      validateGeometry(rebased);
       // Until the replacement has a successful receipt, reopening must still
       // recover the previous saved draft, including after an interrupted save.
       this.acceptProject(project, false);
@@ -1293,7 +1486,10 @@ export class Editor {
     this.publish({
       error:
         error instanceof RiloomError
-          ? error.message
+          ? error.message +
+            (typeof error.details?.objectId === "string"
+              ? " · " + error.details.objectId
+              : "")
           : "连接中断，草稿输入已保留，请重试保存。",
     });
   }

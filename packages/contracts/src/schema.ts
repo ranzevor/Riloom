@@ -1,6 +1,16 @@
+import {
+  geometryCommands,
+  geometryChanges,
+  geometryFormat,
+  type GeometryChange,
+  type Mesh,
+  type Controller,
+} from "./geometry.js";
+export * from "./geometry.js";
 import type { FromSchema } from "json-schema-to-ts";
 import {
   id,
+  maxDraftChanges,
   hash,
   blobSchema,
   type BlobRef,
@@ -260,8 +270,9 @@ export const projectFormats = [
   "1.3.0",
   "1.4.0",
   "1.5.0",
+  geometryFormat,
 ] as const;
-export const changeSchema = {
+const objectChangeSchema = {
   oneOf: [
     addChange("addParameter", parameterSchema),
     removeChange("removeParameter", parameterSchema),
@@ -277,7 +288,10 @@ export const changeSchema = {
     updateChange("setFormat", { enum: projectFormats } as const),
   ],
 } as const;
-export type Change = FromSchema<typeof changeSchema>;
+export const changeSchema = {
+  oneOf: [...objectChangeSchema.oneOf, ...geometryChanges],
+} as const;
+export type Change = FromSchema<typeof objectChangeSchema> | GeometryChange;
 export type Canvas = { width: number; height: number };
 export interface ProjectModel {
   projectId: string;
@@ -288,6 +302,8 @@ export interface ProjectModel {
   assets?: Asset[];
   drawItems?: DrawItem[];
   groups?: LayerGroup[];
+  meshes?: Mesh[];
+  controllers?: Controller[];
 }
 export interface ProjectState {
   model: ProjectModel;
@@ -446,7 +462,7 @@ const listArguments = object(
   },
   [],
 );
-export const maxDraftChanges = 256;
+export { maxDraftChanges };
 const changes = {
   type: "array",
   minItems: 0,
@@ -455,6 +471,7 @@ const changes = {
 };
 export const commands = {
   ...paintCommands,
+  ...geometryCommands,
   "riloom.asset.import": {
     scope: "project",
     kind: "prepare",
@@ -684,6 +701,7 @@ export const requestSchema = (command: CommandName) => {
       "riloom.project.discardDraft",
       "riloom.project.prepareDraft",
       "riloom.project.apply",
+      "riloom.authoring.geometry.prepare",
       "riloom.authoring.paint.register",
       "riloom.authoring.paint.receive",
       "riloom.authoring.paint.run",

@@ -9,7 +9,10 @@ import {
   dispatchPaintJob,
   prepareArtwork,
 } from "../packages/application/dist/index.js";
-import { rasterizeSelection } from "../packages/authoring/dist/index.js";
+import {
+  rasterizeSelection,
+  prepareGeometry,
+} from "../packages/authoring/dist/index.js";
 import { checkStoredJobs } from "../packages/storage/dist/paint.js";
 import {
   type Asset,
@@ -521,6 +524,73 @@ describe("T02 full-frame work and protection", () => {
     );
     expect(t.test.execute(input)).toEqual(received);
     expect(t.state().revision).toBe(before.revision);
+  });
+  it("tracks geometry dependencies in paint conflicts without changing the mesh, shared drawing or protected texels", () => {
+    const t = setup();
+    const stale = t.prepare(),
+      returnRef = t.register(stale);
+    const add = prepareGeometry(t.state().model, [
+      {
+        op: "grid",
+        drawItemId: t.item.id,
+        meshId: "wing",
+        columns: 2,
+        rows: 2,
+      },
+      {
+        op: "replaceController",
+        controller: {
+          id: "arm",
+          name: "翼根",
+          algorithm: "riloom.deformation/1",
+          kernel: "riloom.binary64/1",
+          mode: "rotate",
+          binding: [1, 0, 0, 1, 0, 0],
+          angle: 45,
+          pivot: [0, 0],
+          translation: [0, 0],
+          keyforms: [],
+        },
+      },
+      { op: "reparent", id: "wing", parent: "arm" },
+    ]);
+    t.test.apply(t.projectId, add.changes);
+    expect(t.test.execute(t.receive(stale, returnRef))).toMatchObject({
+      error: {
+        code: "REVISION_CONFLICT",
+        details: { sourceChanges: ["网格和控制"] },
+      },
+    });
+    const bound = t.prepare(),
+      next = t.register(bound);
+    const before = t.state().model.controllers![0]!;
+    if (before.mode !== "rotate") throw new Error();
+    t.test.apply(t.projectId, [
+      { type: "replaceController", before, after: { ...before, angle: 135 } },
+    ]);
+    expect(t.get(bound).sourceChanges).toEqual(["网格和控制"]);
+    expect(t.test.execute(t.receive(bound, next)).error?.code).toBe(
+      "REVISION_CONFLICT",
+    );
+    const ready = t.prepare(),
+      original = t.state().model;
+    const revised = success(
+      t.test.execute(t.receive(ready, t.register(ready))),
+    ).result;
+    t.apply(revised);
+    const model = t.state().model;
+    expect(model.formatVersion).toBe("1.6.0");
+    expect(model.meshes).toEqual(original.meshes);
+    expect(model.controllers).toEqual(original.controllers);
+    expect(model.drawItems![1]).toEqual(t.shared);
+    expect(t.read((revised.asset as Asset).pixels)).toEqual(expected);
+    expect(t.read(model.assets![0]!.pixels)).toEqual(raw);
+    t.history("undo");
+    expect(t.state().model).toEqual(original);
+    t.history("redo");
+    const backup = t.backup();
+    t.restore(backup);
+    expect(t.state().model).toEqual(model);
   });
   it("keeps both drafts across a conflict and reuses only an unchanged source", () => {
     const t = setup();

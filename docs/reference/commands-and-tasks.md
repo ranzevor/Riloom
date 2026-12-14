@@ -293,6 +293,58 @@ pnpm start -- paint apply --workspace ./.local/workspace --project <project-id> 
 
 SDK 的 paintPrepareRequest、paintReceiveRequest、paintRunRequest 构造请求，交给 RiloomClient.execute。registerPaintReturn 固定源字节并处理大文件分段，readArtifact 校验完整内容。waitForPaintJob 等待终态，中止等待只停止客户端轮询。停止工作需调用任务取消命令。MCP 工具与服务命令同名，共用[补画契约](../../packages/contracts/src/paint.ts)。
 
+<a id="geometry-commands"></a>
+
+### 几何准备与姿态预览
+
+命令版本为 `1.0.0`。[SDK](../../packages/sdk/src/geometry.ts) 提供 geometryPrepareRequest 和 poseRequest，MCP 使用同名命令及注册表中的输入 Schema。Studio 在本地预览后按[工程编辑入口](#project-editing-entry)保存完整前缀，几何准备命令则把保存和生成候选放在同一事务中。
+
+| 命令 | 输入和结果 |
+| --- | --- |
+| `riloom.authoring.geometry.prepare` | projectId、expectedStorageGeneration、expectedDraftVersion 放入请求封套。arguments 包含 draftId、editorId、baseRevision、baseStateHash、edits。首次准备使用版本 0。继续编辑时沿用相同来源、编辑者、草稿标识和当前草稿版本。成功返回 draft、candidate、preview，模型修订保持 |
+| `riloom.evaluate.pose` | arguments 可提供 pose，按参数 ID 指定预览值。缺省读取当前工程，同时指定 draftId 和 draftVersion 则读取固定版本的草稿。返回来源 revision、stateHash 和 geometry，内含算法身份、解析后的 pose、控制以及每个网格的世界顶点、UV、连接、透明度和层号 |
+
+edits 的操作按输入顺序执行，前一步的结果是下一步的来源。一个草稿最多容纳 256 项更改，已有编辑和格式升级计入上限。请求重投使用原 requestId，改变编辑内容后使用新标识。应用时将 candidateId 和 draftId 发给 `riloom.project.apply`，同时核对候选对应的工程修订、状态身份、存储世代和草稿版本。
+
+| op | 制作输入 |
+| --- | --- |
+| grid | drawItemId、meshId、columns、rows。行列按顶点数计算，各至少 2 |
+| contour | drawItemId、meshId、outline、spacing、pinBoundary。outline 按素材画框内的像素坐标沿一圈边界排列，spacing 为目标最长边的像素数，pinBoundary 指定是否固定生成的边界顶点 |
+| pin | meshId、vertices、fixed。用顶点序号列表固定或解除局部保护 |
+| replaceMesh、replaceController | mesh 或 controller 完整值，用于创建或修改。保留对象标识及绘画关系 |
+| moveHandle | id、target、从零开始的 index、world 二元组及 pose。target 选 vertices、nodes、translation 或 pivot。可用 keyIndex 写入选中键位，用 attachments 消除 Warp 反算歧义 |
+| setKeyform | id、target、keyform，传 null 移除这一属性的关键形。坐标、稀疏连接和支持域按[关键形算法](authoring-and-evaluation.md#deformation-algorithms)校验 |
+| captureKey | id、target、pose、keyId。在预览姿态插入键位。规则模式补齐新增坐标涉及的全部组合，稀疏模式使用 keyId 标识新点并拆分关联单纯形 |
+| reparent | id、parent，传 null 解除绑定。可附 preserve，提供 pose 和可选 attachments，要求受影响顶点保持所选姿态 |
+| remesh | meshId、sources、triangles、可选 preservationMode。每项来源为 vertex 序号或 triangle 序号与 weights 三元组。默认 exact，只有 sampled 接收且要求 sampling，包含 poses 及可选 steps、positionTolerance、uvTolerance |
+| remove | id。仍有子对象时先处理父控制关系 |
+
+CLI 使用 `geometry prepare --project <工程标识> --input <输入路径> --request-id <请求标识>`。JSON 输入包含上述 arguments 各字段和 expectedStorageGeneration、expectedDraftVersion。使用 `geometry pose --project <工程标识>` 查看当前世界顶点，或用 `--input` 指定包含 pose、draftId 和 draftVersion 的 JSON 对象。各命令均提供 `--workspace`，可加 `--json` 读取机器回执。下面的 SDK 示例从已经读到的 ProjectState 和选中绘画开始。
+
+~~~ts
+const { model, revision, stateHash, storageGeneration } = state;
+const request = geometryPrepareRequest({
+  requestId: crypto.randomUUID(),
+  projectId: model.projectId,
+  expectedStorageGeneration: storageGeneration,
+  expectedDraftVersion: 0,
+  draftId: crypto.randomUUID(),
+  editorId: "model-editor",
+  baseRevision: revision,
+  baseStateHash: stateHash,
+  edits: [{
+    op: "grid",
+    drawItemId: drawing.id,
+    meshId: crypto.randomUUID(),
+    columns: 3,
+    rows: 3,
+  }],
+});
+const prepared = await client.execute(request);
+~~~
+
+几何检查失败时事务不发布新草稿或候选，失败回执的 result.changes 为空。查看 error.details 中的对象、面片、祖先控制或最大误差。精确证明失败后可调整输入，或明确选定采样范围与容差后再准备。应用冲突保留已准备的草稿。重新取得工程状态，核对相关对象后在新基线上准备。
+
 ### 编辑操作族
 
 ChangeSet 包含 add/remove/update 对象、replaceMesh、setKeyform、setCurve、setPhysics、setVariantGroup 和 reparent 等有类型操作。每个操作给对象 ID、字段前提和完整新值；重布网把顶点、UV、索引及关键形映射作为一个不可拆的变更组。删除先计算引用闭包；需要级联时在候选差异中列清。逆操作保存原值和前提，应用后验证全部引用与层级不变量。

@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@riloom/contracts": "workspace:*",
+    "@riloom/evaluation": "workspace:*",
     "@riloom/core": "workspace:*"
   }
 }

@@ -1187,3 +1187,164 @@ describe("Studio editing", () => {
     );
   });
 });
+
+describe("geometry drafting in Studio", () => {
+  it("keeps PSD layer links, keys and the precise remesh prefix across save, reopen, undo and redo", async () => {
+    const { f, editor, projectId, base } = await openPaperBoat();
+    const sail = base.drawItems!.find((d) => d.name === "船帆")!;
+    editor.addParameter();
+    const axis = editor.getSnapshot().parameters[0]!.id;
+    expect(
+      editor.editGeometry({
+        op: "grid",
+        meshId: "net",
+        drawItemId: sail.id,
+        columns: 2,
+        rows: 2,
+      }),
+    ).toBe(true);
+    expect(editor.pendingPaintSource(sail.id)).toBe(true);
+    const grid = editor.viewModel();
+    editor.navigateGeometry("undo");
+    expect(editor.viewModel().meshes).toBeUndefined();
+    expect(editor.viewModel().formatVersion).toBe(base.formatVersion);
+    expect(editor.viewModel().parameters[0]!.id).toBe(axis);
+    editor.navigateGeometry("redo");
+    expect(editor.viewModel()).toEqual(grid);
+    expect(
+      editor.editGeometry({
+        op: "setKeyform",
+        id: "net",
+        target: "vertices",
+        keyform: {
+          id: "tail",
+          algorithm: "riloom.deformation/1",
+          target: "vertices",
+          mode: "grid-linear",
+          outside: "reject",
+          axes: [axis],
+          coordinates: [[-1, 1]],
+          values: [Array(8).fill(0), [0, 0, 2, 0, 0, 0, 0, 0]],
+        },
+      }),
+    ).toBe(true);
+    const setup = editor.viewModel();
+    editor.removeParameter(axis);
+    expect(editor.getSnapshot().error).toContain("参数");
+    expect(editor.viewModel()).toEqual(setup);
+    expect(
+      editor.editGeometry({
+        op: "remesh",
+        meshId: "net",
+        sources: [
+          { vertex: 0 },
+          { vertex: 1 },
+          { vertex: 2 },
+          { vertex: 3 },
+          { triangle: 0, weights: [0.25, 0.5, 0.25] },
+        ],
+        triangles: [
+          [0, 1, 4],
+          [1, 3, 4],
+          [3, 0, 4],
+          [0, 3, 2],
+        ],
+        preservationMode: "sampled",
+        sampling: { poses: [{ [axis]: -1 }, { [axis]: 1 }], steps: 4 },
+      }),
+    ).toBe(true);
+    const verified = editor.viewModel().meshes![0]!;
+    expect(verified.remesh?.errors).toHaveLength(5);
+    // This later edit must not move ahead of the sampling request.
+    editor.updateDrawing(sail.id, { x: sail.x + 31.75 });
+    await editor.save();
+    expect(editor.getSnapshot().error).toBeNull();
+    const edited = editor.viewModel();
+    expect(f.project(projectId).model).toEqual(base);
+    await editor.open(projectId);
+    expect(editor.viewModel()).toEqual(edited);
+    editor.navigateGeometry("undo");
+    expect(editor.viewModel().meshes![0]).toEqual(setup.meshes![0]);
+    expect(editor.viewModel().drawItems).toEqual(edited.drawItems);
+    editor.navigateGeometry("undo");
+    expect(editor.viewModel().meshes![0]!.keyforms).toEqual([]);
+    editor.navigateGeometry("redo");
+    editor.navigateGeometry("redo");
+    expect(editor.viewModel()).toEqual(edited);
+    await editor.apply();
+    expect(editor.getSnapshot().error).toBeNull();
+    expect(f.project(projectId).model).toEqual(edited);
+    await editor.navigate("undo");
+    expect(f.project(projectId).model).toEqual(base);
+    await editor.navigate("redo");
+    expect(f.project(projectId).model).toEqual(edited);
+    f.reopen();
+    expect(f.project(projectId).model).toEqual(edited);
+  });
+  it("replays additions over unrelated revisions, but keeps the previous draft when a control changes", async () => {
+    const { f, editor, projectId, base } = await openPaperBoat();
+    const drawing = base.drawItems![0]!;
+    const parent = {
+      id: "spine",
+      name: "躯干",
+      algorithm: "riloom.deformation/1",
+      kernel: "riloom.binary64/1",
+      binding: [1, 0, 0, 1, 0, 0],
+      mode: "rotate",
+      angle: 10,
+      translation: [0, 0],
+      pivot: [0, 0],
+      keyforms: [],
+    } satisfies import("../packages/contracts/dist/index.js").Rotate;
+    expect(
+      editor.editGeometry([
+        {
+          op: "grid",
+          meshId: "net",
+          drawItemId: drawing.id,
+          columns: 2,
+          rows: 2,
+        },
+        { op: "replaceController", controller: parent },
+        { op: "reparent", id: "net", parent: "spine" },
+      ]),
+    ).toBe(true);
+    await editor.save();
+    await editor.open(projectId);
+    editor.navigateGeometry("undo");
+    expect(editor.viewModel().meshes).toBeUndefined();
+    expect(editor.viewModel().controllers).toBeUndefined();
+    editor.navigateGeometry("redo");
+    expect(editor.viewModel().meshes?.[0]?.parent).toBe(parent.id);
+    f.apply(projectId, [{ type: "addParameter", after: parameter("wave") }]);
+    await editor.refreshCurrent();
+    await editor.rebase();
+    expect(editor.getSnapshot().error).toBeNull();
+    await editor.apply();
+    const applied = f.project(projectId);
+    expect(applied.model.parameters[0]!.id).toBe("wave");
+    const mesh = applied.model.meshes![0]!;
+    expect(
+      editor.editGeometry({
+        op: "replaceMesh",
+        mesh: { ...mesh, uv: mesh.uv.map(([u, v]) => [1 - u, v]) },
+      }),
+    ).toBe(true);
+    await editor.save();
+    const local = editor.viewModel();
+    f.apply(projectId, [
+      {
+        type: "replaceController",
+        before: parent,
+        after: { ...parent, angle: 45 },
+      },
+    ]);
+    await editor.refreshCurrent();
+    await editor.rebase();
+    expect(editor.getSnapshot().error).toContain("spine");
+    expect(editor.viewModel()).toEqual(local);
+    expect(f.project(projectId).model.meshes![0]).toEqual(mesh);
+    await editor.open(projectId);
+    expect(editor.viewModel()).toEqual(local);
+  });
+});

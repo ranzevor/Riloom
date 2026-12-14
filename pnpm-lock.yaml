@@ -330,6 +330,9 @@ importers:
       "@riloom/core":
         specifier: workspace:*
         version: link:../../packages/core
+      "@riloom/evaluation":
+        specifier: workspace:*
+        version: link:../../packages/evaluation
       "@riloom/renderer":
         specifier: workspace:*
         version: link:../../packages/renderer
@@ -361,6 +364,9 @@ importers:
       "@riloom/core":
         specifier: workspace:*
         version: link:../core
+      "@riloom/evaluation":
+        specifier: workspace:*
+        version: link:../evaluation
       "@riloom/image":
         specifier: workspace:*
         version: link:../image
@@ -373,6 +379,9 @@ importers:
       "@riloom/core":
         specifier: workspace:*
         version: link:../core
+      "@riloom/evaluation":
+        specifier: workspace:*
+        version: link:../evaluation
 
   packages/contracts:
     dependencies:
@@ -388,6 +397,15 @@ importers:
       "@riloom/contracts":
         specifier: workspace:*
         version: link:../contracts
+
+  packages/evaluation:
+    dependencies:
+      "@riloom/contracts":
+        specifier: workspace:*
+        version: link:../contracts
+      "@riloom/core":
+        specifier: workspace:*
+        version: link:../core
 
   packages/image:
     dependencies:
@@ -422,6 +440,9 @@ importers:
       "@riloom/core":
         specifier: workspace:*
         version: link:../core
+      "@riloom/evaluation":
+        specifier: workspace:*
+        version: link:../evaluation
 
   packages/sdk:
     dependencies:

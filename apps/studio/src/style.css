@@ -156,6 +156,9 @@ main {
 }
 .canvas-toolbar {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   justify-content: space-between;
   padding: 14px 20px;
   font-size: 12px;
@@ -475,6 +478,7 @@ label input {
   height: 100%;
   pointer-events: none;
 }
+.selection-overlay path,
 .selection-overlay rect {
   fill: none;
   stroke: #b5a8ff;
@@ -592,4 +596,10 @@ label input {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: #d0c7ff;
+}
+
+.geometry-trigger {
+  color: #d7ceff;
+  border-color: #574e78;
+  padding: 6px 10px;
 }

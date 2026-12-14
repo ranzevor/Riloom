@@ -8,18 +8,46 @@ import {
   assetSchema,
   drawItemSchema,
   groupSchema,
+  meshSchema,
+  controllerSchema,
+  geometryEditSchema,
+  keyformSchema,
 } from "./dist/schema.js";
 
 const ajv = new Ajv2020({
   allErrors: true,
+  inlineRefs: false,
   strict: false,
   strictNumbers: true,
   code: { source: true, esm: true },
 });
-ajv.addSchema(assetSchema, "asset");
-ajv.addSchema(drawItemSchema, "drawing");
-ajv.addSchema(groupSchema, "group");
+// Subschemas are shared by identity. Keep published command schemas self-contained
+// while compiling their repeated objects only once per standalone module.
+const references = new Map();
+function reference(value) {
+  if (references.has(value)) return { $ref: references.get(value) };
+  if (Array.isArray(value)) return value.map(reference);
+  if (value && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value).map(([key, field]) => [key, reference(field)]),
+    );
+  return value;
+}
+function register(schema, name) {
+  ajv.addSchema(reference(schema), name);
+  references.set(schema, name);
+}
+register(keyformSchema, "keyform");
+register(assetSchema, "asset");
+register(drawItemSchema, "drawing");
+register(groupSchema, "group");
+register(meshSchema, "mesh");
+register(controllerSchema, "controller");
+register(geometryEditSchema, "geometryEdit");
 const shapes = {
+  meshValidator: "mesh",
+  controllerValidator: "controller",
+  geometryEditValidator: "geometryEdit",
   assetValidator: "asset",
   drawingValidator: "drawing",
   groupValidator: "group",
@@ -28,7 +56,7 @@ const requests = {};
 const entries = [];
 for (const [index, command] of Object.keys(commands).entries()) {
   const name = "request" + index;
-  ajv.addSchema(requestSchema(command), name);
+  ajv.addSchema(reference(requestSchema(command)), name);
   requests[name] = name;
   entries.push(JSON.stringify(command) + ": " + name);
 }

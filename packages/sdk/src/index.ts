@@ -15,6 +15,7 @@ import {
 
 export type { GamutPolicy, GamutRange, WorkingImage } from "@riloom/contracts";
 export * from "./paint.js";
+export * from "./geometry.js";
 
 export function artworkImportRequest(input: {
   requestId: string;

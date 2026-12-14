@@ -68,7 +68,7 @@
 
 缺少 UV、越界索引或精确保留证明失败时，保留输入及具体冲突，应用操作为空。选择明确的采样范围与容差后重新生成候选，完整检查通过后提交。
 
-[T03 验收场景](../testing/strategy.md#t03)。
+[Studio 网格与重布网](../design/studio.md#geometry-workflow)和[几何准备命令](../reference/commands-and-tasks.md#geometry-commands)使用相同的候选与来源校验。见 [T03 验收场景](../testing/strategy.md#t03)。
 
 <a id="req-04"></a>
 
@@ -82,7 +82,7 @@
 
 层级环、悬空引用和未定义的必需组合给出具体关联对象。修正关系或选择明确的回退策略后重新准备。
 
-[T04 验收场景](../testing/strategy.md#t04)。
+[姿态求值](../reference/commands-and-tasks.md#geometry-commands)支持已应用修订和指定版本草稿。预览参数与持久编辑分离。见 [T04 验收场景](../testing/strategy.md#t04)。
 
 <a id="req-05"></a>
 
