@@ -12,7 +12,7 @@ import {
   type Receipt,
 } from "@riloom/contracts";
 import { applyChanges } from "@riloom/core";
-import { openingSources } from "@riloom/authoring";
+import { openingSources, replayAxes } from "@riloom/authoring";
 import type { Editor, Execute } from "./editor.js";
 
 export type OpeningDraft = Draft & { kind: "opening"; opening: OpeningRecord };
@@ -249,7 +249,10 @@ export class OpeningSession {
       diagnostic: undefined,
     });
   }
-  adjust(draftId: string, onReady: (recipe: OpeningRecipe) => void) {
+  adjust(
+    draftId: string,
+    onReady: (recipe: OpeningRecipe, axes: string[]) => void,
+  ) {
     return this.action(async () => {
       const result = await this.read("project.getDraft", { draftId });
       const draft = result.draft as Draft;
@@ -265,11 +268,14 @@ export class OpeningSession {
       const { recipe, backId } = draft.opening;
       const adjusted = { ...recipe, repair: { draftId, backId } };
       const { fabric, rear } = openingSources(this.current().model, adjusted);
-      onReady({
-        ...adjusted,
-        frontOrder: fabric.drawing.drawOrder,
-        backOrder: rear!.drawing.drawOrder,
-      });
+      onReady(
+        {
+          ...adjusted,
+          frontOrder: fabric.drawing.drawOrder,
+          backOrder: rear!.drawing.drawOrder,
+        },
+        replayAxes(draft.opening.check),
+      );
     });
   }
   prepare(recipe?: OpeningRecipe) {

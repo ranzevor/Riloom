@@ -15,6 +15,13 @@ type Grid = Extract<Keyform, { mode: "grid-linear" }>;
 type Params = ReadonlyMap<string, Parameter>;
 type Event = (t: number, jump?: boolean) => void;
 
+type Fraction = { n: bigint; d: bigint };
+const zero = { n: 0n, d: 1n },
+  one = { n: 1n, d: 1n };
+const compare = (a: Fraction, b: Fraction) => a.n * b.d - b.n * a.d;
+
+// Keep ratios exact through gap selection and the addition of the segment
+// origin. Rounding 2/3 and then adding 1 can split one physical crossing.
 // A linear path cuts each simplex in one interval. Use the same signed
 // barycentric weights as pose evaluation, including shared faces.
 export function sparseEvents(
@@ -22,7 +29,7 @@ export function sparseEvents(
   params: Params,
   a: Pose,
   b: Pose,
-  add: Event,
+  add: (t: Fraction, jump?: boolean) => void,
   budget: GeometryBudget,
 ) {
   const d = k.axes.length;
@@ -30,38 +37,44 @@ export function sparseEvents(
   const from = k.axes.map((id) => a[id]!),
     to = k.axes.map((id) => b[id]!);
   const points = new Map(k.points.map((p) => [p.id, p.at]));
-  const covered: [number, number][] = [];
+  const covered: [Fraction, Fraction][] = [];
   for (const cell of k.simplices) {
     budget.spend(2 * d ** 3, k.id, "opening-simplex");
     const ps = cell.keys.map((id) => points.get(id)!);
     const start = exactBarycentric(ps, from)!,
       end = exactBarycentric(ps, to)!;
-    let lo = 0,
-      hi = 1;
+    let lo = zero,
+      hi = one;
     for (let j = 0; j <= d; j++) {
       const u = start.weights[j]! * end.denominator,
         v = end.weights[j]! * start.denominator;
       if (u < 0n && v < 0n) {
-        lo = 2;
+        lo = { n: 2n, d: 1n };
         break;
       }
-      if (u < 0n) lo = Math.max(lo, ratio(-u, v - u));
-      if (v < 0n) hi = Math.min(hi, ratio(u, u - v));
+      if (u < 0n) {
+        const x = { n: -u, d: v - u };
+        if (compare(lo, x) < 0n) lo = x;
+      }
+      if (v < 0n) {
+        const x = { n: u, d: u - v };
+        if (compare(hi, x) > 0n) hi = x;
+      }
     }
-    if (lo <= hi) {
+    if (compare(lo, hi) <= 0n) {
       add(lo);
       add(hi);
       covered.push([lo, hi]);
     }
   }
   if (k.outside !== "nearest-key") return;
-  const gaps: [number, number][] = [];
-  let cursor = 0;
-  for (const [lo, hi] of covered.sort((x, y) => x[0] - y[0])) {
-    if (lo > cursor) gaps.push([cursor, lo]);
-    cursor = Math.max(cursor, hi);
+  const gaps: [Fraction, Fraction][] = [];
+  let cursor = zero;
+  for (const [lo, hi] of covered.sort((a, b) => Number(compare(a[0], b[0])))) {
+    if (compare(lo, cursor) > 0n) gaps.push([cursor, lo]);
+    if (compare(hi, cursor) > 0n) cursor = hi;
   }
-  if (cursor < 1) gaps.push([cursor, 1]);
+  if (compare(cursor, one) < 0n) gaps.push([cursor, one]);
   if (!gaps.length) return;
   for (const [s, e] of gaps) {
     add(s, true);
@@ -82,7 +95,7 @@ export function sparseEvents(
         0n,
       );
     const intercept = distance(from);
-    return { intercept, slope: distance(to) - intercept, start: 0 };
+    return { intercept, slope: distance(to) - intercept, start: zero };
   });
   lines.sort((a, b) =>
     a.slope > b.slope
@@ -101,21 +114,21 @@ export function sparseEvents(
     for (;;) {
       const last = hull.at(-1);
       if (!last) {
-        line.start = 0;
+        line.start = zero;
         break;
       }
       const num = line.intercept - last.intercept,
         den = last.slope - line.slope;
-      line.start = num <= 0n ? 0 : num > den ? 2 : ratio(num, den);
-      if (line.start > last.start) break;
+      line.start = num <= 0n ? zero : { n: num, d: den };
+      if (compare(line.start, last.start) > 0n) break;
       hull.pop();
     }
-    if (line.start <= 1) hull.push(line);
+    if (compare(line.start, one) <= 0n) hull.push(line);
   }
   let i = 0;
   for (const { start } of hull) {
-    while (gaps[i] && gaps[i]![1] < start) i++;
-    if (gaps[i] && start >= gaps[i]![0]) add(start, true);
+    while (gaps[i] && compare(gaps[i]![1], start) < 0n) i++;
+    if (gaps[i] && compare(start, gaps[i]![0]) >= 0n) add(start, true);
   }
 }
 

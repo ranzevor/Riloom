@@ -276,7 +276,19 @@ export function PoseTools({
   const marks = path?.landmarks ?? [];
   const patch = (next: NonNullable<OpeningRecipe["sampling"]>) =>
     change?.({ ...recipe, sampling: next });
-  if (!parameters.length) return <p>当前工程没有驱动参数，检查静止姿态。</p>;
+  function resetPath() {
+    const edited = { ...recipe };
+    delete edited.sampling;
+    change?.(edited);
+    onPose({});
+  }
+  if (!parameters.length)
+    return (
+      <>
+        <p>当前工程没有驱动参数，检查静止姿态。</p>
+        {change && path && <button onClick={resetPath}>清除失效轨迹</button>}
+      </>
+    );
   return (
     <>
       {parameters.map((p) => (
@@ -342,15 +354,7 @@ export function PoseTools({
               >
                 撤回姿态
               </button>
-              <button
-                onClick={() => {
-                  const edited = { ...recipe };
-                  delete edited.sampling;
-                  change(edited);
-                }}
-              >
-                自动范围
-              </button>
+              <button onClick={resetPath}>自动范围</button>
             </div>
             <div className="op-duo">
               <Field

@@ -324,6 +324,7 @@ export function paintSourceChanges(
 export * from "./remesh.js";
 export * from "./opening.js";
 export * from "./occlusion.js";
+export { inspectOpeningSurface } from "./opening-surface.js";
 
 // Construct just one side of the cut. Complementing it, rather than
 // rasterizing the opposite polygon separately, gives each center one owner.

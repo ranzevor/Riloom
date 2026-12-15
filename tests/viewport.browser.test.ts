@@ -2183,3 +2183,53 @@ it("makes an opening, locates dynamic occlusion, previews both sides, resumes af
   await color(112, 0, "模型画布");
   expect(errors).toEqual([]);
 }, 120000);
+
+it("retains the opening cut and protected texels when another editor removes the only path parameter", async () => {
+  const { page, client, projectId } = await setup();
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  const dialog = page.getByRole("dialog", { name: "衣口分层" });
+  const button = (name: string) =>
+    dialog.getByRole("button", { name, exact: true });
+  await openProject(page);
+  await importImage(page, "中层", image(0, 0, 255, 255));
+  await importImage(page, "袖口", image(255, 0, 0, 255));
+  await page.getByRole("button", { name: "应用草稿", exact: true }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  const extra = parameter("extra", "试穿");
+  await otherEdit(client, await read(), [
+    { type: "addParameter", after: extra },
+  ]);
+  await page.reload();
+  await page.getByRole("button", { name: "袖口", exact: true }).click();
+  await page.getByRole("button", { name: "衣口分层", exact: true }).click();
+  const position = dialog.getByLabel("直线位置");
+  await position.fill("20");
+  await position.press("Enter");
+  await button("保护前沿").click();
+  await dialog
+    .getByRole("group", { name: "衣口画布 · 选区画面" })
+    .press("Space");
+  const value = dialog.getByLabel("试穿", { exact: true });
+  await value.fill("4");
+  await value.press("Enter");
+  await button("加入当前姿态").click();
+  await button("检查并准备分层").click();
+  await button("应用分层候选").waitFor();
+  await otherEdit(client, await read(), [
+    { type: "removeParameter", before: extra },
+  ]);
+  await button("保留切线和保护区，重选轨迹").click();
+  expect(await position.inputValue()).toBe("20");
+  await button("保护前沿").click();
+  await dialog.getByText("1 个保护轮廓").waitFor();
+  await button("检查并准备分层").click();
+  await dialog.getByText("保护 1 纹素", { exact: true }).waitFor();
+  await button("应用分层候选").click();
+  await dialog.waitFor({ state: "hidden" });
+  expect((await read()).model.parameters).toEqual([]);
+}, 60000);

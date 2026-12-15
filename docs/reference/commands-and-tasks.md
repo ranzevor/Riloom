@@ -383,11 +383,11 @@ const prepared = await client.execute(openingPrepareRequest({
 
 recipe 可加 frontProtection 和 backProtection，每项为多边形顶点数组。共同遵循[纹素归属与采样规则](authoring-and-evaluation.md#opening-sampling)。联合运动可传 `sampling: {poses: [{turn: 0, lift: 0}, {turn: 18, lift: 1}], steps: 2, tolerance: 0.25, maxSamples: 256, landmarks: [{kind: "defect", at: 0.3}]}`。参数键使用工程中的 ID。landmarks.kind 可选 defect、extremum 和 step。steps 默认为 1，未设 tolerance 时保留固定采样，maxSamples 默认和上限均为 4096。
 
-check.samples 按后沿、中间绘画、前沿的顺序给出 orders、sequence 和 visible。sequence 是三者在隔离组合成中的相对序号。visible 记录绘画和各级组的显隐与透明度开关。穿层时诊断含对象、轨迹位置、pose、层号与次序。采样不完整时 complete 为 false，uncovered 列出未覆盖的位置，超出可展开容量时另给 uncoveredRange。失败的准备不产生可应用的变更。
+check.samples 按后沿、中间绘画、前沿的顺序给出 orders、sequence 和 visible。sequence 是三者在隔离组合成中的相对序号。visible 记录绘画和各级组的显隐与透明度开关。穿层时诊断含对象、轨迹位置、pose、层号与次序。采样不完整时 complete 为 false，uncovered 列出未覆盖的位置，超出可展开容量时另给 uncoveredRange。requiredAtLeast 表示目前可以确定的样本数下界。必检时刻碰撞时应在诊断区间增加轨迹锚点。显式参数不存在或越界时拒绝准备。失败的准备不产生可应用的变更。
 
 确认视觉结果时，向 openingReviewRequest 传入 scope、独立 requestId、draftId、candidateId、expectedDraftVersion 和 visualReview。应用时使用 openingApplyRequest，传入相同目标、新请求身份、评审后的草稿版本、expectedRevision 和 expectedStateHash。应用后，前后沿可分别成为下一工位的输入。
 
-重新准备使用当前来源修订和状态身份，以 `reuse: {draftId, draftVersion}` 代替 recipe。依赖变化时返回 REVISION_CONFLICT 和 sourceChanges。调整已应用的配对分层时，复制原 recipe 并加 `repair: {draftId, backId}`，保留原 fabricId 和 bodyId。服务复用两侧当前对象，重新切分完整衣料，复验原有姿态。在新增检查之外重放的样本带 replay 标记。以上两条路径均创建独立候选，视觉评审从 unreviewed 开始。
+重新准备使用当前来源修订和状态身份，以 `reuse: {draftId, draftVersion}` 代替 recipe。依赖变化时返回 REVISION_CONFLICT 和 sourceChanges。当前轨迹参数和必须保留的原分层轨迹参数分别检查，check.replayAxes 列出复验所需参数。调整已应用的配对分层时，复制原 recipe 并加 `repair: {draftId, backId}`，保留原 fabricId 和 bodyId。服务复用两侧当前对象，重新切分完整衣料，沿 check.ranges 中保留的原轨迹复验当前关键形与原有姿态。在新增检查之外重放的样本带 replay 标记。以上两条路径均创建独立候选，视觉评审从 unreviewed 开始。
 
 ### 编辑操作族
 

@@ -122,12 +122,19 @@ export type OpeningSample = {
   visible: [boolean, boolean, boolean];
   replay?: true;
 };
+export type OpeningRange = Omit<
+  NonNullable<OpeningRecipe["sampling"]>,
+  "maxSamples"
+>;
 export type OpeningCheck = {
+  /** Resolved paths, including all ranges carried forward by successive recuts. */
+  ranges: OpeningRange[];
   complete: true;
   samples: OpeningSample[];
   maxStep: number;
   maxError: number;
   replayedPoses?: number;
+  replayAxes?: string[];
 };
 export type OpeningVisualReview = "unreviewed" | "accepted" | "needs-revision";
 export type OpeningSummary = {

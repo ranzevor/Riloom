@@ -214,6 +214,7 @@ export default function OpeningPanel({
     initial(base, state.selectedDrawing),
   );
   const [look, setLook] = useState<Look>("cut");
+  const [past, setPast] = useState<string[]>([]);
   const [tool, setTool] = useState<Tool>("rectangle");
   const [mark, setMark] = useState<Mark>("cut");
   const [points, setPoints] = useState<PaintPoint[]>([]);
@@ -224,13 +225,16 @@ export default function OpeningPanel({
   const [confirmDiscard, setConfirm] = useState(false);
   const record = detail?.draft.opening;
   const recipe = record?.recipe ?? settings;
+  const priorAxes = record?.check.replayAxes ?? past;
   const revision = detail?.draft.baseRevision ?? view.source.revision;
   const stale = revision !== current.revision;
   const locked = view.busy || view.retry || state.applying || state.loading;
   const changes = useMemo(
     () =>
-      recipe && stale ? openingSourceChanges(base, current.model, recipe) : [],
-    [recipe, stale, base, current.model],
+      recipe && stale
+        ? openingSourceChanges(base, current.model, recipe, priorAxes)
+        : [],
+    [recipe, stale, base, current.model, priorAxes],
   );
   const selected = recipe ? source(base, recipe.fabricId) : undefined;
   const pair = selected?.opening;
@@ -253,8 +257,12 @@ export default function OpeningPanel({
     ].every((id) =>
       editor.originalModel!.drawItems?.some((d) => d.id === id),
     ) ||
-      openingSourceChanges(editor.originalModel, editor.viewModel(), recipe)
-        .length > 0);
+      openingSourceChanges(
+        editor.originalModel,
+        editor.viewModel(),
+        recipe,
+        priorAxes,
+      ).length > 0);
   const selectedView: Look =
     !detail && ["candidate", "back", "front"].includes(look)
       ? "cut"
@@ -303,7 +311,7 @@ export default function OpeningPanel({
   useEffect(() => {
     setPicked("");
   }, [selectedView, pose]);
-  function reset(saved?: OpeningRecipe) {
+  function reset(saved?: OpeningRecipe, axes?: string[]) {
     const next = initial(
       current.model,
       saved?.fabricId ?? state.selectedDrawing,
@@ -315,6 +323,7 @@ export default function OpeningPanel({
       next.fabricId === saved.fabricId &&
       next.bodyId === saved.bodyId;
     setSettings(canReuse ? structuredClone(saved) : next);
+    setPast(canReuse && saved.repair ? (axes ?? priorAxes) : []);
     setPose({});
     setIndex(0);
     setTool("rectangle");
@@ -323,6 +332,11 @@ export default function OpeningPanel({
     setPoints([]);
     setConfirm(false);
     session.start();
+  }
+  function chooseNewPath(saved: OpeningRecipe) {
+    const edited = { ...saved };
+    delete edited.sampling;
+    reset(edited);
   }
   function change(r: OpeningRecipe) {
     session.clearDiagnostic();
@@ -333,6 +347,7 @@ export default function OpeningPanel({
   function selectFabric(fabricId: string, bodyId?: string) {
     const updated = initial(base, fabricId, bodyId);
     if (updated) change(updated);
+    setPast([]);
     setMark("cut");
     setPose({});
   }
@@ -534,7 +549,18 @@ export default function OpeningPanel({
                     ? "来源有变化 · " + changes.join("、")
                     : "两幅绘画和绑定保持不变，可保留设置重新准备。"}
                 </p>
-                {detail && !changes.length ? (
+                {changes.includes("原分层轨迹参数") ? (
+                  <p>
+                    原分层的轨迹必须复验。请核对原参数与取值范围，恢复缺失的参数后再调整这组前后沿。
+                  </p>
+                ) : changes.length === 1 && changes[0] === "检查轨迹参数" ? (
+                  <button
+                    disabled={locked}
+                    onClick={() => chooseNewPath(recipe)}
+                  >
+                    保留切线和保护区，重选轨迹
+                  </button>
+                ) : detail && !changes.length ? (
                   <button
                     disabled={locked}
                     onClick={() => void session.prepare()}
@@ -794,6 +820,17 @@ export default function OpeningPanel({
                 .join(" · ")}
             </span>
           )}
+          {typeof diagnostic?.parameter === "string" &&
+            diagnostic.parameter && <span>参数 {diagnostic.parameter}</span>}
+          {typeof diagnostic?.requiredAtLeast === "number" && (
+            <span>至少需要 {diagnostic.requiredAtLeast} 个样本</span>
+          )}
+          {typeof diagnostic?.texelX === "number" &&
+            typeof diagnostic?.texelY === "number" && (
+              <span>
+                源纹素 X {diagnostic.texelX} · Y {diagnostic.texelY}
+              </span>
+            )}
           {Array.isArray(diagnostic?.orders) && (
             <span>后沿 / 中间 / 前沿 {diagnostic.orders.join(" / ")}</span>
           )}

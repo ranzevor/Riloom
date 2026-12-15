@@ -10,6 +10,7 @@ export type {
   OpeningRecord,
   OpeningCheck,
   OpeningSample,
+  OpeningRange,
   OpeningSummary,
   OpeningVisualReview,
   OpeningProvenance,

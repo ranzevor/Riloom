@@ -2,6 +2,8 @@ import {
   RiloomError,
   type OpeningCheck,
   type OpeningRecipe,
+  type OpeningRange,
+  type Keyform,
   type OpeningSample,
   type Pose,
   type ProjectModel,
@@ -15,18 +17,12 @@ import {
   type LayerNode,
 } from "@riloom/core";
 import { evaluateScene } from "@riloom/evaluation";
-import { openingSources } from "./opening.js";
+import { openingSources, replayAxes } from "./opening.js";
 import { geometryDependencies } from "./geometry.js";
 import { sparseEvents, curveEvents } from "./opening-events.js";
 
 type Knot = { at: number; pose: Pose };
-function adjacent(at: number, direction: 1 | -1) {
-  if (!at) return direction * Number.MIN_VALUE;
-  const word = new DataView(new ArrayBuffer(8));
-  word.setFloat64(0, at);
-  word.setBigUint64(0, word.getBigUint64(0) + BigInt(direction));
-  return word.getFloat64(0);
-}
+import { axisEvents, checkSides } from "./opening-time.js";
 function invalid(
   recipe: OpeningRecipe,
   message: string,
@@ -51,8 +47,8 @@ function incomplete(
       objectId: recipe.fabricId,
       bodyId: recipe.bodyId,
       complete: false,
-      uncovered,
-      required: total,
+      uncovered: [...new Set(uncovered)].sort((a, b) => a - b),
+      requiredAtLeast: total,
       changes: [],
     },
   );
@@ -80,7 +76,18 @@ export function openingTrajectory(
   ];
   const keys = objects.flatMap((o) => o.keyforms);
   const params = new Map(model.parameters.map((p) => [p.id, p]));
-  const jumps = new Set<number>();
+  const jumps = new Map<
+    number,
+    Set<Extract<Keyform, { mode: "simplex-linear" }>>
+  >();
+  function jump(
+    at: number,
+    key?: Extract<Keyform, { mode: "simplex-linear" }>,
+  ) {
+    let list = jumps.get(at);
+    if (!list) jumps.set(at, (list = new Set()));
+    if (key) list.add(key);
+  }
   const coords = new Map<string, Set<number>>();
   const tracks: { id: string; values: number[] }[] = [];
   for (const k of keys)
@@ -116,9 +123,44 @@ export function openingTrajectory(
     ...coords.keys(),
     ...input.flatMap((p) => Object.keys(p)),
   ]);
-  if (ids.size * Math.max(1, input.length) > 1000000)
-    incomplete(recipe, [0, input.length - 1], input.length);
-  const anchors = input.map((p) => {
+  if (input.length > 4096 || ids.size * Math.max(1, input.length) > 1000000)
+    throw new RiloomError(
+      "RESOURCE_LIMIT",
+      "衣口轨迹超出采样容量，请缩小范围或减少参数",
+      {
+        objectId: recipe.fabricId,
+        bodyId: recipe.bodyId,
+        complete: false,
+        uncovered: [],
+        uncoveredRange: [0, input.length - 1],
+        requiredAtLeast: input.length,
+        changes: [],
+      },
+    );
+  const anchors = input.map((p, at) => {
+    for (const [id, value] of Object.entries(p)) {
+      const param = params.get(id);
+      if (
+        !param ||
+        !Number.isFinite(value) ||
+        value < param.min ||
+        value > param.max
+      )
+        throw new RiloomError(
+          "INVALID_INPUT",
+          "检查轨迹参数已失效或超出范围，请调整轨迹",
+          {
+            objectId: recipe.fabricId,
+            bodyId: recipe.bodyId,
+            parameter: id,
+            value,
+            at,
+            complete: false,
+            uncovered: [at],
+            changes: [],
+          },
+        );
+    }
     const pose = resolvedPose(model.parameters, p);
     return Object.fromEntries([...ids].map((id) => [id, pose[id]!]));
   });
@@ -179,6 +221,7 @@ export function openingTrajectory(
       throw e;
     }
   }
+  const { pin, register } = axisEvents(recipe, anchors, add);
   for (let i = 0; i <= last; i++) add(i);
   for (let i = 0; i < last; i++) {
     const a = anchors[i]!,
@@ -191,9 +234,10 @@ export function openingTrajectory(
             params,
             a,
             b,
-            (t, jump) => {
-              add(i + t);
-              if (jump) jumps.add(i + t);
+            ({ n, d }, isJump) => {
+              const at = register(i, n, d, k.id, i);
+              add(at);
+              if (isJump) jump(at, k);
             },
             budget,
           );
@@ -205,13 +249,7 @@ export function openingTrajectory(
       for (const value of values) {
         if (value <= Math.min(start, end) || value >= Math.max(start, end))
           continue;
-        const at = i + (value - start) / (end - start);
-        if (at <= i || at >= i + 1)
-          invalid(recipe, "当前轨迹精度不足以区分关键坐标", {
-            parameter: id,
-            value,
-          });
-        add(at)[id] = value;
+        pin(i, id, value);
       }
     }
   }
@@ -220,7 +258,7 @@ export function openingTrajectory(
   const landmarks = sampling?.landmarks ?? [];
   for (const mark of landmarks) {
     add(mark.at);
-    if (mark.kind === "step") jumps.add(mark.at);
+    if (mark.kind === "step") jump(mark.at);
   }
   for (let i = 1; i < knots.length; i++) {
     const lo = knots[i - 1]!,
@@ -238,7 +276,8 @@ export function openingTrajectory(
   }
   // Keep midpoints between the original keys even when a newly found
   // extremum or a known defect lies in that interval.
-  for (const stops of [knots, sorted()])
+  const events = sorted();
+  for (const stops of [knots, events])
     for (let i = 1; i < stops.length; i++) add((stops[i - 1]! + stops[i]!) / 2);
   // An unrelated key must not displace a track's own mandatory midpoint.
   for (let i = 0; i < last; i++) {
@@ -252,27 +291,44 @@ export function openingTrajectory(
         const left = Math.max(low, values[j - 1]!),
           right = Math.min(high, values[j]!);
         if (left >= right) continue;
-        const middle = left / 2 + right / 2;
-        const at = i + (middle - start) / (end - start);
-        if (at > i && at < i + 1) add(at)[id] = middle;
+        pin(i, id, left, right);
       }
     }
     for (let j = 1; j < steps; j++) add(i + j / steps);
   }
-  for (const at of jumps) {
-    if (at > 0) add(adjacent(at, -1));
-    if (at < last) add(adjacent(at, 1));
-  }
+  interval(0, last, () =>
+    checkSides(recipe, jumps, events, params, add, poseAt, budget),
+  );
   const times = sorted();
-  if (times.length > limit)
-    incomplete(recipe, times.slice(limit), times.length);
+  const mandatory = [...times];
+  if (sampling?.tolerance !== undefined) {
+    for (let j = 1; j < times.length; j++) {
+      const l = times[j - 1]!,
+        r = times[j]!,
+        mid = (l + r) / 2;
+      if (mid > l && mid < r) mandatory.push(mid);
+    }
+    mandatory.sort((a, b) => a - b);
+  }
+  if (mandatory.length > limit)
+    incomplete(recipe, mandatory.slice(limit), mandatory.length);
+  const range: OpeningRange = {
+    poses: anchors,
+    steps,
+    landmarks,
+    ...(sampling?.tolerance === undefined
+      ? {}
+      : { tolerance: sampling.tolerance }),
+  };
   return {
+    range,
     samples: times.map((at) => ({ at, pose: critical.get(at)! })),
     poseAt,
     limit,
   };
 }
 
+export type InspectOpening = (scene: ReturnType<typeof evaluateScene>) => void;
 type Frame = { sample: OpeningSample; points: Vec2[] };
 function atPose(
   model: ProjectModel,
@@ -280,6 +336,7 @@ function atPose(
   backId: string,
   knot: Knot,
   budget: GeometryBudget,
+  inspect?: InspectOpening,
 ): Frame {
   const { at, pose } = knot;
   const scene = evaluateScene(model, pose, budget);
@@ -325,6 +382,7 @@ function atPose(
         changes: [],
       },
     );
+  inspect?.(scene);
   const points = ids.flatMap((id) => scene.meshes.get(id)?.vertices ?? []);
   return { sample: { at, pose, orders, sequence, visible }, points };
 }
@@ -385,35 +443,33 @@ export function openingScene(
   };
 }
 
-export function checkOpening(
+function checkPath(
   model: ProjectModel,
   recipe: OpeningRecipe,
   backId: string,
-  replay: Knot[] = [],
-): OpeningCheck {
-  const budget = new GeometryBudget(),
-    checked = new Map<number, OpeningSample>();
-  const { samples, limit, poseAt } = openingTrajectory(
+  budget: GeometryBudget,
+  relevant: ProjectModel,
+  inspect?: InspectOpening,
+) {
+  const checked = new Map<number, OpeningSample>();
+  const { samples, limit, poseAt, range } = openingTrajectory(
     model,
     recipe,
     backId,
     budget,
   );
-  const relevant = openingScene(model, recipe, backId);
   let maxStep = 0,
     maxError = 0;
   function evaluate(knot: Knot) {
-    if (checked.size >= limit)
-      incomplete(
-        recipe,
-        [
-          knot.at,
-          ...samples.filter((s) => !checked.has(s.at)).map((s) => s.at),
-        ],
-        checked.size + 1,
-      );
+    if (checked.size >= limit) {
+      const missed = new Set([
+        knot.at,
+        ...samples.filter((s) => !checked.has(s.at)).map((s) => s.at),
+      ]);
+      incomplete(recipe, [...missed], checked.size + missed.size);
+    }
     try {
-      const frame = atPose(relevant, recipe, backId, knot, budget);
+      const frame = atPose(relevant, recipe, backId, knot, budget, inspect);
       checked.set(knot.at, frame.sample);
       return frame;
     } catch (e) {
@@ -425,13 +481,14 @@ export function checkOpening(
           at: knot.at,
           pose: knot.pose,
           complete: false,
-          uncovered: samples
-            .filter(
-              (s) =>
-                !checked.has(s.at) &&
-                (e.code === "RESOURCE_LIMIT" || s.at !== knot.at),
-            )
-            .map((s) => s.at),
+          uncovered: [
+            ...new Set([
+              ...samples
+                .filter((s) => !checked.has(s.at) && s.at !== knot.at)
+                .map((s) => s.at),
+              ...(e.code === "RESOURCE_LIMIT" ? [knot.at] : []),
+            ]),
+          ].sort((a, b) => a - b),
           changes: [],
         });
       throw e;
@@ -463,50 +520,120 @@ export function checkOpening(
     if (prev) refine(prev, current, 0);
     prev = current;
   }
-  const result: OpeningCheck = {
-    complete: true,
+  return {
+    range,
     maxStep,
     maxError,
     samples: [...checked.values()].sort((a, b) => a.at - b.at),
   };
-  if (replay.length) {
-    const seen = new Set(result.samples.map((s) => canonicalJson(s.pose)));
-    const missing = replay.filter((s) => {
-      const key = canonicalJson(s.pose);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-    if (missing.length + checked.size > limit)
+}
+
+export function checkOpening(
+  model: ProjectModel,
+  recipe: OpeningRecipe,
+  backId: string,
+  previous: OpeningCheck | null = null,
+  inspect?: InspectOpening,
+): OpeningCheck {
+  const limit = recipe.sampling?.maxSamples ?? 4096;
+  const budget = new GeometryBudget();
+  const relevant = openingScene(model, recipe, backId);
+  const { range, ...current } = checkPath(
+    model,
+    recipe,
+    backId,
+    budget,
+    relevant,
+    inspect,
+  );
+  const result: OpeningCheck = { ...current, ranges: [range], complete: true };
+  if (!previous) return result;
+  const paths = new Set([canonicalJson(range)]);
+  const seen = new Set(result.samples.map((s) => canonicalJson(s.pose)));
+  const extras: OpeningSample[] = [];
+  const take = (pose: Pose) => {
+    const key = canonicalJson(pose);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  };
+  try {
+    // Historical knots alone miss keys introduced after the first cut.
+    // Expand each distinct resolved path under today's geometry, then
+    // keep any earlier check positions that no longer arise on that path.
+    for (const old of previous.ranges) {
+      const id = canonicalJson(old);
+      if (paths.has(id)) continue;
+      paths.add(id);
+      result.ranges.push(old);
+      const path = checkPath(
+        model,
+        { ...recipe, sampling: { ...old, maxSamples: limit } },
+        backId,
+        budget,
+        relevant,
+        inspect,
+      );
+      result.maxError = Math.max(result.maxError, path.maxError);
+      result.maxStep = Math.max(result.maxStep, path.maxStep);
+      for (const sample of path.samples)
+        if (take(sample.pose)) extras.push({ ...sample, replay: true });
+      if (result.samples.length + extras.length > limit)
+        incomplete(
+          recipe,
+          extras.slice(limit - result.samples.length).map((s) => s.at),
+          result.samples.length + extras.length,
+        );
+    }
+    const missing = previous.samples.filter((s) => take(s.pose));
+    const total = result.samples.length + extras.length + missing.length;
+    if (total > limit)
       incomplete(
         recipe,
-        missing.slice(limit - checked.size).map((s) => s.at),
-        missing.length + checked.size,
+        missing
+          .slice(limit - result.samples.length - extras.length)
+          .map((s) => s.at),
+        total,
       );
     for (const [index, knot] of missing.entries()) {
       try {
         const actual = resolvedPose(model.parameters, knot.pose);
         if (Object.entries(knot.pose).some(([id, n]) => n !== actual[id]))
           invalid(recipe, "原检查姿态超出当前参数范围", { at: knot.at });
-        const frame = atPose(relevant, recipe, backId, knot, budget);
-        result.samples.push({ ...frame.sample, replay: true });
-      } catch (error) {
-        if (error instanceof RiloomError)
-          throw new RiloomError(error.code, error.message, {
-            ...error.details,
+        const frame = atPose(relevant, recipe, backId, knot, budget, inspect);
+        extras.push({ ...frame.sample, replay: true });
+      } catch (e) {
+        if (e instanceof RiloomError)
+          throw new RiloomError(e.code, e.message, {
+            ...e.details,
             at: knot.at,
             pose: knot.pose,
-            bodyId: recipe.bodyId,
-            backId,
-            replay: true,
-            complete: false,
-            uncovered: missing.slice(index + 1).map((s) => s.at),
-            changes: [],
+            uncovered: [
+              ...new Set(
+                missing
+                  .slice(index + Number(e.code !== "RESOURCE_LIMIT"))
+                  .map((s) => s.at),
+              ),
+            ],
           });
-        throw error;
+        throw e;
       }
     }
-    result.replayedPoses = replay.length;
+  } catch (e) {
+    if (e instanceof RiloomError)
+      throw new RiloomError(e.code, e.message, {
+        objectId: recipe.fabricId,
+        bodyId: recipe.bodyId,
+        backId,
+        ...e.details,
+        replay: true,
+        complete: false,
+        changes: [],
+      });
+    throw e;
   }
+  result.samples.push(...extras);
+  result.replayedPoses = previous.samples.length;
+  result.replayAxes = replayAxes(previous);
   return result;
 }

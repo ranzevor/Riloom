@@ -13,7 +13,6 @@ import {
   type OpeningRecord,
   type OpeningSummary,
   type OpeningCheck,
-  type OpeningSample,
   type OpeningVisualReview,
   type ProjectModel,
   type StateHash,
@@ -21,23 +20,23 @@ import {
 import { applyChanges, canonicalJson, workingPixels } from "@riloom/core";
 import {
   openingSources,
+  replayAxes,
+  replayParameters,
   openingSourceChanges,
   openingChanges,
   splitOpening,
   checkOpening,
+  inspectOpeningSurface,
 } from "@riloom/authoring";
 import { encodeRgbaPng, decodePaintPng } from "@riloom/image";
 import { hashValue, sameHash, requireDraft } from "./preconditions.js";
 import type { ProjectTransaction } from "./ports.js";
 
-type PriorPose = Pick<OpeningSample, "at" | "pose">;
-// A repair is tied to an applied, immutable pair and the same actual
-// middle drawing. Recheck the previous poses even if a path was shortened.
-function replayPoses(
+function priorCheck(
   tx: ProjectTransaction,
   recipe: OpeningRecipe,
-): PriorPose[] {
-  if (!recipe.repair) return [];
+): OpeningCheck | null {
+  if (!recipe.repair) return null;
   const { draftId, backId } = recipe.repair;
   const prior = tx.draft(draftId);
   const record = prior?.opening;
@@ -55,9 +54,10 @@ function replayPoses(
       "请从同一组已应用的前后沿和中间绘画调整衣口",
       { objectId: recipe.fabricId, bodyId: recipe.bodyId, backId, changes: [] },
     );
-  return record.check.samples.map(({ at, pose }) => ({ at, pose }));
+  return record.check;
 }
 interface Source {
+  replay: OpeningCheck | null;
   base: ProjectModel;
   recipe: OpeningRecipe;
   sourceRevision: number;
@@ -67,7 +67,7 @@ export interface OpeningWork extends Source {
   format: "opening";
   draftId: string;
   name: string;
-  replay: PriorPose[];
+  masks: Map<string, Uint8Array>;
   source: Uint8Array;
 }
 type Part = { pixels: Uint8Array; png: Uint8Array };
@@ -102,6 +102,7 @@ function sourceFor(tx: ProjectTransaction, args: OpeningPrepareArgs): Source {
       tx.modelAt(old.baseRevision),
       base,
       recipe,
+      old.opening.check.replayAxes,
     );
     if (sourceChanges.length)
       throw new RiloomError(
@@ -111,7 +112,34 @@ function sourceFor(tx: ProjectTransaction, args: OpeningPrepareArgs): Source {
       );
   }
   if (!recipe) throw new RiloomError("INVALID_INPUT", "缺少衣口分层配置");
-  return { base, recipe, sourceRevision, sourceStateHash };
+  return {
+    base,
+    recipe,
+    sourceRevision,
+    sourceStateHash,
+    replay: priorCheck(tx, recipe),
+  };
+}
+function coverage(
+  tx: ProjectTransaction,
+  base: ProjectModel,
+  recipe: OpeningRecipe,
+) {
+  const { fabric, rear } = openingSources(base, recipe);
+  const masks = new Map<string, Uint8Array>();
+  if (!fabric.geometry && !rear?.geometry) return masks;
+  for (const side of [fabric, rear])
+    if (side)
+      for (const { mask } of [side.drawing, ...side.groups]) {
+        if (
+          mask?.coverage &&
+          !mask.disabled &&
+          mask.density > 0 &&
+          !masks.has(mask.coverage.hash.digest)
+        )
+          masks.set(mask.coverage.hash.digest, tx.readBlob(mask.coverage));
+      }
+  return masks;
 }
 export function openingWork(
   tx: ProjectTransaction,
@@ -127,7 +155,7 @@ export function openingWork(
     format: "opening",
     name: material.name,
     draftId: randomUUID(),
-    replay: replayPoses(tx, input.recipe),
+    masks: coverage(tx, input.base, input.recipe),
     source: tx.readBlob(workingPixels(material)),
   };
 }
@@ -148,7 +176,15 @@ function plan(input: Source, draftId: string, back: PartRefs, front: PartRefs) {
   const { material: asset } = sources;
   const backId = recipe.repair?.backId ?? draftId + "-drawing";
   const recipeHash = hashValue(recipe),
-    dependencyHash = hashValue(sources);
+    dependencyHash = hashValue(
+      input.replay
+        ? {
+            sources,
+            priorRanges: input.replay.ranges,
+            priorParameters: replayParameters(base, replayAxes(input.replay)),
+          }
+        : sources,
+    );
   const part = (side: "back" | "front", refs: PartRefs): Asset => ({
     ...refs,
     id: draftId + "-" + side,
@@ -200,7 +236,22 @@ export function computeOpening(input: OpeningWork): OpeningProduct {
     pixels: reference(part.pixels),
   });
   const { model, backId } = plan(input, input.draftId, refs(back), refs(front));
-  const check = checkOpening(model, input.recipe, backId, input.replay);
+  const inspect = inspectOpeningSurface(
+    model,
+    input.recipe,
+    backId,
+    asset,
+    input.source,
+    split,
+    input.masks,
+  );
+  const check = checkOpening(
+    model,
+    input.recipe,
+    backId,
+    input.replay,
+    inspect,
+  );
   return {
     kind: "opening-result",
     draftId: input.draftId,
@@ -288,6 +339,7 @@ export function publishOpening(
       input.base,
       tx.state().model,
       input.recipe,
+      check.replayAxes,
     ),
   };
 }
@@ -331,6 +383,7 @@ export function openingInfo(
       base,
       tx.state().model,
       draft.opening.recipe,
+      draft.opening.check.replayAxes,
     ),
   };
 }
@@ -410,12 +463,8 @@ export function validateOpeningCandidate(
     },
   });
   const { material: asset } = openingSources(base, recipe);
-  const split = splitOpening(
-    tx.readBlob(workingPixels(asset)),
-    asset,
-    asset.bitDepth,
-    recipe,
-  );
+  const sourcePixels = tx.readBlob(workingPixels(asset));
+  const split = splitOpening(sourcePixels, asset, asset.bitDepth, recipe);
   function verify(side: "back" | "front"): PartRefs {
     const change = candidate.changes.find(
       (c) => c.type === "addAsset" && c.after.opening?.side === side,
@@ -434,8 +483,9 @@ export function validateOpeningCandidate(
     tx.requireBlobs([source, pixels]);
     return { source, pixels };
   }
+  const replay = priorCheck(tx, recipe);
   const result = plan(
-    { base, recipe, sourceRevision, sourceStateHash },
+    { base, recipe, sourceRevision, sourceStateHash, replay },
     draftId,
     verify("back"),
     verify("front"),
@@ -449,7 +499,16 @@ export function validateOpeningCandidate(
       result.model,
       recipe,
       result.backId,
-      replayPoses(tx, recipe),
+      replay,
+      inspectOpeningSurface(
+        result.model,
+        recipe,
+        result.backId,
+        asset,
+        sourcePixels,
+        split,
+        coverage(tx, base, recipe),
+      ),
     ),
   };
   if (

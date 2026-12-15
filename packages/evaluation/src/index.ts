@@ -21,6 +21,8 @@ import {
 } from "@riloom/core";
 import { point, vertexMapping } from "./transforms.js";
 export * from "./transforms.js";
+export * from "./texels.js";
+export * from "./composite.js";
 
 export function poseController(
   c: Controller,

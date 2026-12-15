@@ -7,6 +7,7 @@ import {
   type Mesh,
   type LayerGroup,
   type OpeningRecipe,
+  type OpeningCheck,
   type ProjectModel,
 } from "@riloom/contracts";
 import { canonicalJson, workingPixels } from "@riloom/core";
@@ -40,7 +41,40 @@ function source(model: ProjectModel, id: string, role: string) {
   };
 }
 
-type Targets = Pick<OpeningRecipe, "fabricId" | "bodyId" | "repair">;
+type Targets = Pick<
+  OpeningRecipe,
+  "fabricId" | "bodyId" | "repair" | "sampling"
+>;
+
+function pathParameters(model: ProjectModel, recipe: Targets) {
+  const poses = recipe.sampling?.poses ?? [];
+  const axes = new Set(poses.flatMap((p) => Object.keys(p)));
+  return model.parameters
+    .filter((p) => axes.has(p.id))
+    .map(({ id, min, max, value }) => ({
+      id,
+      min,
+      max,
+      ...(poses.some((p) => !Object.hasOwn(p, id)) ? { value } : {}),
+    }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+export function replayAxes(check: OpeningCheck) {
+  const ids = new Set<string>();
+  for (const range of check.ranges)
+    for (const pose of range.poses)
+      for (const id of Object.keys(pose)) ids.add(id);
+  for (const sample of check.samples)
+    for (const id of Object.keys(sample.pose)) ids.add(id);
+  return [...ids].sort();
+}
+export function replayParameters(model: ProjectModel, axes: string[]) {
+  const parameters = new Map(model.parameters.map((p) => [p.id, p]));
+  return axes.map((id) => {
+    const parameter = parameters.get(id);
+    return parameter ? { id, min: parameter.min, max: parameter.max } : { id };
+  });
+}
 export function openingSources(model: ProjectModel, recipe: Targets) {
   if (recipe.fabricId === recipe.bodyId)
     throw new RiloomError("INVALID_INPUT", "衣料和中间绘画必须是不同对象", {
@@ -49,8 +83,9 @@ export function openingSources(model: ProjectModel, recipe: Targets) {
     });
   const fabric = source(model, recipe.fabricId, "衣料"),
     body = source(model, recipe.bodyId, "中间");
+  const parameters = pathParameters(model, recipe);
   if (!recipe.repair)
-    return { fabric, body, rear: null, material: fabric.asset };
+    return { fabric, body, rear: null, material: fabric.asset, parameters };
   const { draftId, backId } = recipe.repair;
   const rear = source(model, backId, "后沿");
   const front = fabric.asset.opening,
@@ -77,15 +112,26 @@ export function openingSources(model: ProjectModel, recipe: Targets) {
       "原衣料、前后沿或中间绘画已变化，请核对分层来源",
       { objectId: recipe.fabricId, bodyId: recipe.bodyId, backId, changes: [] },
     );
-  return { fabric, body, rear, material };
+  return { fabric, body, rear, material, parameters };
 }
 
 export function openingSourceChanges(
   base: ProjectModel,
   current: ProjectModel,
   recipe: Targets,
+  history: string[] = [],
 ) {
   const changes: string[] = [];
+  if (
+    history.length &&
+    canonicalJson(replayParameters(base, history)) !==
+      canonicalJson(replayParameters(current, history))
+  )
+    changes.push("原分层轨迹参数");
+  const before = pathParameters(base, recipe),
+    after = pathParameters(current, recipe);
+  if (canonicalJson(before) !== canonicalJson(after))
+    changes.push("检查轨迹参数");
   const targets: [string, string][] = [
     ["衣料", recipe.fabricId],
     ["中间", recipe.bodyId],

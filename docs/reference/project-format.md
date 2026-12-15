@@ -128,7 +128,7 @@ Mesh 可选的 pinned 按递增序号保存固定顶点。固定区域的静止�
 
 每一侧都有独立的 Asset。source 指向具有 sRGB 标记的全画框 PNG，pixels 指向等尺寸、等位深的直通 RGBA 工作像素。每个纹素有且只有一侧保存四个原通道，另一侧置零。两边均保留原画框坐标，网格 UV 无需重新归一化。原素材、PSD 与色彩转换前的像素仍可按原引用读取。
 
-[opening 字段](../../packages/contracts/src/opening.ts)记录 engine=`riloom.opening/1`、side、draftId、来源修订和状态身份、完整衣料素材 ID、文件与工作像素引用、前沿 fabricId、中间绘画 bodyId、后沿 backId、dependencyHash 和 recipeHash。完整配方、逐姿态层号与次序、可见纹素和保护纹素计数及 visualReview 随衣口草稿保留。两侧引用的来源文件与工作像素也参与工程和历史的资源引用检查。
+[opening 字段](../../packages/contracts/src/opening.ts)记录 engine=`riloom.opening/1`、side、draftId、来源修订和状态身份、完整衣料素材 ID、文件与工作像素引用、前沿 fabricId、中间绘画 bodyId、后沿 backId、dependencyHash 和 recipeHash。完整配方、逐姿态层号与次序、可见纹素和保护纹素计数及 visualReview 随衣口草稿保留。check.ranges 保存按基线参数求出的轨迹锚点及检查条件。依赖身份还包含显式轨迹参数的范围和用于补足姿态的参数值。两侧引用的来源文件与工作像素也参与工程和历史的资源引用检查。
 
 首次切分保留原绘画 ID 和排序标识作为前沿。后沿获得独立 ID，排序标识由原排序标识派生并在工程内消歧。已有网格时复制实时几何、UV、固定点、绑定、父控制和局部关键形，后沿网格和关键形使用新 ID。历史重布网的操作来源属于原网格，副本保留其表面结果。控制对象和分组本身不复制。两侧的层号关键值各自平移相应的基础层号变化量。
 
