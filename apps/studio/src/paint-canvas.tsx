@@ -37,7 +37,9 @@ function sample(bytes: ArrayBuffer, at: number, depth: 8 | 16) {
 }
 
 interface Props {
-  session: PaintSession;
+  session: Pick<PaintSession, "readBytes">;
+  purpose?: string;
+  cutLine?: PaintPoint[] | undefined;
   asset: Asset;
   look: PaintLook;
   overlay: BlobRef | Uint8Array | undefined;
@@ -52,6 +54,8 @@ interface Props {
 }
 export function PaintCanvas({
   session,
+  purpose = "补画",
+  cutLine,
   asset,
   look,
   overlay,
@@ -221,7 +225,7 @@ export function PaintCanvas({
             role="group"
             aria-busy={loading && !error && !overlayError}
             tabIndex={0}
-            aria-label={"补画画布 · " + label}
+            aria-label={purpose + "画布 · " + label}
             aria-describedby="paint-key-hint"
             onKeyDown={key}
             onPointerDown={(event) => {
@@ -269,6 +273,13 @@ export function PaintCanvas({
               className={"paint-marks " + region}
               aria-hidden="true"
             >
+              {cutLine && (
+                <polyline
+                  className="opening-line"
+                  points={cutLine.map((p) => p.x + "," + p.y).join(" ")}
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
               {drag && <rect {...drag} vectorEffect="non-scaling-stroke" />}
               {vertices.length > 0 && (
                 <polyline
@@ -315,17 +326,23 @@ export function PaintCanvas({
       </div>
       <div className="paint-readout">
         <div className="paint-zoom">
-          <button aria-label="缩小补画画布" onClick={() => zoom(scale / 1.5)}>
+          <button
+            aria-label={"缩小" + purpose + "画布"}
+            onClick={() => zoom(scale / 1.5)}
+          >
             −
           </button>
           <button
             onClick={() => setMagnify(null)}
             title="适应窗口"
-            aria-label="适应补画画布"
+            aria-label={"适应" + purpose + "画布"}
           >
             {Math.round(scale * 1000) / 10}%
           </button>
-          <button aria-label="放大补画画布" onClick={() => zoom(scale * 1.5)}>
+          <button
+            aria-label={"放大" + purpose + "画布"}
+            onClick={() => zoom(scale * 1.5)}
+          >
             ＋
           </button>
           <button aria-label="原始大小" onClick={() => zoom(1)}>

@@ -46,7 +46,9 @@
 
 补画默认按[全画框 PNG 外部编辑往返](../reference/authoring-and-evaluation.md#paint-roundtrip)执行，图像提供方为显式可选路径。回导按源纹素选区组装最终像素，建立派生素材并仅替换所选绘画引用。
 
-目前可在 [Studio 补画](../design/studio.md#paint-workflow)中准备 RGBA8 或 RGBA16 编辑副本，使用外部返回图或明确授权的本地纯色填充。不同入口共用[补画命令](../reference/commands-and-tasks.md#paint-and-draft-commands)。选择来源的工作精度贯穿准备、回导和候选应用。衣口分层与后续几何制作仍按下述目标推进。
+目前可在 [Studio 补画](../design/studio.md#paint-workflow)中准备 RGBA8 或 RGBA16 编辑副本，使用外部返回图或明确授权的本地纯色填充。不同入口共用[补画命令](../reference/commands-and-tasks.md#paint-and-draft-commands)。选择来源的工作精度贯穿准备、回导和候选应用。
+
+[衣口分层](../design/studio.md#opening-workflow)按源纹素切线和前后保护区生成两份独立素材。制作者从工程选择中间绘画，检查单轴或联合姿态的遮挡顺序。各入口可[准备分层、读取姿态、记录视觉评审和应用](../reference/commands-and-tasks.md#opening-commands)。再次调整时沿用前后沿身份，复验原检查姿态。
 
 保护区域的可见 RGBA、描边和低 Alpha 细节完整保留。衣口结果形成后沿、实际身体、前沿的层序，同时保持几何、UV、局部关键形、父控制、分组、遮罩和动作关系，后续工位读取实际分层素材。
 

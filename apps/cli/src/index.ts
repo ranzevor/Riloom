@@ -11,6 +11,7 @@ import {
   RiloomClient,
   waitForPaintJob,
 } from "@riloom/sdk";
+import { openingCommand } from "./opening.js";
 import { paintCommand, paintOptions, exitCode } from "./paint.js";
 import { serviceEntryPoint } from "@riloom/service";
 import { runMcp } from "@riloom/mcp";
@@ -159,17 +160,43 @@ async function main(): Promise<void> {
       request = JSON.parse(
         readFileSync(values.input, "utf8"),
       ) as CommandRequest;
-    else if (positionals[0] === "geometry") {
-      const action = positionals[1];
+    else if (positionals[0] === "opening" || positionals[0] === "geometry") {
+      const action = positionals[1],
+        opening = positionals[0] === "opening";
+      if (
+        opening &&
+        positionals.length === 2 &&
+        action === "get" &&
+        values.draft &&
+        values.project
+      ) {
+        await print(
+          await openingCommand(
+            client,
+            action,
+            values.project,
+            values["request-id"] ?? randomUUID(),
+            { draftId: values.draft },
+          ),
+        );
+        return;
+      }
       if (
         positionals.length !== 2 ||
         !values.project ||
-        (action !== "prepare" && action !== "pose") ||
-        (action === "prepare" && !values.input)
+        !action ||
+        !(
+          opening
+            ? ["prepare", "review", "apply", "discard"]
+            : ["prepare", "pose"]
+        ).includes(action) ||
+        (action !== "pose" && !values.input)
       )
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 geometry prepare 或 pose，指定 --project，并用 --input 提供 JSON 输入",
+          opening
+            ? "请选择 opening prepare、review、apply 或 discard，指定 --project 和 --input。查看候选使用 opening get --draft"
+            : "请选择 geometry prepare 或 pose，指定 --project，并用 --input 提供 JSON 输入",
         );
       let data: Record<string, unknown> = {};
       if (values.input) {
@@ -184,9 +211,21 @@ async function main(): Promise<void> {
         } catch {
           throw new RiloomError(
             "INVALID_INPUT",
-            "几何输入需要包含 JSON 对象的常规文件",
+            (opening ? "衣口" : "几何") + "输入需要包含 JSON 对象的常规文件",
           );
         }
+      }
+      if (opening) {
+        await print(
+          await openingCommand(
+            client,
+            action,
+            values.project,
+            values["request-id"] ?? randomUUID(),
+            data,
+          ),
+        );
+        return;
       }
       const input = {
         ...data,
@@ -329,7 +368,7 @@ async function main(): Promise<void> {
       if (!command)
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 studio、mcp、project create/list/get、asset import、geometry、paint、job、backup、call 或 stop",
+          "请选择 studio、mcp、project create/list/get、asset import、geometry、opening、paint、job、backup、call 或 stop",
         );
       request = {
         requestId: randomUUID(),

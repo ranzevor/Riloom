@@ -1,4 +1,4 @@
-import { geometryFormat } from "@riloom/contracts";
+import { geometryFormat, openingFormat } from "@riloom/contracts";
 import { replaceGeometry, validateGeometry } from "./geometry.js";
 export * from "./geometry.js";
 export * from "./keyforms.js";
@@ -148,10 +148,28 @@ export function validateModel(model: ProjectModel): void {
       : model.groups !== undefined
   )
     throw new RiloomError("INVALID_INPUT", "分组集合与工程格式不符");
-  const assetIds = new Set<string>();
+  const assetIds = new Map<string, Asset>();
   for (const asset of model.assets ?? []) {
     validateAssetShape(asset);
     validateColor(asset, model);
+    if (
+      asset.opening &&
+      (model.formatVersion < openingFormat ||
+        asset.paint ||
+        asset.working ||
+        asset.psdLayer !== undefined ||
+        asset.colorSource !== "srgb-chunk" ||
+        asset.opening.sourcePixels.bytes !== asset.pixels.bytes ||
+        new Set([
+          asset.opening.fabricId,
+          asset.opening.bodyId,
+          asset.opening.backId,
+        ]).size !== 3 ||
+        asset.opening.sourceAssetId === asset.id)
+    )
+      throw new RiloomError("INVALID_INPUT", "衣口来源、画框或工作格式无效", {
+        assetId: asset.id,
+      });
     if (asset.paint) {
       const {
         frame,
@@ -190,7 +208,25 @@ export function validateModel(model: ProjectModel): void {
       assetIds.has(asset.id)
     )
       throw new RiloomError("INVALID_INPUT", "素材尺寸、名称或标识无效");
-    assetIds.add(asset.id);
+    assetIds.set(asset.id, asset);
+  }
+  for (const asset of assetIds.values()) {
+    const split = asset.opening;
+    if (!split) continue;
+    const origin = assetIds.get(split.sourceAssetId);
+    if (
+      !origin ||
+      origin.width !== asset.width ||
+      origin.height !== asset.height ||
+      origin.bitDepth !== asset.bitDepth ||
+      canonicalJson(origin.source) !== canonicalJson(split.sourceFile) ||
+      canonicalJson(workingPixels(origin)) !== canonicalJson(split.sourcePixels)
+    )
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "请保留衣口分层引用的完整衣料和工作像素",
+        { assetId: asset.id, sourceAssetId: split.sourceAssetId },
+      );
   }
   const drawingIds = new Set<string>(),
     tokens = new Set<string>();
@@ -256,6 +292,7 @@ export function requiredFormat(change: Change): ProjectModel["formatVersion"] {
     case "replaceController":
       return geometryFormat;
     case "addAsset":
+      if (change.after.opening) return openingFormat;
       if (change.after.paint) return "1.5.0";
       if (change.after.working) return "1.4.0";
       return change.after.psdLayer === undefined ? "1.1.0" : "1.2.0";
@@ -295,7 +332,9 @@ export function replayChanges(
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");
-      if (change.after === geometryFormat) {
+      if (change.after < openingFormat && model.assets?.some((a) => a.opening))
+        throw new RiloomError("INVALID_INPUT", "工程仍包含衣口分层素材");
+      if (change.after >= geometryFormat) {
         model.meshes ??= [];
         model.controllers ??= [];
       } else {
@@ -471,6 +510,9 @@ function assetBlobs(asset: Asset): BlobRef[] {
     asset.source,
     asset.pixels,
     ...(asset.working ? [asset.working.profile, asset.working.pixels] : []),
+    ...(asset.opening
+      ? [asset.opening.sourceFile, asset.opening.sourcePixels]
+      : []),
     ...(asset.paint
       ? [
           ...paintBlobs(asset.paint),

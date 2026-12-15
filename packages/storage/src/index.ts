@@ -44,6 +44,8 @@ import {
   hashValue,
   sameHash,
   validatePaintCandidate,
+  validateOpeningCandidate,
+  openingCandidate,
   verifyGeometryChanges,
   type CreateProjectInput,
   type HistoryGroup,
@@ -667,7 +669,11 @@ function validateStoredProject(
         !["editing", "applied", "discarded"].includes(draft.draftStatus)
       )
         throw new RiloomError("DATA_CORRUPT", "草稿状态无效");
-      if (draft.kind === "paint") {
+      if (draft.kind === "opening") {
+        openingCandidate(tx, draft);
+      } else if (draft.opening) {
+        throw new RiloomError("DATA_CORRUPT", "普通草稿包含衣口候选");
+      } else if (draft.kind === "paint") {
         if (!hasPaintTables(db))
           throw new RiloomError("DATA_CORRUPT", "补画存储版本不符");
         checkStoredPaint(tx, draft, models.get(draft.baseRevision)!);
@@ -697,6 +703,15 @@ function validateStoredProject(
         !["ready", "applied"].includes(candidate.status)
       )
         throw new RiloomError("DATA_CORRUPT", "候选状态无效");
+      if (draft.kind === "opening")
+        validateOpeningCandidate(
+          tx,
+          draft,
+          candidate,
+          models.get(candidate.sourceRevision)!,
+        );
+      else if (candidate.opening)
+        throw new RiloomError("DATA_CORRUPT", "衣口候选与草稿类型不符");
       if (draft.kind === "paint")
         validatePaintCandidate(
           tx,

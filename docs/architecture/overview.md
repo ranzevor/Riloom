@@ -77,6 +77,8 @@ Riloom/
 
 [renderer](../../packages/renderer/src/index.ts) 通过 [WebGL2 索引三角形](../../packages/renderer/src/triangles.ts)绘制可表示的网格。投影精度不足时使用[双精度覆盖和整数纹素地址](../../packages/renderer/src/raster.ts)。两条路径按面片顺序读取工作纹理和链接遮罩，再沿原图层树处理隔离分组。网格场景在同一遍绘制中记录可见图层供点选使用。视口聚焦、缩放及指针预览不改变模型精度。
 
+衣口分层沿用[制作契约](../../packages/contracts/src/opening.ts)。[authoring](../../packages/authoring/src/opening.ts)划分源纹素、派生前后沿并保留几何关系，[轨迹检查](../../packages/authoring/src/occlusion.ts)使用共享姿态求值和隔离组树计算三幅绘画的相对顺序。[应用服务](../../packages/application/src/opening.ts)按固定修订派发工作线程生成两份素材，发布独立草稿与候选。Studio 本地预演与服务准备使用相同的切分和几何算法，正式候选预览从服务读取已登记的像素。视觉评审更新草稿版本，只有应用候选才修改工程。
+
 全画框补画的选区栅格化、源依赖比较和逐通道组装由 [authoring](../../packages/authoring/src/index.ts) 提供。Studio 的即时选区和服务 Worker 共用同一算法。[应用服务](../../packages/application/src/paint.ts)核对工作像素、来源和草稿版本，负责候选发布。PNG 编解码在 image 中处理。[本地纯色适配器](../../adapters/image-provider/src/index.ts)仅接收授权的编辑副本和填充参数、预算。工作区服务调度[单步补画任务](../../packages/application/src/paint-jobs.ts)，在工作区启动和工程重开时接续已受理的本地计算。
 
 ## 3. 依赖规则与模块责任

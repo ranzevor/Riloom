@@ -21,7 +21,7 @@ export function geometryDraft(tx: ProjectTransaction, request: CommandRequest) {
   if (previous) {
     requireDraft(tx, draftId, request.expectedDraftVersion);
     if (
-      previous.kind === "paint" ||
+      previous.kind !== undefined ||
       previous.editorId !== editorId ||
       previous.baseRevision !== baseRevision ||
       !sameHash(previous.baseStateHash, baseStateHash)
@@ -44,7 +44,7 @@ export function geometryDraft(tx: ProjectTransaction, request: CommandRequest) {
   if (
     (previous?.changes.length ?? 0) +
       edits.length +
-      Number(current.formatVersion !== geometryFormat) >
+      Number(current.formatVersion < geometryFormat) >
     maxDraftChanges
   )
     throw new RiloomError(

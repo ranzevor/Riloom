@@ -121,8 +121,12 @@ export function evaluatePose(
     meshes: (model.meshes ?? []).map((m) => evaluateMesh(ctx, m)),
   };
 }
-export function evaluateScene(model: ProjectModel, pose: Pose = {}) {
-  const result = evaluatePose(model, pose);
+export function evaluateScene(
+  model: ProjectModel,
+  pose: Pose = {},
+  budget = new GeometryBudget(),
+) {
+  const result = evaluatePose(model, pose, budget);
   const meshes = new Map(result.meshes.map((m) => [m.drawItemId, m]));
   const items = (model.drawItems ?? []).map((item) => {
     const m = meshes.get(item.id);

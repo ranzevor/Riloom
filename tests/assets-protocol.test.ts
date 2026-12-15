@@ -13,6 +13,9 @@ import {
 import {
   artworkImportRequest,
   geometryPrepareRequest,
+  openingPrepareRequest,
+  openingReviewRequest,
+  openingApplyRequest,
   poseRequest,
   paintPrepareRequest,
   paintReceiveRequest,
@@ -832,4 +835,119 @@ it("shares one versioned geometry candidate and world pose across CLI, MCP, SDK 
   expect(success(await cli(["geometry", "pose"])).result.geometry).toEqual(
     pose,
   );
+}, 30000);
+
+it("prepares one PSD opening through CLI, inspects it through MCP, reviews in Studio and applies through the SDK", async () => {
+  const { client, mcp, projectId, state, directory } = await setup();
+  const cli = cliEntry(directory, projectId);
+  const commands = await browserCommands(client);
+  const scope = {
+    projectId,
+    expectedStorageGeneration: state.storageGeneration,
+  };
+  const imported = success(
+    await client.execute(
+      artworkImportRequest({
+        ...scope,
+        requestId: randomUUID(),
+        expectedDraftVersion: 0,
+        format: "psd",
+        name: "双层窗",
+        source: readFileSync(path.resolve("tests/fixtures/masked-window.psd")),
+      }),
+    ),
+  ).result;
+  const base = success(
+    await client.execute(
+      request(
+        "riloom.project.apply",
+        {
+          draftId: (imported.draft as Draft).draftId,
+          candidateId: (imported.candidate as Candidate).candidateId,
+        },
+        {
+          ...scope,
+          expectedDraftVersion: 1,
+          expectedRevision: state.revision,
+          expectedStateHash: state.stateHash,
+        },
+      ),
+    ),
+  ).result.project as ProjectState;
+  const [body, fabric] = base.model.drawItems!;
+  const args = {
+    expectedStorageGeneration: base.storageGeneration,
+    sourceRevision: base.revision,
+    sourceStateHash: base.stateHash,
+    editorId: "tailor",
+    recipe: {
+      fabricId: fabric!.id,
+      bodyId: body!.id,
+      frontOrder: 1,
+      backOrder: -1,
+      cut: {
+        axis: "x" as const,
+        front: "positive" as const,
+        points: [
+          { x: 0, y: 15 },
+          { x: 48, y: 17 },
+        ],
+      },
+    },
+  };
+  const input = path.join(directory, "opening.json"),
+    requestId = randomUUID();
+  writeFileSync(input, JSON.stringify(args));
+  const receipt = success(
+    await cli([
+      "opening",
+      "prepare",
+      "--input",
+      input,
+      "--request-id",
+      requestId,
+    ]),
+  );
+  const replay = openingPrepareRequest({ ...args, projectId, requestId });
+  expect(await client.execute(replay)).toEqual(receipt);
+  const { command, ...bodyArgs } = replay;
+  const inspection = await mcp.callTool({ name: command, arguments: bodyArgs });
+  expect(inspection.structuredContent).toEqual(receipt);
+  const draft = receipt.result.draft as Draft;
+  const target = {
+    ...scope,
+    draftId: draft.draftId,
+    candidateId: draft.opening!.candidateId,
+  };
+  const reviewed = await commands(
+    openingReviewRequest({
+      ...target,
+      requestId: randomUUID(),
+      expectedDraftVersion: 1,
+      visualReview: "accepted",
+    }),
+  );
+  expect(reviewed.ok).toBe(true);
+  const review = success((await reviewed.json()) as Receipt).result;
+  expect(review.draft).toMatchObject({
+    draftVersion: 2,
+    opening: { visualReview: "accepted" },
+  });
+  const read = success(await cli(["opening", "get", "--draft", draft.draftId]));
+  expect(read.result.candidate).toEqual(review.candidate);
+  const applied = success(
+    await client.execute(
+      openingApplyRequest({
+        ...target,
+        requestId: randomUUID(),
+        expectedDraftVersion: 2,
+        expectedRevision: base.revision,
+        expectedStateHash: base.stateHash,
+      }),
+    ),
+  );
+  const model = (applied.result.project as ProjectState).model;
+  expect(model.drawItems).toHaveLength(3);
+  expect(model.drawItems).toContainEqual(body);
+  expect(model.assets!.filter((a) => a.opening)).toHaveLength(2);
 }, 30000);

@@ -7,6 +7,14 @@ import {
   type Controller,
 } from "./geometry.js";
 export * from "./geometry.js";
+import {
+  openingCommands,
+  openingFormat,
+  openingProvenanceSchema,
+  type OpeningRecord,
+  type OpeningSummary,
+} from "./opening.js";
+export * from "./opening.js";
 import type { FromSchema } from "json-schema-to-ts";
 import {
   id,
@@ -134,6 +142,7 @@ export const assetSchema = {
     },
     working: workingSchema,
     paint: paintProvenanceSchema,
+    opening: openingProvenanceSchema,
   },
 } as const;
 export type Asset = FromSchema<typeof assetSchema>;
@@ -271,6 +280,7 @@ export const projectFormats = [
   "1.4.0",
   "1.5.0",
   geometryFormat,
+  openingFormat,
 ] as const;
 const objectChangeSchema = {
   oneOf: [
@@ -316,7 +326,8 @@ export interface ProjectState {
   redoGroupId: string | null;
 }
 export interface Draft {
-  kind?: "paint";
+  kind?: "paint" | "opening";
+  opening?: OpeningRecord;
   paintPreparation?: PaintPreparation;
   paintResult?: PaintResult;
   projectId: string;
@@ -331,6 +342,7 @@ export interface Draft {
   inverseChanges: Change[];
 }
 export interface Candidate {
+  opening?: OpeningSummary;
   candidateId: string;
   draftId: string;
   draftVersion: number;
@@ -472,6 +484,7 @@ const changes = {
 export const commands = {
   ...paintCommands,
   ...geometryCommands,
+  ...openingCommands,
   "riloom.asset.import": {
     scope: "project",
     kind: "prepare",
@@ -702,6 +715,7 @@ export const requestSchema = (command: CommandName) => {
       "riloom.project.prepareDraft",
       "riloom.project.apply",
       "riloom.authoring.geometry.prepare",
+      "riloom.authoring.opening.review",
       "riloom.authoring.paint.register",
       "riloom.authoring.paint.receive",
       "riloom.authoring.paint.run",

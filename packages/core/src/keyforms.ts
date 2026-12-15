@@ -72,7 +72,7 @@ function pointsOf(
 
 // Multiplying all normalized coordinates by the same positive LCD preserves
 // both relative volume and nearest-key ordering. Do not square tiny doubles.
-function normalizedScale(axes: Parameter[]) {
+export function normalizedScale(axes: Parameter[]) {
   const spans = axes.map((p) => units(p.max) - units(p.min));
   const multiple = spans.reduce((a, b) => (a / gcdInt(a, b)) * b, 1n);
   return spans.map((s) => multiple / s);
@@ -280,13 +280,14 @@ export function resolvedPose(
   );
 }
 
-function gridWeights(
+export function gridCell(
   k: Extract<Keyform, { mode: "grid-linear" }>,
   q: number[],
 ) {
   let stride = 1,
     first = 0;
-  const strides: number[] = [];
+  const strides: number[] = [],
+    lower: number[] = [];
   const ratios = k.coordinates.map((keys, i) => {
     let x = q[i]!;
     if (x < keys[0]! || x > keys.at(-1)!) {
@@ -304,6 +305,7 @@ function gridWeights(
       if (keys[m]! <= x) lo = m;
       else hi = m;
     }
+    lower.push(lo);
     first += lo * stride;
     strides.push(stride);
     stride *= keys.length;
@@ -312,6 +314,13 @@ function gridWeights(
       units(keys[hi]!) - units(keys[lo]!),
     );
   });
+  return { first, strides, lower, ratios };
+}
+function gridWeights(
+  k: Extract<Keyform, { mode: "grid-linear" }>,
+  q: number[],
+) {
+  const { first, strides, ratios } = gridCell(k, q);
   const weights = [];
   for (let corner = 0; corner < 2 ** q.length; corner++) {
     let index = first,

@@ -6,6 +6,8 @@ import {
   type Page,
 } from "playwright";
 import { PNG } from "pngjs";
+import { prepareGeometry } from "../packages/authoring/dist/index.js";
+import type { Change } from "../packages/contracts/dist/index.js";
 import { iccp, withChunks, colorPsd } from "./color-fixtures.js";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -503,49 +505,9 @@ it("reopens A after A, B, A and reuses that candidate across an unrelated revisi
   await open();
   await marked(0);
   expect(await picker.inputValue()).toBe(chosen);
-  const scope = {
-    projectId,
-    expectedStorageGeneration: before.storageGeneration,
-  };
-  const draft = success(
-    await client.execute(
-      request(
-        "riloom.project.saveDraft",
-        {
-          draftId: crypto.randomUUID(),
-          editorId: "other",
-          baseRevision: before.revision,
-          baseStateHash: before.stateHash,
-          editGeneration: 1,
-          changes: [{ type: "addParameter", after: parameter() }],
-        },
-        { ...scope, expectedDraftVersion: 0 },
-      ),
-    ),
-  ).result.draft as Draft;
-  const draftScope = { ...scope, expectedDraftVersion: draft.draftVersion };
-  const candidate = success(
-    await client.execute(
-      request(
-        "riloom.project.prepareDraft",
-        { draftId: draft.draftId },
-        draftScope,
-      ),
-    ),
-  ).result.candidate as Candidate;
-  success(
-    await client.execute(
-      request(
-        "riloom.project.apply",
-        { draftId: draft.draftId, candidateId: candidate.candidateId },
-        {
-          ...draftScope,
-          expectedRevision: before.revision,
-          expectedStateHash: before.stateHash,
-        },
-      ),
-    ),
-  );
+  await otherEdit(client, before, [
+    { type: "addParameter", after: parameter() },
+  ]);
   await button("复用返回图并重新准备").waitFor();
   expect(await picker.inputValue()).toBe(chosen);
   await button("复用返回图并重新准备").click();
@@ -775,11 +737,17 @@ it("keeps loaded pixels visible and retries only the failed viewport read", asyn
   expect(reads[2]).toBe(reads[1]);
 });
 
-async function samplePixel(page: Page, x: number, y: number, zoom = 1) {
+async function samplePixel(
+  page: Page,
+  x: number,
+  y: number,
+  zoom = 1,
+  label = "模型画布",
+) {
   return page.evaluate(
-    ({ x, y, zoom }) => {
+    ({ x, y, zoom, label }) => {
       const canvas = document.querySelector<HTMLCanvasElement>(
-        '[aria-label="模型画布"]',
+        'canvas[aria-label="' + label + '"]',
       )!;
       const gl = canvas.getContext("webgl2")!;
       const old = gl.getParameter(
@@ -814,7 +782,7 @@ async function samplePixel(page: Page, x: number, y: number, zoom = 1) {
       gl.deleteFramebuffer(target);
       return [...data];
     },
-    { x, y, zoom },
+    { x, y, zoom, label },
   );
 }
 function sizedImage(
@@ -2021,3 +1989,197 @@ it("uses indexed WebGL triangles and falls back to exact addresses for vertices 
       .toBe(selected);
   }
 });
+
+async function otherEdit(
+  client: RiloomClient,
+  before: ProjectState,
+  changes: Change[],
+) {
+  const { projectId } = before.model;
+  const scope = {
+    projectId,
+    expectedStorageGeneration: before.storageGeneration,
+  };
+  const draft = success(
+    await client.execute(
+      request(
+        "riloom.project.saveDraft",
+        {
+          draftId: crypto.randomUUID(),
+          editorId: "other",
+          baseRevision: before.revision,
+          baseStateHash: before.stateHash,
+          editGeneration: 1,
+          changes,
+        },
+        { ...scope, expectedDraftVersion: 0 },
+      ),
+    ),
+  ).result.draft as Draft;
+  const draftScope = { ...scope, expectedDraftVersion: draft.draftVersion };
+  const candidate = success(
+    await client.execute(
+      request(
+        "riloom.project.prepareDraft",
+        { draftId: draft.draftId },
+        draftScope,
+      ),
+    ),
+  ).result.candidate as Candidate;
+  success(
+    await client.execute(
+      request(
+        "riloom.project.apply",
+        { draftId: draft.draftId, candidateId: candidate.candidateId },
+        {
+          ...draftScope,
+          expectedRevision: before.revision,
+          expectedStateHash: before.stateHash,
+        },
+      ),
+    ),
+  );
+}
+it("makes an opening, locates dynamic occlusion, previews both sides, resumes after another edit and undoes the split", async () => {
+  const { page, client, projectId } = await setup();
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  const action = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  const dialog = page.getByRole("dialog", { name: "衣口分层" });
+  const button = (name: string) =>
+    dialog.getByRole("button", { name, exact: true });
+  const color = async (y: number, channel: number, label = "衣口合成画布") => {
+    await page
+      .locator('canvas[aria-label="' + label + '"][data-ready="true"]')
+      .waitFor();
+    await expect
+      .poll(async () => (await samplePixel(page, 128, y, 1, label))[channel], {
+        timeout: 10000,
+      })
+      .toBeCloseTo(1, 3);
+  };
+  await openProject(page);
+  await importImage(page, "脖颈", image(0, 0, 255, 255));
+  await importImage(page, "翻领", image(255, 0, 0, 255));
+  await action("应用草稿").click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  const start = await read();
+  const [body, cloth] = start.model.drawItems!;
+  const bend = parameter("bend", "转头");
+  const geometry = prepareGeometry({ ...start.model, parameters: [bend] }, [
+    { op: "grid", drawItemId: body!.id, meshId: "neck", columns: 2, rows: 2 },
+    {
+      op: "setKeyform",
+      id: "neck",
+      target: "drawOrder",
+      keyform: {
+        id: "order",
+        algorithm: "riloom.deformation/1",
+        target: "drawOrder",
+        mode: "grid-linear",
+        axes: ["bend"],
+        coordinates: [[0, 1, 2, 18]],
+        values: [[0], [1.5], [0], [0]],
+        outside: "clamp-axis",
+      },
+    },
+  ]);
+  await otherEdit(client, start, [
+    { type: "addParameter", after: bend },
+    ...geometry.changes,
+  ]);
+  await page.reload();
+  await action("翻领").click();
+  await action("衣口分层").click();
+  await dialog.getByLabel("完整衣料").selectOption(cloth!.id);
+  expect(await dialog.getByLabel("中间绘画").inputValue()).toBe(body!.id);
+  await button("保护前沿").click();
+  await dialog
+    .getByRole("group", { name: "衣口画布 · 选区画面" })
+    .press("Space");
+  await dialog.getByText("1 个保护轮廓").waitFor();
+  await button("检查并准备分层").click();
+  await dialog.getByText(/衣口穿层/).waitFor();
+  expect(await dialog.getByLabel("转头", { exact: true }).inputValue()).toBe(
+    "1",
+  );
+  await color(144, 2);
+  const order = dialog.getByLabel("前沿层号");
+  await order.fill("3");
+  await order.press("Enter");
+  await color(144, 0);
+  await button("检查并准备分层").click();
+  await button("应用分层候选").waitFor();
+  await dialog.getByText("保护 1 纹素", { exact: true }).waitFor();
+  await color(112, 2);
+  await color(144, 0);
+  await button("只看衣口").click();
+  await button("暂隐中间绘画").click();
+  await color(112, 0);
+  await color(144, 0);
+  await button("暂隐中间绘画").click();
+  await color(112, 2);
+  await button("原稿").click();
+  await color(112, 0);
+  await button("后沿素材").click();
+  await dialog.getByRole("group", { name: "衣口画布 · 工作原图" }).waitFor();
+  await button("前沿素材").click();
+  await button("合成候选").click();
+  await button("下一处").click();
+  const review = dialog.getByLabel("视觉评审");
+  expect(await review.inputValue()).toBe("unreviewed");
+  await review.selectOption("accepted");
+  await dialog.getByText("草稿 v2").waitFor();
+  const previous = await dialog.getByLabel("衣口草稿").inputValue();
+  await button("稍后继续").click();
+  await page.reload();
+  await action("衣口分层").click();
+  await button("应用分层候选").waitFor();
+  expect(await review.inputValue()).toBe("accepted");
+  const before = await read();
+  await otherEdit(client, before, [
+    { type: "addParameter", after: parameter() },
+  ]);
+  await button("保留设置并重新准备").waitFor();
+  expect(await button("应用分层候选").isDisabled()).toBe(true);
+  await button("保留设置并重新准备").click();
+  await dialog.getByText("草稿 v1").waitFor();
+  expect(await dialog.getByLabel("衣口草稿").inputValue()).not.toBe(previous);
+  expect(await review.inputValue()).toBe("unreviewed");
+  await page.setViewportSize({ width: 720, height: 740 });
+  await button("应用分层候选").click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await color(112, 2, "模型画布");
+  await color(144, 0, "模型画布");
+  expect((await read()).model.parameters).toEqual([bend, parameter()]);
+  await action("撤销").click();
+  await color(112, 0, "模型画布");
+  await action("重做").click();
+  await color(112, 2, "模型画布");
+  await page.reload();
+  await action("翻领 · 前沿").waitFor();
+  await color(112, 2, "模型画布");
+  await action("翻领 · 前沿").click();
+  await action("衣口分层").click();
+  await button("调整这组前后沿").click();
+  await dialog.getByText("调整已有分层", { exact: true }).waitFor();
+  const position = dialog.getByLabel("直线位置");
+  await position.fill("8");
+  await position.press("Enter");
+  await button("检查并准备分层").click();
+  await dialog.getByText(/已复验原分层/).waitFor();
+  await color(112, 0);
+  await button("应用分层候选").click();
+  await dialog.waitFor({ state: "hidden" });
+  expect((await read()).model.drawItems).toHaveLength(3);
+  await color(112, 0, "模型画布");
+  expect(errors).toEqual([]);
+}, 120000);

@@ -140,7 +140,7 @@ export function controllerChain(
 }
 
 export function validateGeometry(model: ProjectModel) {
-  if (model.formatVersion !== geometryFormat) {
+  if (model.formatVersion < geometryFormat) {
     if (model.meshes !== undefined || model.controllers !== undefined)
       geometryError(model.projectId, "当前工程格式不支持几何数据");
     return;
@@ -241,7 +241,7 @@ export function replaceGeometry(
 ): GeometryChange {
   const items: (Mesh | Controller)[] | undefined =
     change.type === "replaceMesh" ? model.meshes : model.controllers;
-  if (!items || model.formatVersion !== geometryFormat)
+  if (!items || model.formatVersion < geometryFormat)
     geometryError(model.projectId, "请先升级几何格式");
   const { before, after } = change;
   if (!before && !after) geometryError(model.projectId, "几何操作缺少目标");
