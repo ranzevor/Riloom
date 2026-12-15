@@ -519,7 +519,7 @@ export class PaintSession {
       );
       await this.submit(request, async (result) => {
         this.storage.removeItem(this.pointer);
-        this.editor.acceptPaint(
+        this.editor.acceptPainting(
           result.project as ProjectState,
           draft.paintPreparation!.drawItemId,
         );

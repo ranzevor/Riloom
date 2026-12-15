@@ -345,6 +345,50 @@ const prepared = await client.execute(request);
 
 几何检查失败时事务不发布新草稿或候选，失败回执的 result.changes 为空。查看 error.details 中的对象、面片、祖先控制或最大误差。精确证明失败后可调整输入，或明确选定采样范围与容差后再准备。应用冲突保留已准备的草稿。重新取得工程状态，核对相关对象后在新基线上准备。
 
+<a id="opening-commands"></a>
+
+### 衣口分层与动态遮挡
+
+[衣口命令](../../packages/contracts/src/opening.ts)使用命令版本 1.0.0、工程作用域和当前 expectedStorageGeneration。CLI 使用 `opening prepare|review|apply|discard --project <id> --input <file> --request-id <id>`。所有命令均传入 `--workspace`。文件为平铺的 JSON 对象，包含存储世代、对应前提和下表的业务参数，projectId 和 requestId 由命令行提供。读取使用 `opening get --project <id> --draft <draftId>`。
+
+| 命令 | 参数及结果 |
+| --- | --- |
+| `riloom.authoring.opening.prepare` | editorId、sourceRevision、sourceStateHash 和 recipe。返回 draft、candidate、backImageRef、frontImageRef 及 sourceChanges。两个 PNG 可按引用分段读取。相同请求重投返回原候选 |
+| `riloom.project.getDraft` | draftId。衣口草稿返回 base、draft、candidate 与相对当前工程的 sourceChanges。draft.opening 含配方、分层计数和 check.samples |
+| `riloom.evaluate.pose` | draftId、draftVersion 和 pose。读指定草稿的世界顶点、UV、控制及层号 |
+| `riloom.authoring.opening.review` | draftId、candidateId 和 visualReview，封套传 expectedDraftVersion。可选 unreviewed、accepted、needs-revision。返回更新后的草稿与候选版本，工程修订不变 |
+| `riloom.project.apply` | draftId、candidateId，封套传最新 expectedDraftVersion、来源 expectedRevision 与 expectedStateHash。一次应用整个候选 |
+| `riloom.project.discardDraft` | draftId 和封套的 expectedDraftVersion，终结所选草稿。已应用的分层通过工程撤销恢复 |
+
+[SDK 助手](../../packages/sdk/src/opening.ts)构造同一请求。以下示例的 state 来自 project.get，fabric 和 body 是同一修订中的两幅绘画，衣料画框宽 48、高 32。切线沿 X 轴前进，前沿取切线下方。
+
+```ts
+const scope = {
+  projectId: state.model.projectId,
+  expectedStorageGeneration: state.storageGeneration,
+};
+const prepared = await client.execute(openingPrepareRequest({
+  ...scope, requestId: crypto.randomUUID(), editorId: "tailor",
+  sourceRevision: state.revision, sourceStateHash: state.stateHash,
+  recipe: {
+    fabricId: fabric.id, bodyId: body.id,
+    backOrder: body.drawOrder - 1, frontOrder: body.drawOrder + 1,
+    cut: {
+      axis: "x", front: "positive",
+      points: [{x: 0, y: 14}, {x: 24, y: 18}, {x: 48, y: 14}],
+    },
+  },
+}));
+```
+
+recipe 可加 frontProtection 和 backProtection，每项为多边形顶点数组。共同遵循[纹素归属与采样规则](authoring-and-evaluation.md#opening-sampling)。联合运动可传 `sampling: {poses: [{turn: 0, lift: 0}, {turn: 18, lift: 1}], steps: 2, tolerance: 0.25, maxSamples: 256, landmarks: [{kind: "defect", at: 0.3}]}`。参数键使用工程中的 ID。landmarks.kind 可选 defect、extremum 和 step。steps 默认为 1，未设 tolerance 时保留固定采样，maxSamples 默认和上限均为 4096。
+
+check.samples 按后沿、中间绘画、前沿的顺序给出 orders、sequence 和 visible。sequence 是三者在隔离组合成中的相对序号。visible 记录绘画和各级组的显隐与透明度开关。穿层时诊断含对象、轨迹位置、pose、层号与次序。采样不完整时 complete 为 false，uncovered 列出未覆盖的位置，超出可展开容量时另给 uncoveredRange。requiredAtLeast 表示目前可以确定的样本数下界。必检时刻碰撞时应在诊断区间增加轨迹锚点。显式参数不存在或越界时拒绝准备。失败的准备不产生可应用的变更。
+
+确认视觉结果时，向 openingReviewRequest 传入 scope、独立 requestId、draftId、candidateId、expectedDraftVersion 和 visualReview。应用时使用 openingApplyRequest，传入相同目标、新请求身份、评审后的草稿版本、expectedRevision 和 expectedStateHash。应用后，前后沿可分别成为下一工位的输入。
+
+重新准备使用当前来源修订和状态身份，以 `reuse: {draftId, draftVersion}` 代替 recipe。依赖变化时返回 REVISION_CONFLICT 和 sourceChanges。当前轨迹参数和必须保留的原分层轨迹参数分别检查，check.replayAxes 列出复验所需参数。调整已应用的配对分层时，复制原 recipe 并加 `repair: {draftId, backId}`，保留原 fabricId 和 bodyId。服务复用两侧当前对象，重新切分完整衣料，沿 check.ranges 中保留的原轨迹复验当前关键形与原有姿态。在新增检查之外重放的样本带 replay 标记。以上两条路径均创建独立候选，视觉评审从 unreviewed 开始。
+
 ### 编辑操作族
 
 ChangeSet 包含 add/remove/update 对象、replaceMesh、setKeyform、setCurve、setPhysics、setVariantGroup 和 reparent 等有类型操作。每个操作给对象 ID、字段前提和完整新值；重布网把顶点、UV、索引及关键形映射作为一个不可拆的变更组。删除先计算引用闭包；需要级联时在候选差异中列清。逆操作保存原值和前提，应用后验证全部引用与层级不变量。

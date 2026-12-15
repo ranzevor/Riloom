@@ -19,7 +19,7 @@ The design connects two ways of working. Riloom Studio provides a canvas-centere
 <a id="status"></a>
 ## Project status
 
-The project is developing **M2 artwork and free-form authoring**. Project creation, PNG and layered 8-bit RGB PSD import, ICC color management, raster masks on layers and nested groups, group rendering, full-frame PNG paint round trips, mesh and UV editing, remeshing, rotation and warp controls, multi-axis keyforms, draft saving, candidate application, shared undo and redo, reopening, and project backup and recovery are implemented. Studio, MCP, CLI, and SDK clients share one local workspace service.
+The project is developing **M2 artwork and free-form authoring**. Project creation, PNG and layered 8-bit RGB PSD import, ICC color management, raster masks on layers and nested groups, group rendering, full-frame PNG paint round trips, mesh and UV editing, remeshing, rotation and warp controls, multi-axis keyforms, garment opening splits and dynamic occlusion checks, draft saving, candidate application, shared undo and redo, reopening, and project backup and recovery are implemented. Studio, MCP, CLI, and SDK clients share one local workspace service.
 
 The first version progresses through the project foundation, free-form authoring, expression and repair workflows, and native integration with standalone delivery. See the [roadmap](docs/project/roadmap.md) for each stage and its completion criteria.
 
@@ -54,6 +54,8 @@ For artwork with embedded ICC profiles, select a layer and open “比较颜色�
 Select the sail (船帆) in the paper boat and open “网格与控制”. Create a mesh and drag its vertices. Under “控制”, add a rotation control or a warp cage. Add a parameter and create a vertex displacement keyform. Select each key to edit its shape, then move the preview slider to inspect the interpolation. Compare the draft with the original and apply it. [Geometry workflow](docs/design/studio.md#geometry-workflow) · [Geometry commands and SDK](docs/reference/commands-and-tasks.md#geometry-commands)
 
 Select an applied drawing and open “补画” above the canvas. Mark the editable and protected areas, choose “准备补画”, and download the editable copy and selection preview. Edit the copy in a drawing app and save a new sRGB PNG with the original dimensions and bit depth. In the same paint draft, use “导入补画结果” to compare the assembled image and differences before applying. Protected and unselected pixels retain their original working values. A local solid fill is also available by explicit selection. [Studio workflow](docs/design/studio.md#paint-workflow) · [Commands and SDK](docs/reference/commands-and-tasks.md#paint-and-draft-commands)
+
+To try a garment opening with the [masked window](tests/fixtures/masked-window.psd), apply the import, select 蓝光 as the fabric and open “衣口分层”. Choose 底色 as the middle drawing. Adjust the cut and protected areas, then use “分层预演” to inspect the overlap. Choose “检查并准备分层” to compare the candidate with the original. Apply it or keep the draft for later. [Opening workflow](docs/design/studio.md#opening-workflow) · [Commands and SDK](docs/reference/commands-and-tasks.md#opening-commands)
 
 Use “备份与恢复” in the top bar to create, import, and restore project backups. Restoration publishes a new project directory and reopens it. Other clients reopen the project to use the restored storage generation.
 

@@ -21,6 +21,7 @@ export function Viewport({
   pose,
   focusPoints,
   controlsHost,
+  previewBuffers,
   onPick,
   label = "模型画布",
 }: {
@@ -30,6 +31,7 @@ export function Viewport({
   overlay?: (view: ViewTransform) => ReactNode;
   pose?: Pose;
   controlsHost?: HTMLElement | null;
+  previewBuffers?: ReadonlyMap<string, Uint8Array> | undefined;
   focusPoints?: (view: ViewTransform) => Iterable<[number, number]>;
   onPick?: (id: string) => void;
   label?: string;
@@ -75,6 +77,8 @@ export function Viewport({
       if (!references.has(digest)) reads.delete(digest);
     setLoadError(null);
     const requests = Array.from(references, async ([digest, reference]) => {
+      const local = previewBuffers?.get(digest);
+      if (local) return [digest, local] as const;
       const read = reads.get(digest) ?? editor.readPixels(reference, projectId);
       reads.set(digest, read);
       return [digest, await read] as const;
@@ -102,7 +106,16 @@ export function Viewport({
     return () => {
       active = false;
     };
-  }, [assets, drawItems, groups, editor, projectId, reads, loadAttempt]);
+  }, [
+    assets,
+    drawItems,
+    groups,
+    editor,
+    projectId,
+    reads,
+    loadAttempt,
+    previewBuffers,
+  ]);
   useEffect(() => {
     const element = canvas.current!;
     const draw = () => {

@@ -19,7 +19,7 @@ Riloom 面向角色美术、模型制作者和自动化工具开发者，将分�
 <a id="status"></a>
 ## 当前阶段
 
-当前推进 **M2 素材与自由制作**。已实现工程创建、PNG 与 8 位 RGB 分层 PSD 导入、ICC 色彩管理、像素与嵌套分组遮罩、分组视口、全画框 PNG 补画往返、网格和 UV 编辑、重布网、旋转与变形笼、多轴关键形、草稿保存、候选应用、共享撤销重做、保存重开及工程备份恢复。Studio、MCP、CLI 和 SDK 共用本地工作区服务。
+当前推进 **M2 素材与自由制作**。已实现工程创建、PNG 与 8 位 RGB 分层 PSD 导入、ICC 色彩管理、像素与嵌套分组遮罩、分组视口、全画框 PNG 补画往返、网格和 UV 编辑、重布网、旋转与变形笼、多轴关键形、衣口分层与动态遮挡检查、草稿保存、候选应用、共享撤销重做、保存重开及工程备份恢复。Studio、MCP、CLI 和 SDK 共用本地工作区服务。
 
 首版按“工程底座 → 自由制作 → 表现与返修 → 原生适配与独立交付”推进。各阶段的范围和完成条件见[实施路线图](docs/project/roadmap.md)。
 
@@ -54,6 +54,8 @@ pnpm start -- studio --workspace ./.local/workspace
 选择“纸舟”的“船帆”，打开“网格与控制”。创建网格并拖动顶点，在“控制”中添加旋转或变形笼。添加参数后，可为顶点位移创建关键形，逐个定位键位并调整形状。拖动预览滑杆查看插值，对照原稿后应用草稿。[几何制作步骤](docs/design/studio.md#geometry-workflow) · [几何命令和 SDK](docs/reference/commands-and-tasks.md#geometry-commands)
 
 选中已应用的绘画，打开画布上方的“补画”。标出可编辑区和保护区，选择“准备补画”，下载编辑副本和选区预览。在绘图软件中编辑副本，按原尺寸、位深和 sRGB 另存为 PNG。回到同一份补画草稿，选择“导入补画结果”，对照最终画面和差异后应用。保护区和选区外沿用原工作像素。也可显式选择本地纯色填充。[补画操作](docs/design/studio.md#paint-workflow) · [命令和 SDK](docs/reference/commands-and-tasks.md#paint-and-draft-commands)
+
+试做衣口分层时，可用已应用的[双层窗](tests/fixtures/masked-window.psd)代替角色素材。选中“蓝光”，打开“衣口分层”，以“底色”为中间绘画。调整切线和保护区，切换“分层预演”查看遮挡。选择“检查并准备分层”，对照原稿与合成候选，再应用或保留草稿。[分层操作](docs/design/studio.md#opening-workflow) · [命令和 SDK](docs/reference/commands-and-tasks.md#opening-commands)
 
 顶栏“备份与恢复”可创建、导入和恢复工程备份。恢复使用新工程目录，并自动重新打开工程。其他客户端通过重新打开工程接入新的存储世代。
 

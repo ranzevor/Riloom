@@ -89,6 +89,8 @@
         "core",
         "image",
         "authoring",
+        "evaluation",
+        "renderer",
         "adapters/image-provider",
         "application",
         "storage",

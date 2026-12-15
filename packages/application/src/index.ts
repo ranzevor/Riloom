@@ -60,6 +60,16 @@ export { dispatchPaintJob, pendingJob } from "./paint-jobs.js";
 export { validatePreparation, validatePaintCandidate } from "./paint.js";
 export type { PaintWork, PaintAssembly } from "./paint-work.js";
 
+import {
+  openingWork,
+  openingInfo,
+  openingCandidate,
+  publishOpening,
+  reviewOpening,
+  validateOpeningCandidate,
+  type OpeningPublication,
+} from "./opening.js";
+export { validateOpeningCandidate, openingCandidate } from "./opening.js";
 interface ArtworkPlan {
   key: string;
   inputHash: StateHash;
@@ -125,6 +135,8 @@ function importBase(
 ) {
   const args = request.arguments;
   const previous = args.draftId ? tx.draft(args.draftId as string) : null;
+  if (previous?.kind === "opening")
+    throw new RiloomError("INVALID_INPUT", "请在普通编辑草稿中导入素材");
   if (previous?.kind === "paint")
     throw new RiloomError("INVALID_INPUT", "请使用补画回导命令更新补画草稿");
   if (previous)
@@ -164,6 +176,11 @@ function draftBase(tx: ProjectTransaction, request: CommandRequest) {
   const old = tx.draft(fields.draftId);
   if (old) {
     requireDraft(tx, fields.draftId, request.expectedDraftVersion);
+    if (old.kind === "opening")
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "衣口候选只能通过分层操作重新准备",
+      );
     if (old.kind === "paint")
       throw new RiloomError("INVALID_INPUT", "补画准备与草稿种类在创建后固定");
     if (
@@ -397,7 +414,12 @@ export class Application {
             const draft = tx.draft(request.arguments.draftId as string);
             if (!draft) throw new RiloomError("NOT_FOUND", "草稿不存在");
             const base = tx.modelAt(draft.baseRevision);
-            result = { draft, base, ...paintInfo(tx, draft, base) };
+            result = {
+              draft,
+              base,
+              ...paintInfo(tx, draft, base),
+              ...openingInfo(tx, draft, base),
+            };
             break;
           }
           case "riloom.project.listDrafts":
@@ -423,6 +445,7 @@ export class Application {
     if (active && !sameHash(active.inputHash, inputHash))
       throw new RiloomError("REQUEST_ID_REUSED", "请求标识已用于另一组输入");
     if (
+      request.command === "riloom.authoring.opening.prepare" ||
       (request.command === "riloom.authoring.paint.prepare" &&
         !request.arguments.reuse) ||
       request.command === "riloom.authoring.paint.receive"
@@ -442,9 +465,11 @@ export class Application {
               if (storageGeneration !== initial)
                 throw new RiloomError(
                   "PERMISSION_DENIED",
-                  "补画期间工程存储已变化",
+                  "制作期间工程存储已变化",
                 );
               requireStorage(tx, request, storageGeneration);
+              if (request.command === "riloom.authoring.opening.prepare")
+                return openingWork(tx, request);
               return paintWork(tx, request);
             }),
         ],
@@ -452,7 +477,12 @@ export class Application {
           if (result instanceof RiloomError)
             return this.writeProject(request, inputHash, result);
           if (!("kind" in result))
-            throw new RiloomError("INTERNAL_ERROR", "缺少补画结果");
+            throw new RiloomError("INTERNAL_ERROR", "缺少制作结果");
+          if (result.kind === "opening-result")
+            return this.writeProject(request, inputHash, {
+              storageGeneration: initial,
+              opening: result,
+            });
           return this.writeProject(request, inputHash, {
             storageGeneration: initial,
             paint: result,
@@ -571,7 +601,12 @@ export class Application {
   private writeProject(
     request: CommandRequest,
     inputHash: StateHash,
-    artwork?: ImportResult | VerifiedDraft | PaintPublication | RiloomError,
+    artwork?:
+      | ImportResult
+      | VerifiedDraft
+      | PaintPublication
+      | OpeningPublication
+      | RiloomError,
   ): Receipt {
     const spec = commands[request.command as keyof typeof commands];
     const store = this.workspace.openProject(request.projectId!);
@@ -607,6 +642,12 @@ export class Application {
           }
           if (request.command === "riloom.authoring.paint.run")
             output.status = "accepted";
+          if (request.command === "riloom.authoring.opening.prepare") {
+            output.artifactRefs.push(
+              result.backImageRef as BlobRef,
+              result.frontImageRef as BlobRef,
+            );
+          }
           if (request.command.startsWith("riloom.authoring.paint.")) {
             for (const field of [
               "editImageRef",
@@ -631,7 +672,10 @@ export class Application {
           operationId,
         );
         receipt.status = "failed";
-        if (request.command === "riloom.authoring.geometry.prepare")
+        if (
+          request.command === "riloom.authoring.geometry.prepare" ||
+          request.command.startsWith("riloom.authoring.opening.")
+        )
           receipt.result = { changes: [] };
         receipt.error = {
           code: error.code,
@@ -660,12 +704,24 @@ export class Application {
     request: CommandRequest,
     operationId: string,
     imported: Change[] = [],
-    preparation?: ImportResult | VerifiedDraft | PaintPublication,
+    preparation?:
+      ImportResult | VerifiedDraft | PaintPublication | OpeningPublication,
   ): Record<string, unknown> {
     const args = request.arguments;
     const paint =
       preparation && "paint" in preparation ? preparation.paint : undefined;
     switch (request.command) {
+      case "riloom.authoring.opening.prepare":
+        return publishOpening(
+          tx,
+          request,
+          operationId,
+          preparation && "opening" in preparation
+            ? preparation.opening
+            : undefined,
+        );
+      case "riloom.authoring.opening.review":
+        return reviewOpening(tx, request, operationId);
       case "riloom.authoring.geometry.prepare": {
         const { preview, fields } = geometryDraft(tx, request);
         const saved = this.edit(
@@ -822,6 +878,8 @@ export class Application {
         args.draftId as string,
         request.expectedDraftVersion,
       );
+      if (draft.kind === "opening")
+        return { candidate: openingCandidate(tx, draft) };
       if (draft.kind === "paint")
         return { candidate: currentPaintCandidate(tx, draft) };
       const base = tx.modelAt(draft.baseRevision);
@@ -881,6 +939,8 @@ export class Application {
           throw new RiloomError("REVISION_CONFLICT", "补画候选已更新");
         cancelDraftJobs(tx, draft.draftId, operationId);
       }
+      if (draft.kind === "opening")
+        validateOpeningCandidate(tx, draft, candidate, state.model);
       const calculated = applyChanges(state.model, candidate.changes);
       verifyGeometryChanges(state.model, candidate.changes, calculated.model);
       const project = tx.apply(

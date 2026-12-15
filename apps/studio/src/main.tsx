@@ -18,10 +18,12 @@ import { BackupPanel } from "./backup-panel.js";
 import { PaintButton } from "./paint-panel.js";
 import "./style.css";
 
+const OpeningPanel = lazy(() => import("./opening-panel.js"));
 const GeometryPanel = lazy(() => import("./geometry-panel.js"));
 function Workbench({ editor }: { editor: Editor }) {
   const state = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
   const [geometry, setGeometry] = useState(false);
+  const [opening, setOpening] = useState(false);
   const [showBackups, setShowBackups] = useState(false);
   const [creating, setCreating] = useState(false),
     [name, setName] = useState("新工程"),
@@ -173,6 +175,20 @@ function Workbench({ editor }: { editor: Editor }) {
           </button>
         </div>
       </header>
+      {opening && state.project && (
+        <Suspense fallback={<span role="status">加载衣口分层…</span>}>
+          <OpeningPanel
+            key={
+              state.project.model.projectId +
+              ":" +
+              state.project.storageGeneration
+            }
+            editor={editor}
+            state={state}
+            close={() => setOpening(false)}
+          />
+        </Suspense>
+      )}
       {geometry && state.project && (
         <Suspense fallback={<span role="status">加载几何编辑器…</span>}>
           <GeometryPanel
@@ -296,6 +312,15 @@ function Workbench({ editor }: { editor: Editor }) {
               onClick={() => setGeometry(true)}
             >
               网格与控制
+            </button>
+          )}
+          {state.project && (
+            <button
+              className="geometry-trigger"
+              disabled={busy}
+              onClick={() => setOpening(true)}
+            >
+              衣口分层
             </button>
           )}
           {state.project && (

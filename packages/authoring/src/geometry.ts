@@ -385,13 +385,13 @@ function hasNewSurface(a: Mesh, b: Mesh) {
 export function prepareGeometry(source: ProjectModel, edits: GeometryEdit[]) {
   if (
     !edits.length ||
-    edits.length + Number(source.formatVersion !== geometryFormat) >
+    edits.length + Number(source.formatVersion < geometryFormat) >
       maxDraftChanges
   )
     geometryError(source.projectId, "请提供有效数量的几何编辑");
   const changes: Change[] = [];
   let current = source;
-  if (current.formatVersion !== geometryFormat) {
+  if (current.formatVersion < geometryFormat) {
     const update: Change = {
       type: "setFormat",
       before: current.formatVersion,

@@ -47,10 +47,16 @@ function psdProfile(doc: LayeredPsd): SourceProfile | undefined {
 interface VerificationInput extends Omit<ArtworkInput, "gamutPolicy"> {
   entries: Artwork[];
 }
-export type ArtworkJob = ArtworkInput | VerificationInput | PaintWork;
+import {
+  computeOpening,
+  type OpeningWork,
+  type OpeningProduct,
+} from "./opening.js";
+export type ArtworkJob =
+  ArtworkInput | VerificationInput | PaintWork | OpeningWork;
 export type PreparedArtwork = ReturnType<typeof decodeArtwork>;
 export type ArtworkResult =
-  PreparedArtwork | { legacyKeys: string[] } | PaintWorkResult;
+  PreparedArtwork | { legacyKeys: string[] } | PaintWorkResult | OpeningProduct;
 
 export function prepareArtwork(
   input: ArtworkInput,
@@ -67,6 +73,7 @@ export function prepareArtwork(
   provide?: ImageProvider,
 ): ArtworkResult {
   try {
+    if (input.format === "opening") return computeOpening(input);
     if (input.format === "paint") return computePaint(input, provide);
     return "entries" in input
       ? verifySource(input, decodePsd)
@@ -406,6 +413,11 @@ export function artworkChecks(
     for (const value of values) {
       const key = sourceKey(value);
       if (known.has(key)) continue;
+      if ("pixels" in value && value.opening)
+        throw new RiloomError(
+          "INVALID_INPUT",
+          "衣口派生素材只能通过分层候选创建",
+        );
       if ("pixels" in value && value.paint)
         throw new RiloomError(
           "INVALID_INPUT",

@@ -4,6 +4,7 @@ import {
   RiloomError,
   maxImagePixels,
   type PaintSelection,
+  type OpeningRecipe,
   type PaintPoint,
   type PaintDifference,
   type PaintFrame,
@@ -73,14 +74,19 @@ function span(mask: Uint8Array, row: number, left: number, right: number) {
 
 // Half-open edges contribute crossings once. Inclusive spans, horizontal
 // edges and upper vertices also admit centers exactly on a contour.
-function rasterize(width: number, height: number, paths: PaintPoint[][]) {
+function rasterizePaths(
+  width: number,
+  height: number,
+  paths: PaintPoint[][],
+  extra = 0,
+) {
   const mask = new Uint8Array(width * height);
   const edges: Edge[] = [];
   let vertices = 0,
     visits = 0;
   for (const path of paths) {
     vertices += path.length;
-    if (vertices > 4096)
+    if (vertices > 4096 + extra)
       throw new RiloomError("RESOURCE_LIMIT", "每组选区最多使用 4096 个顶点");
     if (
       path.length < 3 ||
@@ -164,8 +170,8 @@ export function rasterizeSelection(
   )
     throw new RiloomError("INVALID_INPUT", "补画尺寸须在 800 万像素以内");
   return {
-    editable: rasterize(width, height, selection.editable),
-    protected: rasterize(width, height, selection.protected),
+    editable: rasterizePaths(width, height, selection.editable),
+    protected: rasterizePaths(width, height, selection.protected),
   };
 }
 
@@ -316,5 +322,137 @@ export function paintSourceChanges(
 }
 
 export * from "./remesh.js";
+export * from "./opening.js";
+export * from "./occlusion.js";
+export { inspectOpeningSurface } from "./opening-surface.js";
+
+// Construct just one side of the cut. Complementing it, rather than
+// rasterizing the opposite polygon separately, gives each center one owner.
+export function openingMasks(
+  frame: Pick<PaintFrame, "width" | "height">,
+  recipe: OpeningRecipe,
+) {
+  const { width, height } = frame;
+  const { points, axis, front } = recipe.cut;
+  const end = axis === "x" ? width : height;
+  const limit = axis === "x" ? height : width;
+  const error = (
+    message: string,
+    details: Record<string, number> = {},
+  ): never => {
+    throw new RiloomError("INVALID_INPUT", message, {
+      objectId: recipe.fabricId,
+      ...details,
+      changes: [],
+    });
+  };
+  if (
+    !Number.isSafeInteger(width) ||
+    !Number.isSafeInteger(height) ||
+    width < 1 ||
+    height < 1 ||
+    width * height > maxImagePixels
+  )
+    error("衣料尺寸须在 800 万像素以内");
+  if (points.length < 2) error("请在衣料画框上标出至少两个切线点");
+  const path = points.slice();
+  if (path[0]![axis] > path.at(-1)![axis]) path.reverse();
+  for (const [index, p] of path.entries()) {
+    if (
+      !Number.isFinite(p.x) ||
+      !Number.isFinite(p.y) ||
+      p.x < 0 ||
+      p.y < 0 ||
+      p.x > width ||
+      p.y > height ||
+      (index > 0 && p[axis] <= path[index - 1]![axis])
+    )
+      error("切线点须位于源画框内，并沿选定方向依次排列", { index });
+  }
+  const first = path[0]!,
+    last = path.at(-1)!;
+  if (first[axis] > 0) path.unshift({ ...first, [axis]: 0 });
+  if (last[axis] < end) path.push({ ...last, [axis]: end });
+  const corner = (n: number) =>
+    axis === "x" ? { x: n, y: limit } : { x: limit, y: n };
+  path.push(corner(end), corner(0));
+  function raster(paths: PaintPoint[][], extra = 0) {
+    try {
+      return rasterizePaths(width, height, paths, extra);
+    } catch (e) {
+      if (e instanceof RiloomError)
+        throw new RiloomError(e.code, e.message, {
+          ...e.details,
+          objectId: recipe.fabricId,
+          changes: [],
+        });
+      throw e;
+    }
+  }
+  const frontMask = raster([path], path.length - points.length);
+  const keepFront = raster(recipe.frontProtection ?? []);
+  const keepBack = raster(recipe.backProtection ?? []);
+  let protectedFront = 0,
+    protectedBack = 0;
+  for (let i = 0; i < frontMask.length; i++) {
+    if (keepFront[i] && keepBack[i])
+      error("前沿和后沿保护区重叠，请调整保护范围", {
+        x: i % width,
+        y: Math.floor(i / width),
+      });
+    if (keepFront[i]) {
+      frontMask[i] = 1;
+      protectedFront++;
+    } else if (keepBack[i]) {
+      frontMask[i] = 0;
+      protectedBack++;
+    } else if (front === "negative") frontMask[i] = 1 - frontMask[i]!;
+  }
+  return { frontMask, keepFront, keepBack, protectedFront, protectedBack };
+}
+
+export function splitOpening(
+  source: Uint8Array,
+  frame: Pick<PaintFrame, "width" | "height">,
+  bitDepth: 8 | 16,
+  recipe: OpeningRecipe,
+) {
+  const { frontMask, protectedFront, protectedBack } = openingMasks(
+    frame,
+    recipe,
+  );
+  const stride = bitDepth === 8 ? 4 : 8;
+  if (source.byteLength !== frontMask.length * stride)
+    throw new RiloomError("DATA_CORRUPT", "衣料工作像素与源画框不一致", {
+      objectId: recipe.fabricId,
+      changes: [],
+    });
+  // Store straight channels in their original precision. Even transparent
+  // RGB is copied on the owning side. The other side remains transparent.
+  const front = new Uint8Array(source.length),
+    back = new Uint8Array(source.length);
+  let frontPixels = 0,
+    backPixels = 0;
+  for (let i = 0; i < frontMask.length; i++) {
+    const offset = i * stride,
+      target = frontMask[i] ? front : back;
+    for (let k = 0; k < stride; k++) target[offset + k] = source[offset + k]!;
+    if (source[offset + stride - 1] || (stride === 8 && source[offset + 6])) {
+      if (frontMask[i]) frontPixels++;
+      else backPixels++;
+    }
+  }
+  if (!frontPixels || !backPixels)
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "切线两侧都需要可见衣料，请调整切线或保护区",
+      { objectId: recipe.fabricId, frontPixels, backPixels, changes: [] },
+    );
+  return {
+    front,
+    back,
+    stats: { frontPixels, backPixels, protectedFront, protectedBack },
+  };
+}
 
 export { captureKey } from "./capture.js";

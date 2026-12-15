@@ -43,6 +43,7 @@ import {
   type GeometryStep,
 } from "./geometry-history.js";
 import { PaintSession } from "./paint-session.js";
+import { OpeningSession } from "./opening-session.js";
 
 export interface EditorState {
   gamutChoice: {
@@ -264,7 +265,7 @@ export class Editor {
         projectId,
       );
       for (const draft of result.items as Draft[]) {
-        if (draft.draftStatus === "editing" && draft.kind !== "paint")
+        if (draft.draftStatus === "editing" && draft.kind === undefined)
           choices.push({
             draftId: draft.draftId,
             baseRevision: draft.baseRevision,
@@ -310,7 +311,7 @@ export class Editor {
             projectId,
           );
           const saved = result.draft as Draft;
-          if (saved.draftStatus === "editing" && saved.kind !== "paint") {
+          if (saved.draftStatus === "editing" && saved.kind === undefined) {
             draft = saved;
             base = result.base as ProjectModel;
           }
@@ -875,6 +876,16 @@ export class Editor {
       this.publish({ loading: false });
     }
   }
+  openingSession() {
+    if (!this.state.project) throw new RiloomError("NOT_FOUND", "请打开工程");
+    return new OpeningSession(
+      this,
+      this.execute,
+      this.editorId,
+      this.storage,
+      this.state.project,
+    );
+  }
   paintSession() {
     if (!this.state.project) throw new RiloomError("NOT_FOUND", "请打开工程");
     return new PaintSession(
@@ -892,7 +903,7 @@ export class Editor {
     const local = this.viewModel();
     return paintSourceChanges(this.base, local, id).length > 0;
   }
-  acceptPaint(project: ProjectState, id: string) {
+  acceptPainting(project: ProjectState, id: string, label = "补画") {
     const current = this.state.project;
     if (
       !current ||
@@ -908,7 +919,7 @@ export class Editor {
     )
       this.publish({
         project,
-        error: "补画已应用。原编辑草稿已保留，可基于当前工程重新准备。",
+        error: label + "已应用。原编辑草稿已保留，可基于当前工程重新准备。",
       });
     else {
       this.acceptProject(project);
