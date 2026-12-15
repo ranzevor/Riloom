@@ -5,6 +5,7 @@ import type {
   KeyTarget,
   Mesh,
   Rotate,
+  VertexSource,
   Warp,
 } from "@riloom/contracts";
 import {
@@ -15,7 +16,17 @@ import {
 } from "@riloom/core";
 import { rotation } from "@riloom/evaluation";
 
-type Span = [number, number];
+// In addition to the support interval, carry an absolute bound on the
+// difference between evaluating a transferred point and interpolating the
+// evaluated vertices. Both paths round, so each operation costs up to one
+// Number.EPSILON times its largest magnitude, even across cancellation.
+type Span = [low: number, high: number, error?: number];
+const magnitude = ([lo, hi]: Span) => Math.max(Math.abs(lo), Math.abs(hi));
+function rounded(lo: number, hi: number, propagated: number): Span {
+  const bounds: Span = [next(lo, false), next(hi, true)];
+  bounds[2] = next(propagated + magnitude(bounds) * Number.EPSILON, true);
+  return bounds;
+}
 type Box = [Span, Span];
 const memory = new DataView(new ArrayBuffer(8));
 function next(x: number, up: boolean) {
@@ -27,31 +38,32 @@ function next(x: number, up: boolean) {
 }
 const constant = (n: number): Span => [n, n];
 function add(a: Span, b: Span): Span {
-  if (!a[0] && !a[1]) return b;
-  if (!b[0] && !b[1]) return a;
-  return [next(a[0] + b[0], false), next(a[1] + b[1], true)];
+  if (!a[0] && !a[1] && !a[2]) return b;
+  if (!b[0] && !b[1] && !b[2]) return a;
+  return rounded(a[0] + b[0], a[1] + b[1], (a[2] ?? 0) + (b[2] ?? 0));
 }
 function negative(a: Span): Span {
-  return [-a[1], -a[0]];
+  return [-a[1], -a[0], a[2] ?? 0];
 }
 function product(a: Span, b: Span): Span {
-  if (a[0] === a[1]) {
+  if (a[0] === a[1] && !a[2]) {
     if (a[0] === 0) return [0, 0];
     if (a[0] === 1) return b;
     if (a[0] === -1) return negative(b);
   }
-  if (b[0] === b[1] && (b[0] === 1 || b[0] === -1 || b[0] === 0))
+  if (!b[2] && b[0] === b[1] && (b[0] === 1 || b[0] === -1 || b[0] === 0))
     return product(b, a);
   const ps = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]];
-  return [next(Math.min(...ps), false), next(Math.max(...ps), true)];
+  return rounded(
+    Math.min(...ps),
+    Math.max(...ps),
+    magnitude(a) * (b[2] ?? 0) + magnitude(b) * (a[2] ?? 0),
+  );
 }
-function transform([[a, b], [c, d]]: Box, m: Affine): Box {
+function transform([x, y]: Box, m: Affine): Box {
   const axis = (i: 0 | 1) =>
     add(
-      add(
-        product(constant(m[i]), [a, b]),
-        product(constant(m[i + 2]!), [c, d]),
-      ),
+      add(product(constant(m[i]), x), product(constant(m[i + 2]!), y)),
       constant(m[4 + i]!),
     );
   return [axis(0), axis(1)];
@@ -120,7 +132,7 @@ function rangeOfCell(points: Box[], axis: 0 | 1, c: Warp) {
     o = units(c.origin[axis]),
     n = (axis === 0 ? c.columns : c.rows) - 1;
   const vals = points.map((b) =>
-    b[axis].map((v) => (units(v) - o) * BigInt(n)),
+    [b[axis][0], b[axis][1]].map((v) => (units(v) - o) * BigInt(n)),
   );
   const end = extent * BigInt(n);
   const min = vals.reduce((m, p) => (p[0]! < m ? p[0]! : m), vals[0]![0]!);
@@ -170,31 +182,53 @@ function warpBoxes(
     Math.min(...nodes.map((n) => n[j][0])),
     Math.max(...nodes.map((n) => n[j][1])),
   ];
-  return points.map((p) => [add(p[0], span(0)), add(p[1], span(1))]);
+  return points.map((p) => {
+    // Clamp is non-expansive. Each displacement slope is bounded by
+    // twice the largest node displacement in the selected piece.
+    const fractionError = (axis: 0 | 1, count: number) =>
+      (count - 1) * ((p[axis][2] ?? 0) / c.size[axis] + 4 * Number.EPSILON);
+    const fractions = fractionError(0, c.columns) + fractionError(1, c.rows);
+    function displaced(axis: 0 | 1) {
+      const delta = span(axis);
+      delta[2] = magnitude(delta) * (2 * fractions + 6 * Number.EPSILON);
+      return add(p[axis], delta);
+    }
+    return [displaced(0), displaced(1)];
+  });
 }
 
 export function proveAffine(
   m: Mesh,
   item: DrawItem,
   ancestors: Controller[],
+  sources: VertexSource[],
   budget: GeometryBudget,
 ) {
   budget.spend(ancestors.length * m.triangles.length * 3, m.id, "affine-proof");
   const rotations = new Map<string, ReturnType<typeof rotationBounds>>();
   for (const c of ancestors)
     if (c.mode === "rotate") rotations.set(c.id, rotationBounds(c));
+  const interpolated = new Set<number>();
+  for (const s of sources)
+    if ("triangle" in s && s.weights.filter((w) => w > 0).length > 1)
+      interpolated.add(s.triangle);
+  const key = m.keyforms.find((k) => k.target === "vertices");
+  const terms = key
+    ? key.mode === "grid-linear"
+      ? 2 ** key.axes.length
+      : key.axes.length + 1
+    : 0;
+  function local(value: number, origin: number, index: number) {
+    const rest = constant(finiteGeometry(origin + value, m.id));
+    rest[2] = (Math.abs(value) + magnitude(rest)) * Number.EPSILON;
+    const delta = bound(m, "vertices", index, 0);
+    // One transfer, a weighted product, then at most one accumulation per term.
+    delta[2] = magnitude(delta) * (terms + 2) * Number.EPSILON;
+    return add(rest, delta);
+  }
   const boxes = m.vertices.map(([x, y], i): Box =>
     transform(
-      [
-        add(
-          constant(finiteGeometry(item.x + x, m.id)),
-          bound(m, "vertices", i * 2, 0),
-        ),
-        add(
-          constant(finiteGeometry(item.y + y, m.id)),
-          bound(m, "vertices", i * 2 + 1, 0),
-        ),
-      ],
+      [local(x, item.x, i * 2), local(y, item.y, i * 2 + 1)],
       m.binding,
     ),
   );
@@ -218,5 +252,13 @@ export function proveAffine(
       }
       pts = pts.map((p) => transform(p, c.binding));
     }
+    if (
+      interpolated.has(i) &&
+      pts.some((p) => p.some((v) => (v[2] ?? 0) > 1e-9))
+    )
+      geometryError(m.id, "存储精度不足以证明整个支持域内的精确保留", {
+        triangle: i,
+        controllers: ancestors.map((c) => c.id),
+      });
   }
 }

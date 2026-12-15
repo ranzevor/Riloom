@@ -292,8 +292,6 @@ in highp vec2 textureUV;
 void main() {
   ivec2 extent=textureSize(image,0);
   vec2 coord=textureUV*vec2(extent);
-  vec2 nearest=round(coord);
-  coord=mix(coord,nearest,lessThanEqual(abs(coord-nearest),vec2(extent)*1.1920929e-7));
   ivec2 pos=clamp(ivec2(floor(coord)),ivec2(0),extent-1);
   composite(pos,linked?maskAt(vec2(pos)-maskBounds.xy):maskFactor());
 }`;
@@ -836,14 +834,15 @@ export class SceneRenderer {
     gl.uniform2f(gl.getUniformLocation(this.layers, "viewport"), width, height);
     const drawLayer = (item: DrawItem) => {
       const source = sources.get(item.assetId);
+      if (!source) return;
       const mesh = scene.meshes.get(item.id);
       const program = mesh
-        ? this.stream.prepare(mesh, transform)
+        ? this.stream.prepare(mesh, transform, source.asset)
           ? this.indexed
           : this.meshProgram
         : this.layers;
       this.bind(program);
-      if (!source || !this.bindMask(item, program, masks, used)) return;
+      if (!this.bindMask(item, program, masks, used)) return;
       if (
         source.asset.width > this.maxTextureSize ||
         source.asset.height > this.maxTextureSize

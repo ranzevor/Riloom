@@ -17,6 +17,7 @@ import {
   sampleComposite,
 } from "../packages/renderer/dist/index.js";
 import { rasterize } from "../packages/renderer/dist/raster.js";
+import { TriangleStream } from "../packages/renderer/dist/triangles.js";
 
 const ref = {
   hash: { algorithm: "sha256" as const, digest: "d".repeat(64) },
@@ -89,6 +90,7 @@ it("assigns the shared diagonal exactly once, keeps UV mirrors and treats collap
     expect(sample(f, 0, 0)).toEqual([0]);
     expect(sample(f, 0.5, 0.5)).toEqual([0]);
     expect(sample(f, 1, 1)).toEqual([3]);
+    expect(sample(f, 1 - Number.EPSILON, 1)).toEqual([2]);
     expect(sample(f, 2, 1)).toEqual([]);
     expect(sample(f, 1, 2)).toEqual([]);
     expect(
@@ -112,6 +114,20 @@ it("assigns the shared diagonal exactly once, keeps UV mirrors and treats collap
   ]);
 });
 
+it("keeps distinct interior texels when the same Float32 vertices would hide the difference", () => {
+  const { model } = rig();
+  const mesh = evaluateScene(model).meshes.get("fin")!;
+  const view = { width: 2, height: 2, x: 0, y: 0, scale: 1 };
+  const stream = new TriangleStream();
+  for (const delta of [0, 2 ** -30]) {
+    const changed: EvaluatedMesh = {
+      ...mesh,
+      uv: mesh.uv.map(([u, v]) => [u ? 0.625 - delta : 0.125, v]),
+    };
+    expect(meshTexels(changed, 2, 2, 1.5, 0.5)).toEqual([delta ? 0 : 1]);
+    expect(stream.prepare(changed, view, asset)).toBe(!delta);
+  }
+});
 it("samples the same mirrored texture address at every rendered center for fractional transforms and opposing windings", () => {
   const { model } = rig(),
     m = evaluateScene(model).meshes.get("fin")!;

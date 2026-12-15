@@ -31,6 +31,7 @@ import {
   GeometryBudget,
   identity,
   invertible,
+  orient,
 } from "@riloom/core";
 import {
   closePoint,
@@ -107,6 +108,39 @@ function replacement(
   const type = "drawItemId" in before ? "replaceMesh" : "replaceController";
   return { type, before, after } as GeometryChange;
 }
+// Record invalidated descendant attachments as ordinary replacements. They
+// belong to the same gesture and its inverse restores the original branches.
+function bindingChanges(
+  model: ProjectModel,
+  op: GeometryChange,
+): GeometryChange[] {
+  const changes = [op];
+  if (op.type !== "replaceController" || !op.before || !op.after)
+    return changes;
+  const { before, after } = op;
+  if (
+    before.parent === after.parent &&
+    before.mode === after.mode &&
+    !(
+      before.mode === "warp" &&
+      after.mode === "warp" &&
+      (before.columns !== after.columns || before.rows !== after.rows)
+    )
+  )
+    return changes;
+  const controls = new Map(model.controllers?.map((c) => [c.id, c]));
+  for (const obj of [...(model.controllers ?? []), ...(model.meshes ?? [])]) {
+    if (
+      !obj.attachment ||
+      !controllerChain(obj, controls).some((c) => c.id === before.id)
+    )
+      continue;
+    const detached = { ...obj };
+    delete detached.attachment;
+    changes.push(replacement(obj, detached));
+  }
+  return changes;
+}
 function bindAt(chain: Controller[], input: Vec2) {
   let matrix = identity();
   const branches: BranchAttachment[] = [];
@@ -158,7 +192,10 @@ function rebind(
   if (!invertible(after.binding))
     geometryError(before.id, "保持当前姿态时绑定不可逆");
   after.attachment = { pose: ctx.pose, branches: target.branches };
-  const updated = applyChanges(model, [replacement(before, after)]).model;
+  const updated = applyChanges(
+    model,
+    bindingChanges(model, replacement(before, after)),
+  ).model;
   const evaluated = evaluatePose(updated, pose);
   for (const [i, a] of initial.meshes.entries()) {
     const b = evaluated.meshes[i]!;
@@ -310,17 +347,33 @@ export function planGeometry(
 function checkProtectedSurface(before: Mesh, after: Mesh) {
   if (!before.pinned?.length || !hasNewSurface(before, after)) return;
   const pins = new Set(after.pinned);
+  function connected(m: Mesh) {
+    const result = new Set<number>();
+    for (const [a, b, c] of m.triangles) {
+      if (!m.vertices[a] || !m.vertices[b] || !m.vertices[c]) continue;
+      if (orient(m.vertices[a], m.vertices[b], m.vertices[c]))
+        result.add(a).add(b).add(c);
+    }
+    return result;
+  }
+  const previous = connected(before),
+    current = connected(after);
   for (const i of before.pinned) {
     if (
       !pins.has(i) ||
+      (previous.has(i) && !current.has(i)) ||
       !after.vertices[i] ||
       !after.uv[i] ||
       canonicalJson([before.vertices[i], before.uv[i]]) !==
         canonicalJson([after.vertices[i], after.uv[i]])
     )
-      geometryError(before.id, "请先解除顶点固定，再修改静止位置或 UV", {
-        vertex: i,
-      });
+      geometryError(
+        before.id,
+        "请先解除顶点固定，再修改静止位置、UV 或断开连接",
+        {
+          vertex: i,
+        },
+      );
   }
 }
 function hasNewSurface(a: Mesh, b: Mesh) {
@@ -350,8 +403,11 @@ export function prepareGeometry(source: ProjectModel, edits: GeometryEdit[]) {
   for (const [index, edit] of edits.entries()) {
     const op = planGeometry(current, edit);
     if (index === 0) op.gestureStart = true;
-    current = applyChanges(current, [op]).model;
-    changes.push(op);
+    const group = bindingChanges(current, op);
+    if (changes.length + group.length > maxDraftChanges)
+      geometryLimit(source.projectId, "关联几何变更超过草稿上限，请先拆分操作");
+    current = applyChanges(current, group).model;
+    changes.push(...group);
   }
   const { model, inverse } = applyChanges(source, changes);
   const preview = evaluatePose(model);

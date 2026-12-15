@@ -35,6 +35,7 @@ import {
 import { paintSourceChanges, prepareGeometry } from "@riloom/authoring";
 import { evaluatePose } from "@riloom/evaluation";
 import {
+  attachmentChanges,
   drawingFormat,
   isGeometry,
   rebaseGeometry,
@@ -399,8 +400,10 @@ export class Editor {
     if (!this.canEdit()) return false;
     if (this.state.meshes.length || this.state.controllers.length) {
       try {
+        const view = this.viewModel();
+        const detached = attachmentChanges(view, parameters);
         const model = {
-          ...this.viewModel(),
+          ...(detached.length ? replayChanges(view, detached).model : view),
           parameters,
           drawItems,
           assets,
@@ -408,6 +411,17 @@ export class Editor {
         };
         validateGeometry(model);
         evaluatePose(model);
+        if (detached.length) {
+          this.scheduleEdit({
+            parameters,
+            assets,
+            groups,
+            drawItems,
+            meshes: model.meshes!,
+            controllers: model.controllers!,
+          });
+          return true;
+        }
       } catch (error) {
         this.showError(error);
         return false;
@@ -448,7 +462,7 @@ export class Editor {
     base: ProjectModel,
     format: ProjectModel["formatVersion"],
   ): Change[] {
-    const result: Change[] = [],
+    const result: Change[] = attachmentChanges(base, this.state.parameters),
       current = new Map(
         this.state.parameters.map((parameter) => [parameter.id, parameter]),
       );
@@ -528,11 +542,28 @@ export class Editor {
   }
   private resumeGeometry(model: ProjectModel, changes: Change[]) {
     this.geometry = changes.some(isGeometry) ? { model, changes } : null;
-    this.earlier = this.geometry ? [null] : [];
-    let previousEnd = -1;
+    this.earlier = [];
+    // Parameter deletion may project stored poses before the first actual
+    // gesture. Replaying field changes already restores that projection.
+    const cleanup =
+      this.base && changes.some((c) => c.type === "removeParameter")
+        ? attachmentChanges(this.base, model.parameters)
+        : [];
+    let previousEnd = -1,
+      projected = 0;
     for (const [i, c] of changes.entries()) {
       if (!isGeometry(c)) continue;
-      if (previousEnd >= 0 && c.gestureStart)
+      if (
+        previousEnd < 0 &&
+        !c.gestureStart &&
+        projected < cleanup.length &&
+        canonicalJson(c) === canonicalJson(cleanup[projected])
+      ) {
+        projected++;
+        continue;
+      }
+      if (previousEnd < 0) this.earlier.push(null);
+      else if (c.gestureStart)
         this.earlier.push(changes.slice(0, previousEnd + 1));
       previousEnd = i;
     }

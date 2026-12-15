@@ -9,7 +9,11 @@ export class TriangleStream {
   private indices = new Uint32Array();
   private count = 0;
 
-  prepare(mesh: EvaluatedMesh, view: ViewTransform) {
+  prepare(
+    mesh: EvaluatedMesh,
+    view: ViewTransform,
+    texture: { width: number; height: number },
+  ) {
     const n = mesh.vertices.length;
     if (this.vertices.length < 4 * n) this.vertices = new Float32Array(4 * n);
     if (this.indices.length < mesh.triangles.length * 3)
@@ -29,8 +33,14 @@ export class TriangleStream {
       if (!(
         Math.abs(buffer[offset]! - x) * view.width <= 2 ** -11 &&
         Math.abs(buffer[offset + 1]! - y) * view.height <= 2 ** -11 &&
-        Math.abs(buffer[offset + 2]! - uv[0]) <= 1e-6 &&
-        Math.abs(buffer[offset + 3]! - uv[1]) <= 1e-6
+        // Even if all vertex addresses agree, rounding a UV can move
+        // an interior fragment across a transparent texel boundary.
+        buffer[offset + 2] === uv[0] &&
+        buffer[offset + 3] === uv[1] &&
+        Math.floor(Math.fround(buffer[offset + 2]! * texture.width)) ===
+          Math.floor(uv[0] * texture.width) &&
+        Math.floor(Math.fround(buffer[offset + 3]! * texture.height)) ===
+          Math.floor(uv[1] * texture.height)
       ))
         return false;
     }

@@ -1,5 +1,11 @@
 import type { EvaluatedMesh, Triangle, Vec2 } from "@riloom/contracts";
-import { exactBarycentric, geometryLimit, orient, ratio } from "@riloom/core";
+import {
+  exactBarycentric,
+  geometryLimit,
+  orient,
+  unit,
+  units,
+} from "@riloom/core";
 import type { ViewTransform } from "./index.js";
 
 function edge(a: Vec2, b: Vec2) {
@@ -25,15 +31,8 @@ function edge(a: Vec2, b: Vec2) {
     return sign < 0 ? -1 : NaN;
   };
 }
-function texel(n: number, size: number) {
-  const position = n * size;
-  const nearest = Math.round(position);
-  // Recover integer boundaries after barycentric interpolation of normalized UV.
-  const value =
-    Math.abs(nearest - position) <= 8 * Number.EPSILON * size
-      ? nearest
-      : Math.floor(position);
-  return Math.max(0, Math.min(size - 1, value));
+function texel(position: number, size: number) {
+  return Math.max(0, Math.min(size - 1, Math.floor(position)));
 }
 function triangleSampler(
   m: EvaluatedMesh,
@@ -50,6 +49,14 @@ function triangleSampler(
   const s = m.uv[i]!,
     t = m.uv[j]!,
     u = m.uv[k]!;
+  // Constant UV components often sit on an integer boundary for the
+  // entire triangle. Resolve them once, including the clamped endpoint.
+  function constantAddress(axis: 0 | 1, size: number) {
+    if (s[axis] !== t[axis] || s[axis] !== u[axis]) return;
+    return texel(Number((units(s[axis]) * BigInt(size)) / unit), size);
+  }
+  const fixedX = constantAddress(0, width),
+    fixedY = constantAddress(1, height);
   const bc = edge(b, c),
     ca = edge(c, a),
     ab = edge(a, b);
@@ -66,15 +73,32 @@ function triangleSampler(
       const wc = ab(x, y);
       if (wc < 0) return -1;
       const total = wa + wb + wc;
-      let v = wb / total,
+      const v = wb / total,
         w = wc / total;
-      if (!Number.isFinite(total) || !total) {
-        const exact = exactBarycentric([a, b, c], [x, y])!;
-        v = ratio(exact.weights[1]!, exact.denominator);
-        w = ratio(exact.weights[2]!, exact.denominator);
+      let exact: ReturnType<typeof exactBarycentric>;
+      function address(axis: 0 | 1, size: number) {
+        const position =
+          (s[axis] + v * (t[axis] - s[axis]) + w * (u[axis] - s[axis])) * size;
+        if (
+          Number.isFinite(total) &&
+          Math.abs(Math.round(position) - position) > 8 * Number.EPSILON * size
+        )
+          return texel(position, size);
+        // An integer boundary and its immediate predecessor can use different
+        // texels. Resolve the side without rounding normalized UV first.
+        exact ??= exactBarycentric([a, b, c], [x, y])!;
+        const { weights, denominator } = exact;
+        const value =
+          weights[0]! * units(s[axis]) +
+          weights[1]! * units(t[axis]) +
+          weights[2]! * units(u[axis]);
+        return texel(
+          Number((value * BigInt(size)) / (denominator * unit)),
+          size,
+        );
       }
-      const tx = texel(s[0] + v * (t[0] - s[0]) + w * (u[0] - s[0]), width);
-      const ty = texel(s[1] + v * (t[1] - s[1]) + w * (u[1] - s[1]), height);
+      const tx = fixedX ?? address(0, width);
+      const ty = fixedY ?? address(1, height);
       return ty * width + tx;
     },
   };

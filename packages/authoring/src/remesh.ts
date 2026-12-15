@@ -20,10 +20,11 @@ import {
   finiteGeometry,
   resolvedPose,
 } from "@riloom/core";
-import { geometryContext, evaluateMesh } from "@riloom/evaluation";
+import { closePoint, geometryContext, evaluateMesh } from "@riloom/evaluation";
 import { proveAffine } from "./intervals.js";
 import {
   overlay,
+  same,
   coordinates,
   barycentric,
   splitAtSourceEdges,
@@ -144,6 +145,7 @@ function remapProtection(
   if (!mesh.pinned?.length) return;
   const original = new Set(mesh.pinned),
     retained = new Set<number>(),
+    origins = new Map<number, number>(),
     pins = new Set<number>();
   for (const [i, s] of next.remesh!.sources.entries()) {
     const support =
@@ -152,7 +154,10 @@ function remapProtection(
         : mesh.triangles[s.triangle]!.filter((_, j) => s.weights[j]! > 0);
     if (support.every((v) => original.has(v))) {
       pins.add(i);
-      if (support.length === 1) retained.add(support[0]!);
+      if (support.length === 1) {
+        retained.add(support[0]!);
+        origins.set(i, support[0]!);
+      }
     }
   }
   for (const i of original)
@@ -162,13 +167,31 @@ function remapProtection(
   // editable interior, even if every chosen sample happens to be at rest.
   if (next.remesh!.preservationMode === "sampled")
     for (const [i, patches] of layout.bySource.entries()) {
-      if (!mesh.triangles[i]!.every((v) => original.has(v))) continue;
-      for (const { newIndex } of patches)
-        if (!next.triangles[newIndex]!.every((v) => pins.has(v)))
+      const face = mesh.triangles[i]!;
+      const fixed = face.every((v) => original.has(v));
+      for (const { newIndex, polygon } of patches) {
+        const proposed = next.triangles[newIndex]!;
+        if (fixed && !proposed.every((v) => pins.has(v)))
           geometryError(mesh.id, "采样后的面片跨越固定区域", {
             triangle: i,
             proposed: newIndex,
           });
+        // Every sheet meeting a pinned corner must still use that source.
+        // A spare entry in the vertex array cannot anchor the new surface.
+        for (const [j, v] of face.entries()) {
+          if (
+            !original.has(v) ||
+            proposed.some((index) => origins.get(index) === v)
+          )
+            continue;
+          if (polygon.some((p) => same(p, layout.old[i]![j]!)))
+            geometryError(mesh.id, "采样后的面片脱离固定顶点", {
+              triangle: i,
+              proposed: newIndex,
+              vertex: v,
+            });
+        }
+      }
     }
   next.pinned = [...pins];
 }
@@ -202,6 +225,7 @@ export function remesh(
       mesh,
       item,
       controllerChain(mesh, new Map(model.controllers?.map((c) => [c.id, c]))),
+      sources,
       budget,
     );
   const key = mesh.keyforms.find((k) => k.target === "vertices");
@@ -230,6 +254,24 @@ export function remesh(
   };
   remapProtection(mesh, next, layout);
   delete next.attachment;
+  if (mode === "exact") {
+    // The whole-domain affine proof above is necessary even when the current
+    // pose agrees. Check cancellation in the actual evaluation as well.
+    const context = geometryContext(model, {}, budget);
+    const original = evaluateMesh(context, mesh).vertices;
+    const actual = evaluateMesh(context, next).vertices;
+    for (const [i, source] of sources.entries()) {
+      if ("vertex" in source) continue;
+      const expected = transfer(mesh, source, original);
+      if (!closePoint(expected, actual[i]!))
+        geometryError(id, "存储精度不足以保持变形后的位置", {
+          triangle: source.triangle,
+          vertex: i,
+          expected,
+          actual: actual[i]!,
+        });
+    }
+  }
   if (input.sampling) {
     const range = {
       ...structuredClone(input.sampling),

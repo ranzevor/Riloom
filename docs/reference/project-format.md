@@ -108,17 +108,17 @@ SQLite 的 project.sqlite 在首份补画草稿成功保存的事务中使用 us
 | --- | --- |
 | Mesh | drawItemId 指向唯一绘画，素材经绘画的 assetId 解析。vertices 是相对绘画原点的静止像素位置，先加图层偏移和局部关键形位移，再进入绑定与控制链。uv 与顶点一一对应，triangles 存三个从零开始的索引。接缝的两个纹理位置用独立顶点表达 |
 | Controller | rotate 保存 pivot、translation 和以度表示的展开 angle。warp 保存 origin、size、columns、rows 及按行排列的 nodes 位移。父控制 parent 与合成组 parentId 独立 |
-| 绑定 | 矩阵 [a,b,c,d,tx,ty] 将 (x,y) 映射到 (ax+cy+tx,bx+dy+ty)。attachment 保存反算所选 pose 与逐层分片 branches。每片指明 controllerId、column、row 和 lower，左或上外侧记为 -1，右或下外侧记为末节点序号。手柄编辑还记录 target 和 index |
+| 绑定 | 矩阵 [a,b,c,d,tx,ty] 将 (x,y) 映射到 (ax+cy+tx,bx+dy+ty)。attachment 保存反算所选 pose 与逐层分片 branches。每片指明 controllerId、column、row 和 lower，左或上外侧记为 -1，右或下外侧记为末节点序号。手柄编辑还记录 target 和 index。姿态参数须存在，分片按从近到远的 Warp 祖先顺序记录，行列落在对应控制笼及其外侧区域。改绑、切换控制类型或改变笼的行列数时，同一手势清除后代失效的附着，撤销时一并恢复 |
 | Keyform | 每个对象的 keyforms 按 target 分块。vertices 与 nodes 保存交错的 x、y 位移，其余属性保存完整值。grid-linear 按 axes 顺序保存 coordinates 和笛卡尔积 values。simplex-linear 保存带 ID 的 points 和 simplices。outside 保存明确的域外策略 |
 | Mesh.remesh | sourceMeshId 和 sources 定位替换前的同一网格及每个顶点来源。inputVertexCount 和 inputTriangles 保留自动切分前的输入。精确模式的 errors 为空。采样模式另存完整姿态、分段步数、容差和每个样本的 errors。positionAt 和 uvAt 为静止来源坐标，positionFaces 和 uvFaces 依次为原面片和新面片序号 |
 
 同一次手势或一批制作命令的首个几何变更带有 gestureStart。重开时可按这些边界撤回草稿中的几何手势，创建控制并绑定子对象仍作为一次操作。应用时沿用完整草稿的共享撤销组。
 
-Mesh 可选的 pinned 按递增序号保存固定顶点。固定区域的静止位置、UV 和局部关键形零位移受到保护，父控制仍能带动整个区域。重布网保留固定来源顶点，全部有效来源均固定的新顶点继承固定状态。采样模式不得以容差放宽受保护面片的范围。
+Mesh 可选的 pinned 按递增序号保存固定顶点。固定区域的静止位置、UV 和局部关键形零位移受到保护，父控制仍能带动整个区域。重布网保留固定来源顶点及其与各来源表面的连接。全部有效来源均固定的新顶点继承固定状态。采样模式不得以容差放宽受保护面片的范围。
 
 重布网记录描述生成该表面时的检查。后续手工修改静止顶点、UV 或三角连接会清除旧表面的保留标记。改变控制和关键形时保留来源映射，重新重布网会按当时的控制链和关键值重新检查。补画来源的 dependencyHash 在绘画存在网格时还包括该网格、祖先控制和使用的参数范围与当前值。没有网格的旧来源保持原有计算。
 
-视口在上传网格前检查 Float32 裁剪坐标和 UV。任一位置分量误差大于 1/4096 渲染像素、UV 分量误差大于 10⁻⁶ 或有效三角形绕序丢失时，改用双精度覆盖测试与整数纹素地址。共享边只覆盖一次。UV 插值后按源纹素取整，纹理右、下端点取末纹素。链接的绘画遮罩跟随源纹素位置，未链接的遮罩与组遮罩按画布位置取样。折叠导致多层面片覆盖同一像素时按三角索引顺序合成，压平的面片无覆盖。
+视口在上传网格前检查 Float32 裁剪坐标和 UV。任一位置分量误差大于 1/4096 渲染像素、UV 分量无法用 Float32 精确表示、顶点的纹素地址改变或有效三角形绕序丢失时，改用双精度覆盖测试与整数纹素地址。共享边只覆盖一次。UV 插值后按源纹素取整，纹理右、下端点取末纹素。链接的绘画遮罩跟随源纹素位置，未链接的遮罩与组遮罩按画布位置取样。折叠导致多层面片覆盖同一像素时按三角索引顺序合成，压平的面片无覆盖。
 
 ## 3. 工作工程与交换包
 

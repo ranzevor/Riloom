@@ -313,6 +313,32 @@ it("preserves controller order through inverses and refuses cycles and bad refer
   ).toThrow();
 });
 
+it("inverts a shared Warp diagonal once, including an explicit attachment", () => {
+  const grid: Warp = {
+    ...cage,
+    size: [100, 100],
+    nodes: [
+      [0, 0],
+      [0, 0],
+      [0, 0],
+      [0, 15],
+    ],
+  };
+  const world = warp(grid, [20, 20]);
+  expect(world).toEqual([20, 23]);
+  const attachment = { controllerId: grid.id, row: 0, column: 0, lower: false };
+  expect(invertWarp(grid, world)).toEqual({ point: [20, 20], attachment });
+  expect(invertWarp(grid, world, attachment).point).toEqual([20, 20]);
+  expect(() => invertWarp(grid, world, { ...attachment, lower: true })).toThrow(
+    /分片/,
+  );
+  for (const y of [22.999, 23.001]) {
+    const result = invertWarp(grid, [20, y]);
+    expect(result.attachment.lower).toBe(y > 23);
+    expect(warp(grid, result.point)[1]).toBeCloseTo(y, 12);
+  }
+});
+
 it("does not mistake a collapsed piece beside a regular cell for a unique inverse", () => {
   const flat: Warp = {
     ...cage,

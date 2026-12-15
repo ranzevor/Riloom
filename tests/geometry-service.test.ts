@@ -369,6 +369,47 @@ it("keeps every world vertex on a pose-preserving rebind, remembers Warp branche
   expect(undone).toEqual(attached.model);
   expect(reparent(undone, null).preview.meshes[0]).toEqual(original);
 });
+it("clears descendant attachments in the rebind gesture and restores them on undo", () => {
+  const initial = prepareGeometry(makeRig(), [
+    { op: "reparent", id: parent.id, parent: warp.id },
+    { op: "reparent", id: "mesh", parent: parent.id },
+    {
+      op: "moveHandle",
+      id: "mesh",
+      target: "vertices",
+      index: 0,
+      world: [507, 510],
+      pose: { bend: 13 },
+    },
+  ]).model;
+  const mesh = initial.meshes![0]!;
+  const attachment = mesh.attachment!;
+  expect(attachment.branches[0]?.controllerId).toBe(warp.id);
+  const result = prepareGeometry(initial, [
+    {
+      op: "reparent",
+      id: parent.id,
+      parent: null,
+      preserve: { pose: { bend: 13 } },
+    },
+    { op: "remove", id: warp.id },
+  ]);
+  expect(result.model.meshes![0]!.attachment).toBeUndefined();
+  expect(result.preview.meshes).toEqual(evaluatePose(initial).meshes);
+  expect(applyChanges(result.model, result.inverse).model).toEqual(initial);
+  const branch = attachment.branches[0]!;
+  for (const invalid of [
+    { ...attachment, pose: { missing: 0 } },
+    { ...attachment, branches: [{ ...branch, controllerId: parent.id }] },
+    { ...attachment, branches: [{ ...branch, column: warp.columns }] },
+    { ...attachment, branches: [] },
+  ])
+    expect(() =>
+      prepareGeometry(initial, [
+        { op: "replaceMesh", mesh: { ...mesh, attachment: invalid } },
+      ]),
+    ).toThrow(/附着/);
+});
 it("rejects a non-affine rebind instead of moving the other vertices and returns a located dependency error", () => {
   const model = makeRig();
   const bent = prepareGeometry(model, [

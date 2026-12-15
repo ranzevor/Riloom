@@ -13,7 +13,8 @@ import {
   units,
   ratio,
   unit,
-  invertible,
+  reduceRow,
+  solveInteger,
 } from "@riloom/core";
 
 export function point(x: number, y: number, id: string): Vec2 {
@@ -174,7 +175,7 @@ function axisRule(o: number, w: number, n: number, index: number) {
   return { i, scale, bias: -o * scale - i };
 }
 // The clamped part only affects the displacement, never the incoming point.
-export function piece(c: Warp, cell: BranchAttachment): Affine {
+function pieceFrame(c: Warp, cell: BranchAttachment) {
   if (
     cell.controllerId !== c.id ||
     cell.column < -1 ||
@@ -189,6 +190,10 @@ export function piece(c: Warp, cell: BranchAttachment): Affine {
   const a00 = c.nodes[i]!,
     a11 = c.nodes[i + c.columns + 1]!,
     other = c.nodes[i + (cell.lower ? c.columns : 1)]!;
+  return { a, b, a00, a11, other };
+}
+export function piece(c: Warp, cell: BranchAttachment): Affine {
+  const { a, b, a00, a11, other } = pieceFrame(c, cell);
   function coefficients(j: 0 | 1) {
     const ds = cell.lower ? a11[j] - other[j] : other[j] - a00[j];
     const dt = cell.lower ? other[j] - a00[j] : a11[j] - other[j];
@@ -201,6 +206,48 @@ export function piece(c: Warp, cell: BranchAttachment): Affine {
   const [xx, xy, x] = coefficients(0),
     [yx, yy, y] = coefficients(1);
   return [1 + xx, yx, xy, 1 + yy, x, y];
+}
+// Solve for the two unbounded cell coordinates before rounding the result.
+// Rounding an inverse matrix first can put the same diagonal point on the
+// wrong side in both adjacent triangles.
+function inversePiece(c: Warp, cell: BranchAttachment, p: Vec2): Vec2 | null {
+  const { a, b, a00, a11, other } = pieceFrame(c, cell);
+  const counts = [BigInt(c.columns - 1), BigInt(c.rows - 1)] as const;
+  const offsets = [BigInt(a.i), BigInt(b.i)] as const;
+  function equation(j: 0 | 1) {
+    let base = units(a00[j]);
+    const middle = units(other[j]),
+      end = units(a11[j]);
+    let ds = cell.lower ? end - middle : middle - base;
+    let dt = cell.lower ? middle - base : end - middle;
+    if (cell.column !== a.i) {
+      if (cell.column > 0) base += ds;
+      ds = 0n;
+    }
+    if (cell.row !== b.i) {
+      if (cell.row > 0) base += dt;
+      dt = 0n;
+    }
+    const n = counts[j],
+      size = units(c.size[j]);
+    return reduceRow([
+      ds * n + (j === 0 ? size : 0n),
+      dt * n + (j === 1 ? size : 0n),
+      (units(p[j]) - units(c.origin[j]) - base) * n - offsets[j] * size,
+    ]);
+  }
+  const solution = solveInteger([equation(0), equation(1)]);
+  if (!solution) return null;
+  const { values, denominator } = solution;
+  function coordinate(j: 0 | 1) {
+    const length = counts[j] * denominator;
+    return ratio(
+      units(c.origin[j]) * length +
+        units(c.size[j]) * (offsets[j] * denominator + values[j]!),
+      unit * length,
+    );
+  }
+  return [coordinate(0), coordinate(1)];
 }
 export function sameCell(a: BranchAttachment, b: BranchAttachment) {
   return (
@@ -295,8 +342,8 @@ export function invertWarp(c: Warp, p: Vec2, attachment?: BranchAttachment) {
   }
   let selected: { point: Vec2; attachment: BranchAttachment } | undefined;
   function tryCell(cell: BranchAttachment) {
-    const map = piece(c, cell);
-    if (!invertible(map)) {
+    const x = inversePiece(c, cell, p);
+    if (!x) {
       if (collapsedAt(c, cell, p))
         geometryError(c.id, "变形笼分片已压平，反求位置不唯一", {
           row: cell.row,
@@ -304,7 +351,6 @@ export function invertWarp(c: Warp, p: Vec2, attachment?: BranchAttachment) {
         });
       return;
     }
-    const x = affinePoint(inverse(map, c.id), p);
     if (
       !sameCell(warpCell(c, x).attachment, cell) ||
       !closePoint(warp(c, x), p)

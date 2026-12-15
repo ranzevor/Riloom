@@ -61,7 +61,7 @@ function area(points: HPoint[]): Fraction {
   }
   return sum;
 }
-function same(a: HPoint, b: HPoint) {
+export function same(a: HPoint, b: HPoint) {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 function edgeIntersection(a: HPoint, b: HPoint, da: bigint, db: bigint) {
@@ -388,6 +388,7 @@ export function splitAtSourceEdges(
 ) {
   const sources = structuredClone(input.sources),
     triangles: Triangle[] = [];
+  const stored: HPoint[] = [];
   const lookup = new Map<string, number>();
   function key(p: HPoint, s: VertexSource) {
     const { indices, weights } = origin(m, s);
@@ -422,9 +423,37 @@ export function splitAtSourceEdges(
         lookup.set(token, id);
         return id;
       });
+      // The overlay is rational. Check the actual binary64 vertices before
+      // accepting its subdivision as a proof for the stored surface.
+      const rounded = ids.map((id, j) => {
+        const p = (stored[id] ??= lift(transfer(m, sources[id]!, m.vertices)));
+        const ideal = polygon[j]!;
+        if (!same(ideal, p)) {
+          const source = barycentric(face, ideal),
+            actual = barycentric(face, p);
+          if (
+            source.some(
+              (w, k) =>
+                (w > 0 && actual[k]! <= 0) ||
+                (w === 0 && actual[k] !== 0 && id < input.sources.length) ||
+                Math.abs(w - actual[k]!) > 1e-12,
+            )
+          )
+            geometryError(m.id, "存储精度不足以保持来源面片位置", {
+              triangle: oldIndex,
+              vertex: id,
+            });
+        }
+        return p;
+      });
       for (let i = 1; i + 1 < ids.length; i++) {
         const direction = det(polygon[0]!, polygon[i]!, polygon[i + 1]!);
         if (!direction) continue;
+        if (direction * det(rounded[0]!, rounded[i]!, rounded[i + 1]!) <= 0n)
+          geometryError(m.id, "存储精度不足，分割后的面片压平或翻转", {
+            triangle: oldIndex,
+            proposed: newIndex,
+          });
         triangles.push(
           direction * sign(face) > 0n
             ? [ids[0]!, ids[i]!, ids[i + 1]!]

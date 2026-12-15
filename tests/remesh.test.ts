@@ -141,6 +141,90 @@ it("transfers rest, both UV orientations and all local displacement coordinates"
     expect(model.meshes![0]!.vertices).toHaveLength(3);
   }
 });
+it("rejects a subdivision whose stored vertex no longer represents its source", () => {
+  const scale = 2 ** 59;
+  const mesh: Mesh = {
+    ...shape,
+    keyforms: [],
+    vertices: [
+      [1, 0],
+      [1 + Number.EPSILON, 0],
+      [1, 100],
+    ],
+    binding: [scale, 0, 0, 1, -scale, 0],
+    uv: [
+      [0, 0],
+      [1, 0],
+      [0, 1],
+    ],
+  };
+  const model = project(mesh);
+  const action = { op: "remesh" as const, meshId: mesh.id, ...split };
+  expect(() => prepareGeometry(model, [action])).toThrow(/存储精度/);
+  expect(() =>
+    remesh(model, mesh.id, {
+      ...split,
+      preservationMode: "sampled",
+      sampling: { poses: [{}] },
+    }),
+  ).toThrowError(
+    expect.objectContaining({
+      details: expect.objectContaining({ position: 32 }),
+    }),
+  );
+  const ordinary = project({
+    ...mesh,
+    binding: identity(),
+    vertices: evaluatePose(model).meshes[0]!.vertices,
+  });
+  expect(
+    prepareGeometry(ordinary, [action]).preview.meshes[0]!.vertices[3],
+  ).toEqual([32, 25]);
+  // The preview pose is harmless, but the other pivot key loses the
+  // inserted x coordinate when subtracting the rotation center.
+  ordinary.parameters[0]!.value = 0;
+  ordinary.meshes![0]!.parent = "center";
+  ordinary.controllers!.push({
+    ...shared,
+    id: "center",
+    name: "中心",
+    mode: "rotate",
+    angle: 0,
+    pivot: [0, 0],
+    translation: [0, 0],
+    keyforms: [
+      {
+        id: "travel",
+        algorithm: deformation,
+        target: "pivot",
+        mode: "grid-linear",
+        axes: ["bend"],
+        coordinates: [[0, 1]],
+        values: [
+          [0, 0],
+          [scale, 0],
+        ],
+        outside: "reject",
+      },
+    ],
+  });
+  expect(() => prepareGeometry(ordinary, [action])).toThrow(/支持域/);
+  // Last square of a 24×24 grid. Its fractional origin does not invalidate
+  // the interior subdivision.
+  const low = (22 / 23) * 100;
+  const regular = project({
+    ...mesh,
+    binding: identity(),
+    vertices: [
+      [low, low],
+      [100, low],
+      [100, 100],
+    ],
+  });
+  expect(remesh(regular, mesh.id, split).remesh?.preservationMode).toBe(
+    "exact",
+  );
+});
 it("rejects exact preservation across a warp diagonal, requires explicit tolerances and records every pose", () => {
   const cage: Warp = {
     ...shared,
@@ -261,6 +345,26 @@ it("tests error on overlay vertices, not just the four remaining corners", () =>
     ],
   };
   const model = project(four);
+  const pinned = project({ ...four, keyforms: [], pinned: [4] });
+  const detached = { ...input, sources: original(5) };
+  expect(() =>
+    remesh(pinned, four.id, {
+      ...detached,
+      preservationMode: "sampled",
+      sampling: { poses: [{}] },
+    }),
+  ).toThrow(/固定顶点/);
+  expect(() =>
+    prepareGeometry(pinned, [
+      {
+        op: "replaceMesh",
+        mesh: { ...pinned.meshes![0]!, triangles: detached.triangles },
+      },
+    ]),
+  ).toThrow(/固定/);
+  const kept = remesh(pinned, four.id, detached);
+  expect(kept.pinned).toEqual([4]);
+  expect(kept.triangles.every((t) => t.includes(4))).toBe(true);
   const exact = remesh(model, four.id, input);
   expect(exact.vertices).toHaveLength(5);
   expect(exact.triangles).toHaveLength(4);

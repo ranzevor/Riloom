@@ -176,11 +176,33 @@ export function validateGeometry(model: ProjectModel) {
     if (o.algorithm !== deformation || o.kernel !== geometryMath)
       geometryError(o.id, "几何算法版本不匹配");
     if (!invertible(o.binding)) geometryError(o.id, "绑定矩阵不可逆");
-    controllerChain(o, registry);
+    const chain = controllerChain(o, registry);
     if (o.attachment) {
       const { branches, target, index } = o.attachment;
-      if (new Set(branches.map((b) => b.controllerId)).size !== branches.length)
-        geometryError(o.id, "附着分片中的控制标识重复");
+      for (const parameter of Object.keys(o.attachment.pose))
+        if (!parameters.has(parameter))
+          geometryError(o.id, "附着姿态的参数不存在", { parameter });
+      const warps = chain.filter((c) => c.mode === "warp");
+      for (const [i, branch] of branches.entries()) {
+        const warp = warps[i];
+        if (
+          !warp ||
+          branch.controllerId !== warp.id ||
+          branch.column < -1 ||
+          branch.column >= warp.columns ||
+          branch.row < -1 ||
+          branch.row >= warp.rows
+        )
+          geometryError(o.id, "附着分片与父控制链不符", {
+            controller: branch.controllerId,
+            column: branch.column,
+            row: branch.row,
+          });
+      }
+      if (branches.length < warps.length)
+        geometryError(o.id, "附着缺少父控制分片", {
+          controller: warps[branches.length]!.id,
+        });
       if (
         (target === undefined) !== (index === undefined) ||
         (target !== undefined &&

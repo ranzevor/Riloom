@@ -1972,6 +1972,18 @@ it("uses indexed WebGL triangles and falls back to exact addresses for vertices 
   const mesh = JSON.parse(
     await input.inputValue(),
   ) as import("../packages/contracts/dist/index.js").Mesh;
+  // The texel at column 32 is transparent here. A nearby Float32 value
+  // still addresses the opaque green column on the left.
+  for (const u of [0.5, 0.5 - 2 ** -24]) {
+    await input.fill(
+      JSON.stringify({ ...mesh, uv: mesh.uv.map(([, v]) => [u, v]) }),
+    );
+    await button("校验并写入草稿").click();
+    await expect
+      .poll(() => samplePixel(page, 112, 105))
+      .toEqual(u === 0.5 ? [1, 0, 0, 1] : [0, 1, 0, 1]);
+    expect((await calls()).pages).toBe(0);
+  }
   for (let i = 0; i < mesh.vertices.length; i++)
     if (i % 3 !== 2) mesh.vertices[i]![0] -= 1048576.123456;
   await input.fill(JSON.stringify(mesh));

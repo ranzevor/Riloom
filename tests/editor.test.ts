@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { Editor, type Execute } from "../apps/studio/src/editor.js";
+import { rebaseGeometry } from "../apps/studio/src/geometry-history.js";
 import {
   dispatchPaintJob,
   prepareArtwork,
@@ -1280,6 +1281,144 @@ describe("geometry drafting in Studio", () => {
     expect(f.project(projectId).model).toEqual(edited);
     f.reopen();
     expect(f.project(projectId).model).toEqual(edited);
+  });
+  it("revalidates sampled gestures across unrelated parameter additions and removals", async () => {
+    const { f, editor, projectId, base } = await openPaperBoat();
+    const meshId = "sail";
+    expect(
+      editor.editGeometry({
+        op: "grid",
+        meshId,
+        drawItemId: base.drawItems![0]!.id,
+        columns: 2,
+        rows: 2,
+      }),
+    ).toBe(true);
+    const mesh = editor.viewModel().meshes![0]!;
+    expect(
+      editor.editGeometry({
+        op: "remesh",
+        meshId,
+        preservationMode: "sampled",
+        sampling: { poses: [{}, {}], steps: 2 },
+        sources: mesh.vertices.map((_, vertex) => ({ vertex })),
+        triangles: mesh.triangles,
+      }),
+    ).toBe(true);
+    const original = structuredClone(editor.changes());
+    expect(
+      editor.editGeometry({ op: "pin", meshId, vertices: [0], fixed: true }),
+    ).toBe(true);
+    await editor.save();
+    const unused = { ...parameter("unused"), value: 5 };
+    f.apply(projectId, [{ type: "addParameter", after: unused }]);
+    const tampered = original.at(-1)!;
+    if (tampered.type !== "replaceMesh") throw new Error("missing mesh");
+    tampered.after!.remesh!.errors[0]!.position = 0.001;
+    expect(() =>
+      rebaseGeometry(base, f.project(projectId).model, original),
+    ).toThrow(/复验/);
+    for (const pose of [{ unused: 5 }, {}]) {
+      if (!("unused" in pose))
+        f.apply(projectId, [{ type: "removeParameter", before: unused }]);
+      await editor.refreshCurrent();
+      await editor.rebase();
+      expect(editor.getSnapshot().error).toBeNull();
+      await editor.open(projectId);
+      const updated = editor.viewModel().meshes![0]!;
+      expect(updated.remesh?.sampling?.poses).toEqual([pose, pose]);
+      expect(updated.remesh?.errors.map((e) => e.pose)).toEqual([
+        pose,
+        pose,
+        pose,
+      ]);
+      expect(updated.pinned).toEqual([0]);
+      editor.navigateGeometry("undo");
+      expect(editor.viewModel().meshes![0]!.pinned).toBeUndefined();
+      editor.navigateGeometry("redo");
+      expect(editor.viewModel().meshes![0]).toEqual(updated);
+    }
+    await editor.apply();
+    expect(f.project(projectId).model.meshes![0]!.pinned).toEqual([0]);
+    await editor.navigate("undo");
+    expect(f.project(projectId).model).toEqual(base);
+  });
+  it("removes an unused pose coordinate together with its attachment edits and restores both", async () => {
+    const { f, editor, projectId, base } = await openPaperBoat();
+    editor.addParameter();
+    const axis = editor.getSnapshot().parameters[0]!.id;
+    const drawing = base.drawItems![0]!;
+    expect(
+      editor.editGeometry([
+        {
+          op: "grid",
+          meshId: "net",
+          drawItemId: drawing.id,
+          columns: 3,
+          rows: 3,
+        },
+        {
+          op: "replaceController",
+          controller: {
+            id: "cage",
+            name: "笼",
+            mode: "warp",
+            algorithm: "riloom.deformation/1",
+            kernel: "riloom.binary64/1",
+            origin: [0, 0],
+            size: [100, 100],
+            rows: 2,
+            columns: 2,
+            binding: [1, 0, 0, 1, 0, 0],
+            nodes: [
+              [0, 0],
+              [0, 0],
+              [0, 0],
+              [0, 0],
+            ],
+            keyforms: [],
+          },
+        },
+        { op: "reparent", id: "net", parent: "cage" },
+        {
+          op: "moveHandle",
+          id: "net",
+          target: "vertices",
+          index: 4,
+          world: [51, 51],
+          pose: {},
+        },
+      ]),
+    ).toBe(true);
+    await editor.apply();
+    const before = f.project(projectId).model;
+    expect(before.meshes![0]!.attachment?.pose).toHaveProperty(axis);
+    editor.removeParameter(axis);
+    expect(editor.getSnapshot().error).toBeNull();
+    await editor.save();
+    await editor.open(projectId);
+    expect(editor.viewModel().parameters).toEqual([]);
+    expect(editor.viewModel().meshes![0]!.attachment?.pose).toEqual({});
+    expect(editor.canUndoGeometry).toBe(false);
+    const cleaned = editor.viewModel();
+    expect(
+      editor.editGeometry({
+        op: "pin",
+        meshId: "net",
+        vertices: [0],
+        fixed: true,
+      }),
+    ).toBe(true);
+    await editor.save();
+    await editor.open(projectId);
+    expect(editor.canUndoGeometry).toBe(true);
+    editor.navigateGeometry("undo");
+    expect(editor.viewModel()).toEqual(cleaned);
+    expect(editor.canUndoGeometry).toBe(false);
+    await editor.apply();
+    expect(f.project(projectId).model.parameters).toEqual([]);
+    await editor.navigate("undo");
+    expect(f.project(projectId).model).toEqual(before);
   });
   it("replays additions over unrelated revisions, but keeps the previous draft when a control changes", async () => {
     const { f, editor, projectId, base } = await openPaperBoat();
