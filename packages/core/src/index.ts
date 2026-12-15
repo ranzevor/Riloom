@@ -1,3 +1,8 @@
+import { geometryFormat } from "@riloom/contracts";
+import { replaceGeometry, validateGeometry } from "./geometry.js";
+export * from "./geometry.js";
+export * from "./keyforms.js";
+export * from "./exact.js";
 import {
   RiloomError,
   type Change,
@@ -241,11 +246,15 @@ export function validateModel(model: ProjectModel): void {
       throw new RiloomError("INVALID_INPUT", "参数标识重复");
     ids.add(parameter.id);
   }
+  validateGeometry(model);
 }
 // Both replay and integration use the features of each operation, even if the
 // original draft started on a model already upgraded by a different client.
 export function requiredFormat(change: Change): ProjectModel["formatVersion"] {
   switch (change.type) {
+    case "replaceMesh":
+    case "replaceController":
+      return geometryFormat;
     case "addAsset":
       if (change.after.paint) return "1.5.0";
       if (change.after.working) return "1.4.0";
@@ -268,7 +277,15 @@ export function requiredFormat(change: Change): ProjectModel["formatVersion"] {
   }
 }
 
-export function applyChanges(
+export function applyChanges(source: ProjectModel, changes: Change[]) {
+  const result = replayChanges(source, changes);
+  if (canonicalJson(source) === canonicalJson(result.model))
+    throw new RiloomError("INVALID_INPUT", "草稿没有可应用的修改");
+  return result;
+}
+// An intermediate prefix may return to its starting state. Only a submitted
+// change set needs a net difference.
+export function replayChanges(
   source: ProjectModel,
   changes: Change[],
 ): { model: ProjectModel; inverse: Change[] } {
@@ -278,6 +295,15 @@ export function applyChanges(
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");
+      if (change.after === geometryFormat) {
+        model.meshes ??= [];
+        model.controllers ??= [];
+      } else {
+        if (model.meshes?.length || model.controllers?.length)
+          throw new RiloomError("INVALID_INPUT", "工程仍包含网格或父控制");
+        delete model.meshes;
+        delete model.controllers;
+      }
       if (change.after < "1.5.0" && model.assets?.some((asset) => asset.paint))
         throw new RiloomError("INVALID_INPUT", "工程仍包含补画派生素材");
       if (
@@ -317,6 +343,10 @@ export function applyChanges(
         before: change.after,
         after: change.before,
       });
+      continue;
+    }
+    if (change.type === "replaceMesh" || change.type === "replaceController") {
+      inverse.unshift(replaceGeometry(model, change, canonicalJson));
       continue;
     }
     const kind = change.type.endsWith("Parameter")
@@ -419,8 +449,6 @@ export function applyChanges(
     }
   }
   validateModel(model);
-  if (canonicalJson(source) === canonicalJson(model))
-    throw new RiloomError("INVALID_INPUT", "草稿没有可应用的修改");
   return { model, inverse };
 }
 export function asJson(value: unknown): Json {

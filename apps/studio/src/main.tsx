@@ -1,4 +1,10 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   RiloomError,
@@ -12,8 +18,10 @@ import { BackupPanel } from "./backup-panel.js";
 import { PaintButton } from "./paint-panel.js";
 import "./style.css";
 
+const GeometryPanel = lazy(() => import("./geometry-panel.js"));
 function Workbench({ editor }: { editor: Editor }) {
   const state = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
+  const [geometry, setGeometry] = useState(false);
   const [showBackups, setShowBackups] = useState(false);
   const [creating, setCreating] = useState(false),
     [name, setName] = useState("新工程"),
@@ -165,6 +173,15 @@ function Workbench({ editor }: { editor: Editor }) {
           </button>
         </div>
       </header>
+      {geometry && state.project && (
+        <Suspense fallback={<span role="status">加载几何编辑器…</span>}>
+          <GeometryPanel
+            key={state.project.model.projectId}
+            {...{ editor, state, busy, status }}
+            close={() => setGeometry(false)}
+          />
+        </Suspense>
+      )}
       {showBackups && (
         <BackupPanel editor={editor} onClose={() => setShowBackups(false)} />
       )}
@@ -273,6 +290,15 @@ function Workbench({ editor }: { editor: Editor }) {
         <div className="canvas-toolbar">
           <span>{state.project ? "模型制作" : "工作区"}</span>
           {state.project && (
+            <button
+              className="geometry-trigger"
+              disabled={busy}
+              onClick={() => setGeometry(true)}
+            >
+              网格与控制
+            </button>
+          )}
+          {state.project && (
             <PaintButton
               key={
                 state.project.model.projectId +
@@ -296,18 +322,7 @@ function Workbench({ editor }: { editor: Editor }) {
           {state.project && (state.assets.length || state.groups.length) ? (
             <Viewport
               key={state.project.model.projectId}
-              model={{
-                projectId: state.project.model.projectId,
-                name: state.project.model.name,
-                canvas: state.project.model.canvas,
-                formatVersion: state.formatVersion,
-                ...(state.formatVersion >= "1.2.0"
-                  ? { groups: state.groups }
-                  : {}),
-                parameters: state.parameters,
-                assets: state.assets,
-                drawItems: state.drawItems,
-              }}
+              model={editor.viewModel()}
               selected={state.selectedDrawing}
               editor={editor}
             />
@@ -376,10 +391,28 @@ function Workbench({ editor }: { editor: Editor }) {
                       ? "删除 " + change.before.name
                       : change.type === "setFormat"
                         ? "更新工程格式"
-                        : "修改 " +
-                          ("after" in change
-                            ? change.after.name
-                            : change.before.name)}
+                        : change.type === "replaceMesh"
+                          ? (change.after
+                              ? change.before
+                                ? "修改"
+                                : "新增"
+                              : "移除") +
+                            "网格 · " +
+                            (change.after?.vertices.length ??
+                              change.before?.vertices.length) +
+                            " 个顶点"
+                          : change.type === "replaceController"
+                            ? (change.after
+                                ? change.before
+                                  ? "修改"
+                                  : "新增"
+                                : "移除") +
+                              "控制 · " +
+                              (change.after ?? change.before)?.name
+                            : "修改 " +
+                              ("after" in change
+                                ? change.after.name
+                                : change.before.name)}
                 </li>
               ))}
             </ul>

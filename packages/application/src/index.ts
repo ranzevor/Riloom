@@ -1,3 +1,6 @@
+import { geometryDraft, queryPose } from "./geometry.js";
+import { verifyGeometryChanges } from "@riloom/authoring";
+export { verifyGeometryChanges };
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   commands,
@@ -247,7 +250,7 @@ export class Application {
     const input = validateRequest(value);
     const request =
       input.command === "riloom.project.saveDraft" ||
-      input.command.startsWith("riloom.authoring.paint.") ||
+      input.command.startsWith("riloom.authoring.") ||
       input.command.startsWith("riloom.asset.import")
         ? structuredClone(input)
         : input;
@@ -357,6 +360,9 @@ export class Application {
       return store.read((tx) => {
         let result: Record<string, unknown>;
         switch (request.command) {
+          case "riloom.evaluate.pose":
+            result = queryPose(tx, request);
+            break;
           case "riloom.job.get":
             result = { job: readJob(tx, request.arguments.jobId as string) };
             break;
@@ -625,6 +631,8 @@ export class Application {
           operationId,
         );
         receipt.status = "failed";
+        if (request.command === "riloom.authoring.geometry.prepare")
+          receipt.result = { changes: [] };
         receipt.error = {
           code: error.code,
           message: error.message,
@@ -658,6 +666,32 @@ export class Application {
     const paint =
       preparation && "paint" in preparation ? preparation.paint : undefined;
     switch (request.command) {
+      case "riloom.authoring.geometry.prepare": {
+        const { preview, fields } = geometryDraft(tx, request);
+        const saved = this.edit(
+          tx,
+          validateRequest({
+            ...request,
+            command: "riloom.project.saveDraft",
+            commandVersion: version,
+            arguments: fields,
+          }),
+          operationId,
+        );
+        const draft = saved.draft as Draft;
+        const prepared = this.edit(
+          tx,
+          {
+            ...request,
+            command: "riloom.project.prepareDraft",
+            commandVersion: version,
+            expectedDraftVersion: draft.draftVersion,
+            arguments: { draftId: draft.draftId },
+          },
+          operationId,
+        );
+        return { draft, preview, ...prepared };
+      }
       case "riloom.authoring.paint.prepare":
         return preparePaint(tx, request, operationId, paint);
       case "riloom.authoring.paint.register":
@@ -753,6 +787,7 @@ export class Application {
       const calculated = fields.changes.length
         ? applyChanges(base, fields.changes)
         : { model: base, inverse: [] };
+      verifyGeometryChanges(base, fields.changes, calculated.model);
       const draft: Draft = {
         projectId: request.projectId!,
         ...fields,
@@ -792,7 +827,8 @@ export class Application {
       const base = tx.modelAt(draft.baseRevision);
       if (!sameHash(hashValue(base), draft.baseStateHash))
         throw new RiloomError("DATA_CORRUPT", "草稿基线记录损坏");
-      applyChanges(base, draft.changes);
+      const draftModel = applyChanges(base, draft.changes).model;
+      verifyGeometryChanges(base, draft.changes, draftModel);
       const candidate: Candidate = {
         candidateId: randomUUID(),
         draftId: draft.draftId,
@@ -846,6 +882,7 @@ export class Application {
         cancelDraftJobs(tx, draft.draftId, operationId);
       }
       const calculated = applyChanges(state.model, candidate.changes);
+      verifyGeometryChanges(state.model, candidate.changes, calculated.model);
       const project = tx.apply(
         calculated.model,
         candidate.changes,

@@ -17,6 +17,7 @@
   "dependencies": {
     "@riloom/authoring": "workspace:*",
     "@riloom/contracts": "workspace:*",
+    "@riloom/evaluation": "workspace:*",
     "@riloom/core": "workspace:*",
     "@riloom/image": "workspace:*"
   }

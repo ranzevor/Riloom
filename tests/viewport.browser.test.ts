@@ -1585,3 +1585,439 @@ it("renders nested PSD masks once, retries a missing plane and restores the save
   await checkPixel(53, 12, 0, 0);
   await checkPixel(20, 12, topAlpha, partialBlue);
 });
+
+async function geometryStudio() {
+  const { page, projectId, client } = await setup();
+  page.setDefaultTimeout(8000);
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await openProject(page);
+  const data = Buffer.alloc(64 * 64 * 4);
+  for (let y = 0; y < 64; y++)
+    for (let x = 0; x < 64; x++)
+      data.set(
+        x < 32 ? [255, 0, 0, 255] : y < 16 ? [0, 255, 0, 0] : [0, 0, 255, 255],
+        (y * 64 + x) * 4,
+      );
+  await importImage(page, "彩翼", sizedImage(64, 64, 8, data));
+  const dialog = page.getByRole("dialog", { name: "网格与控制" });
+  const button = (name: string) =>
+    dialog.getByRole("button", { name, exact: true });
+  const open = async () => {
+    await page.getByRole("button", { name: "网格与控制", exact: true }).click();
+    await dialog.locator("canvas[data-ready=true]").waitFor();
+  };
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  await open();
+  return { page, dialog, button, open, errors, read };
+}
+it("drags a real mesh, edits mirrored UV and a local key, samples a retopology and reopens one applied geometry group", async () => {
+  const { page, dialog, button, read, errors } = await geometryStudio();
+  await button("创建网格").click();
+  const overlay = dialog.getByLabel("网格编辑画布", { exact: true });
+  const center = overlay.locator('circle[data-index="4"]');
+  await center.waitFor();
+  const box = (await center.boundingBox())!;
+  const firstHandle = overlay.locator('circle[data-index="0"]');
+  const left = (await firstHandle.boundingBox())!.x;
+  await button("聚焦选中对象").click();
+  await expect
+    .poll(async () => (await firstHandle.boundingBox())!.x)
+    .toBeLessThan(left - 50);
+  await button("适合画布").click();
+  await expect
+    .poll(async () => (await firstHandle.boundingBox())!.x)
+    .toBeCloseTo(left, 1);
+  const x = box.x + box.width / 2,
+    y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 23, y - 17, { steps: 3 });
+  await page.mouse.up();
+  const localX = dialog.getByLabel("静止 X", { exact: true });
+  await expect
+    .poll(async () => Number(await localX.inputValue()))
+    .toBeGreaterThan(32);
+  const moved = Number(await localX.inputValue());
+  await button("撤销").click();
+  expect(Number(await localX.inputValue())).toBe(32);
+  await button("重做").click();
+  expect(Number(await localX.inputValue())).toBe(moved);
+  await button("UV").click();
+  await button("水平镜像 UV").click();
+  await button("网格").click();
+  await expect
+    .poll(async () => await samplePixel(page, 104, 144))
+    .toEqual([0, 0, 1, 1]);
+  await expect
+    .poll(async () => await samplePixel(page, 104, 102))
+    .toEqual([0, 0, 0, 0]);
+  await button("＋ 添加参数").click();
+  await button("关键形").click();
+  await dialog.getByRole("checkbox", { name: /参数 1/ }).check();
+  await button("创建关键形").click();
+  await button("关键形 1").click();
+  await overlay.focus();
+  await page.keyboard.press("Shift+ArrowRight");
+  await expect
+    .poll(async () =>
+      Number(await dialog.getByLabel("顶点位移 X").inputValue()),
+    )
+    .toBeCloseTo(10, 8);
+  await button("控制").click();
+  await button("创建旋转控制").click();
+  await dialog.getByLabel("平移 X", { exact: true }).fill("12");
+  await dialog.getByLabel("平移 X", { exact: true }).press("Enter");
+  await button("重布网").click();
+  await dialog.getByLabel("保留方式").selectOption("sampled");
+  await button("加入当前预览姿态").click();
+  await button("复位").click();
+  await button("加入当前预览姿态").click();
+  await dialog.getByLabel("每段线性轨迹的步数").fill("3");
+  await dialog.getByLabel("每段线性轨迹的步数").press("Enter");
+  await button("检查并重布网").click();
+  await dialog.getByText("采样范围已核对", { exact: true }).waitFor();
+  await button("查看原稿").click();
+  expect(await button("检查并重布网").isDisabled()).toBe(true);
+  await button("预览草稿").click();
+  await button("应用草稿").click();
+  await dialog.getByText("工程已保存", { exact: true }).waitFor();
+  const project = await read();
+  expect(project.revision).toBe(1);
+  const mesh = project.model.meshes![0]!;
+  expect(mesh.vertices).toHaveLength(10);
+  expect(mesh.uv[0]).toEqual([1, 0]);
+  expect(mesh.vertices[4]![0]).toBe(moved);
+  expect(mesh.keyforms[0]).toMatchObject({
+    mode: "grid-linear",
+    target: "vertices",
+  });
+  expect(mesh.remesh!.errors).toHaveLength(4);
+  expect(project.model.controllers).toMatchObject([
+    { id: mesh.parent, translation: [12, 0] },
+  ]);
+  await button("完成").click();
+  await page.reload();
+  await page
+    .locator('canvas[aria-label="模型画布"][data-ready=true]')
+    .waitFor();
+  await expect.poll(() => samplePixel(page, 116, 144)).toEqual([0, 0, 1, 1]);
+  await expect.poll(() => samplePixel(page, 104, 144)).toEqual([0, 0, 0, 0]);
+  const canvas = page.getByLabel("模型画布", { exact: true });
+  const bounds = (await canvas.boundingBox())!;
+  const scale = Math.min(bounds.width, bounds.height) / 256;
+  const pick = async (u: number, v: number) =>
+    canvas.click({
+      position: {
+        x: bounds.width / 2 + (u - 128) * scale,
+        y: bounds.height / 2 + (v - 128) * scale,
+      },
+    });
+  await pick(116, 102);
+  expect(await page.getByLabel("图层不透明度").count()).toBe(0);
+  await pick(116, 144);
+  await page.getByLabel("图层不透明度").waitFor();
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await expect.poll(async () => (await read()).model.meshes).toBeUndefined();
+  await page.getByRole("button", { name: "重做", exact: true }).click();
+  await expect.poll(async () => (await read()).model).toEqual(project.model);
+  expect(errors).toEqual([]);
+});
+
+it("authors a sparse opacity surface and a Warp in a narrow workspace, then recovers an exact remesh conflict explicitly", async () => {
+  const { page, dialog, button, read, errors } = await geometryStudio();
+  await page.setViewportSize({ width: 630, height: 790 });
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await button("创建网格").click();
+  await button("＋ 添加参数").click();
+  await button("＋ 添加参数").click();
+  await button("关键形").click();
+  await dialog.getByLabel("驱动属性").selectOption("opacity");
+  await dialog.getByLabel("插值方式").selectOption("simplex-linear");
+  await dialog.getByRole("checkbox", { name: /参数 2/ }).check();
+  await dialog.getByRole("checkbox", { name: /参数 1/ }).check();
+  await dialog.getByLabel("域外处理").selectOption("fallback");
+  await button("创建关键形").click();
+  await button("关键形 3").click();
+  const alpha = dialog.getByLabel("透明度键值");
+  await alpha.fill("0.25");
+  await alpha.press("Enter");
+  await button("复位").click();
+  await button("记录当前姿态为关键形").click();
+  await button("关键形 4").waitFor();
+  await button("控制").click();
+  await button("变形笼").click();
+  await button("创建变形笼").click();
+  const size = dialog.getByLabel("尺寸 X");
+  await size.fill("62");
+  await size.press("Enter");
+  const warp = dialog.getByLabel("控制编辑画布");
+  await warp.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect
+    .poll(async () =>
+      Number(await dialog.getByLabel("节点位移 X").inputValue()),
+    )
+    .toBe(1);
+  await button("重布网").click();
+  await button("检查并重布网").click();
+  await dialog
+    .getByRole("alert")
+    .getByText(/无法证明/)
+    .waitFor();
+  expect(await button("应用草稿").isDisabled()).toBe(true);
+  expect((await read()).revision).toBe(0);
+  await dialog.getByLabel("保留方式").selectOption("sampled");
+  await button("加入当前预览姿态").click();
+  const tolerance = dialog.getByLabel("位置容差（像素）");
+  await tolerance.fill("1");
+  await tolerance.press("Enter");
+  await button("检查并重布网").click();
+  await dialog.getByText("采样范围已核对", { exact: true }).waitFor();
+  await button("应用草稿").click();
+  await dialog.getByText("工程已保存", { exact: true }).waitFor();
+  const { model } = await read();
+  expect(model.meshes?.[0]?.keyforms[0]).toMatchObject({
+    target: "opacity",
+    mode: "simplex-linear",
+    outside: "nearest-key",
+    axes: model.parameters.map((p) => p.id).reverse(),
+  });
+  expect(model.controllers?.[0]).toMatchObject({
+    mode: "warp",
+    size: [62, 64],
+  });
+  expect(model.meshes?.[0]?.remesh?.sampling).toMatchObject({
+    positionTolerance: 1,
+    uvTolerance: 1e-6,
+  });
+  await button("完成").click();
+  await page.setViewportSize({ width: 1240, height: 850 });
+  await expect
+    .poll(async () => (await samplePixel(page, 144, 144))[3])
+    .toBeCloseTo(0.625, 3);
+  expect(errors).toEqual([]);
+});
+
+it("moves linked mask texels through a bound mesh, preserving nested group coverage after WebGL context restoration", async () => {
+  const { page } = await setup();
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await openProject(page);
+  await page
+    .getByLabel("PSD 或 PNG 文件", { exact: true })
+    .setInputFiles(path.resolve("tests/fixtures/masked-window.psd"));
+  await page.getByRole("button", { name: "蓝光", exact: true }).click();
+  const alpha = (128 * 192) / 255 ** 2;
+  await expect
+    .poll(async () => (await samplePixel(page, 46.5, 22.5))[2])
+    .toBeCloseTo((alpha * 128) / 255, 3);
+  await page.getByRole("button", { name: "网格与控制", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "网格与控制" }),
+    button = (name: string) =>
+      dialog.getByRole("button", { name, exact: true });
+  await button("创建网格").click();
+  await button("控制").click();
+  await button("创建旋转控制").click();
+  const x = dialog.getByLabel("平移 X", { exact: true });
+  await x.fill("-1");
+  await x.press("Enter");
+  await button("应用草稿").click();
+  await dialog.getByText("工程已保存", { exact: true }).waitFor();
+  await button("完成").click();
+  const canvas = page.getByLabel("模型画布", { exact: true });
+  const edge = () => samplePixel(page, 46.5, 22.5);
+  await expect
+    .poll(edge)
+    .toEqual([expect.closeTo(alpha, 3), 0, 0, expect.closeTo(alpha, 3)]);
+  await canvas.evaluate(async (element) => {
+    const canvas = element as HTMLCanvasElement;
+    const extension = canvas
+      .getContext("webgl2")!
+      .getExtension("WEBGL_lose_context")!;
+    await new Promise<void>((resolve) => {
+      canvas.addEventListener(
+        "webglcontextlost",
+        () => setTimeout(() => extension.restoreContext(), 0),
+        { once: true },
+      );
+      canvas.addEventListener("webglcontextrestored", () => resolve(), {
+        once: true,
+      });
+      extension.loseContext();
+    });
+  });
+  await expect
+    .poll(edge)
+    .toEqual([expect.closeTo(alpha, 3), 0, 0, expect.closeTo(alpha, 3)]);
+  const bounds = (await canvas.boundingBox())!,
+    scale = Math.min(bounds.width, bounds.height) / 256;
+  for (const [u, name] of [
+    [46.5, "底色"],
+    [45.5, "蓝光"],
+  ] as const) {
+    await canvas.click({
+      position: {
+        x: bounds.width / 2 + (u - 128) * scale,
+        y: bounds.height / 2 + (22.5 - 128) * scale,
+      },
+    });
+    await expect
+      .poll(() => page.locator(".layer-row .selected").textContent())
+      .toBe(name);
+  }
+  expect(errors).toEqual([]);
+});
+
+it("draws an editable outline on the original texture, recovers invalid input and retains fixed boundaries", async () => {
+  const { page, dialog, button, read, errors } = await geometryStudio();
+  await button("轮廓布网").click();
+  await button("重画轮廓").click();
+  const canvas = dialog.getByLabel("源轮廓画布");
+  const points = dialog.getByLabel("轮廓坐标");
+  const box = (await canvas.boundingBox())!;
+  const span = Math.min(box.width, box.height);
+  for (const [x, y] of [
+    [4, 4],
+    [60, 60],
+    [4, 60],
+    [60, 4],
+  ] as const) {
+    await canvas.click({
+      position: {
+        x: (box.width - span) / 2 + (span * x) / 64,
+        y: (box.height - span) / 2 + (span * y) / 64,
+      },
+    });
+  }
+  const crossed = "4, 4\n60, 60\n4, 60\n60, 4";
+  expect(await points.inputValue()).toBe(crossed);
+  await button("创建网格").click();
+  await dialog.getByRole("alert").getByText(/相交/).waitFor();
+  expect(await points.inputValue()).toBe(crossed);
+  expect((await read()).revision).toBe(0);
+  await points.fill("4, 4\n60, 4\n60, 30\n32, 30\n32, 60\n4, 60");
+  await dialog.getByRole("checkbox", { name: "固定轮廓顶点" }).check();
+  await button("创建网格").click();
+  await dialog.getByText(/已固定.*个顶点/).waitFor();
+  expect(await dialog.getByLabel("静止 X").isDisabled()).toBe(true);
+  await button("解除顶点固定").click();
+  expect(await dialog.getByLabel("静止 X").isEnabled()).toBe(true);
+  await button("撤销").click();
+  expect(await dialog.getByLabel("静止 X").isDisabled()).toBe(true);
+  await button("应用草稿").click();
+  await dialog.getByText("工程已保存", { exact: true }).waitFor();
+  const mesh = (await read()).model.meshes![0]!;
+  expect(mesh.pinned!.slice(0, 6)).toEqual([0, 1, 2, 3, 4, 5]);
+  expect(mesh.vertices.length).toBeGreaterThan(6);
+  await button("完成").click();
+  await expect.poll(() => samplePixel(page, 112, 142)).toEqual([1, 0, 0, 1]);
+  await expect.poll(() => samplePixel(page, 144, 142)).toEqual([0, 0, 0, 0]);
+  expect(errors).toEqual([]);
+});
+
+it("uses indexed WebGL triangles and falls back to exact addresses for vertices outside the clip precision budget", async () => {
+  const { page, projectId, client } = await setup();
+  await page.addInitScript(() => {
+    const context = WebGL2RenderingContext.prototype,
+      draw = context.drawElements,
+      upload = context.texImage2D;
+    const calls = { indexed: 0, pages: 0 };
+    Object.assign(window, { geometryCalls: calls });
+    context.drawElements = function (...args: unknown[]) {
+      calls.indexed++;
+      Reflect.apply(draw, this, args);
+    };
+    context.texImage2D = function (...args: unknown[]) {
+      if (args[2] === this.R32UI && args[8] instanceof Uint32Array)
+        calls.pages++;
+      Reflect.apply(upload, this, args);
+    };
+  });
+  const calls = () =>
+    page.evaluate(
+      () =>
+        Reflect.get(window, "geometryCalls") as {
+          indexed: number;
+          pages: number;
+        },
+    );
+  await openProject(page);
+  await importImage(page, "底图", image(255, 0, 0, 255));
+  const bytes = Buffer.alloc(64 * 64 * 4);
+  for (let y = 0; y < 64; y++)
+    for (let x = 0; x < 64; x++)
+      bytes.set(
+        x < 32 ? [0, 255, 0, 255] : [0, 0, 255, y < 16 ? 0 : 128],
+        4 * (64 * y + x),
+      );
+  await importImage(page, "翼片", sizedImage(64, 64, 8, bytes));
+  await page.getByRole("button", { name: "网格与控制", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "网格与控制" }),
+    button = (name: string) =>
+      dialog.getByRole("button", { name, exact: true });
+  await button("创建网格").click();
+  await expect.poll(async () => (await calls()).indexed).toBeGreaterThan(0);
+  expect((await calls()).pages).toBe(0);
+  await expect
+    .poll(async () => samplePixel(page, 112, 144))
+    .toEqual([0, 1, 0, 1]);
+  await dialog.locator("summary").filter({ hasText: "网格数据" }).click();
+  const input = dialog.getByLabel("网格数据", { exact: true });
+  const mesh = JSON.parse(
+    await input.inputValue(),
+  ) as import("../packages/contracts/dist/index.js").Mesh;
+  // The texel at column 32 is transparent here. A nearby Float32 value
+  // still addresses the opaque green column on the left.
+  for (const u of [0.5, 0.5 - 2 ** -24]) {
+    await input.fill(
+      JSON.stringify({ ...mesh, uv: mesh.uv.map(([, v]) => [u, v]) }),
+    );
+    await button("校验并写入草稿").click();
+    await expect
+      .poll(() => samplePixel(page, 112, 105))
+      .toEqual(u === 0.5 ? [1, 0, 0, 1] : [0, 1, 0, 1]);
+    expect((await calls()).pages).toBe(0);
+  }
+  for (let i = 0; i < mesh.vertices.length; i++)
+    if (i % 3 !== 2) mesh.vertices[i]![0] -= 1048576.123456;
+  await input.fill(JSON.stringify(mesh));
+  await button("校验并写入草稿").click();
+  await expect.poll(async () => (await calls()).pages).toBeGreaterThan(0);
+  const expected = [
+    expect.closeTo(127 / 255, 3),
+    0,
+    expect.closeTo(128 / 255, 3),
+    1,
+  ];
+  await expect.poll(() => samplePixel(page, 112, 144)).toEqual(expected);
+  await button("应用草稿").click();
+  await dialog.getByText("工程已保存", { exact: true }).waitFor();
+  await button("完成").click();
+  const state = success(
+    await client.execute(request("riloom.project.get", {}, { projectId })),
+  ).result.project as ProjectState;
+  expect(state.model.meshes![0]!.vertices).toEqual(mesh.vertices);
+  const canvas = page.getByLabel("模型画布", { exact: true }),
+    box = (await canvas.boundingBox())!,
+    scale = Math.min(box.width, box.height) / 256;
+  for (const [y, selected] of [
+    [105, "底图"],
+    [144, "翼片"],
+  ] as const) {
+    await canvas.click({
+      position: {
+        x: box.width / 2 - 16 * scale,
+        y: box.height / 2 + (y - 128) * scale,
+      },
+    });
+    await expect
+      .poll(() => page.locator(".layer-row .selected").textContent())
+      .toBe(selected);
+  }
+});

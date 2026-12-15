@@ -25,3 +25,5 @@ export const blobSchema = {
   },
 } as const;
 export type BlobRef = FromSchema<typeof blobSchema>;
+
+export const maxDraftChanges = 256;

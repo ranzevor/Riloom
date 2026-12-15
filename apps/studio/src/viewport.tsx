@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   SceneRenderer,
@@ -5,8 +6,10 @@ import {
   type PixelSource,
   type ScenePixels,
   type ViewTransform,
+  type ViewFrame,
 } from "@riloom/renderer";
-import type { ProjectModel } from "@riloom/contracts";
+import type { ReactNode } from "react";
+import type { ProjectModel, Pose } from "@riloom/contracts";
 import { workingPixels } from "@riloom/core";
 import type { Editor } from "./editor.js";
 
@@ -14,10 +17,22 @@ export function Viewport({
   model,
   selected,
   editor,
+  overlay,
+  pose,
+  focusPoints,
+  controlsHost,
+  onPick,
+  label = "模型画布",
 }: {
   model: ProjectModel;
   selected: string | null;
   editor: Editor;
+  overlay?: (view: ViewTransform) => ReactNode;
+  pose?: Pose;
+  controlsHost?: HTMLElement | null;
+  focusPoints?: (view: ViewTransform) => Iterable<[number, number]>;
+  onPick?: (id: string) => void;
+  label?: string;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const renderer = useRef<SceneRenderer | null>(null);
@@ -40,9 +55,10 @@ export function Viewport({
   const [renderError, setRenderError] = useState<string | null>(null);
   const error = loadError ?? renderError;
   const [zoom, setZoom] = useState(1);
+  const [frame, setFrame] = useState<ViewFrame>();
   const [view, setView] = useState<ViewTransform | null>(null);
-  const scene = useRef({ model, images, zoom, buffers });
-  scene.current = { model, images, zoom, buffers };
+  const scene = useRef({ model, images, zoom, buffers, pose, frame });
+  scene.current = { model, images, zoom, buffers, pose, frame };
   useEffect(() => {
     let active = true;
     const references = new Map(
@@ -99,6 +115,8 @@ export function Viewport({
             current.images,
             current.zoom,
             current.buffers,
+            current.pose,
+            current.frame,
           ),
         );
         setRenderError(null);
@@ -135,7 +153,9 @@ export function Viewport({
   useEffect(() => {
     if (renderer.current) {
       try {
-        setView(renderer.current.draw(model, images, zoom, buffers));
+        setView(
+          renderer.current.draw(model, images, zoom, buffers, pose, frame),
+        );
         setRenderError(null);
       } catch (reason) {
         setView(null);
@@ -144,31 +164,99 @@ export function Viewport({
         );
       }
     }
-  }, [model, images, zoom, buffers]);
+  }, [model, images, zoom, buffers, pose, frame]);
   const item = model.drawItems?.find((drawing) => drawing.id === selected);
   const asset = model.assets?.find((source) => source.id === item?.assetId);
+  function focus() {
+    if (!view || !focusPoints) return;
+    let left = Infinity,
+      right = -Infinity,
+      top = Infinity,
+      bottom = -Infinity;
+    for (const [x, y] of focusPoints(view)) {
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, y);
+    }
+    if (!Number.isFinite(right - left) || !Number.isFinite(bottom - top))
+      return;
+    const width = Math.max(1, right - left) * 1.5,
+      height = Math.max(1, bottom - top) * 1.5;
+    setFrame({
+      left: left + (right - left - width) / 2,
+      top: top + (bottom - top - height) / 2,
+      width,
+      height,
+    });
+    setZoom(1);
+  }
+  const masksReady = [...(drawItems ?? []), ...(groups ?? [])].every(
+    ({ mask }) =>
+      !mask?.coverage ||
+      mask.disabled ||
+      !mask.density ||
+      buffers.has(mask.coverage.hash.digest),
+  );
+  const mesh = item ? view?.scene?.meshes.get(item.id) : undefined;
+  const tools = (
+    <div className="viewport-controls">
+      {focusPoints && (
+        <button
+          aria-label="聚焦选中对象"
+          aria-pressed={!!frame}
+          onClick={focus}
+        >
+          聚焦
+        </button>
+      )}
+      <button
+        onClick={() => setZoom((value) => Math.max(0.25, value / 1.25))}
+        aria-label="缩小视口"
+      >
+        −
+      </button>
+      <button
+        onClick={() => {
+          setFrame(undefined);
+          setZoom(1);
+        }}
+        aria-label="适合画布"
+        title="适合画布"
+      >
+        {Math.round(
+          (frame && view
+            ? view.scale /
+              Math.min(
+                view.width / model.canvas.width,
+                view.height / model.canvas.height,
+              )
+            : zoom) * 100,
+        )}
+        %
+      </button>
+      <button
+        onClick={() => setZoom((value) => Math.min(8, value * 1.25))}
+        aria-label="放大视口"
+      >
+        ＋
+      </button>
+    </div>
+  );
   return (
     <div className="viewport-area">
-      <div className="viewport-controls">
-        <button
-          onClick={() => setZoom((value) => Math.max(0.25, value / 1.25))}
-          aria-label="缩小视口"
-        >
-          −
-        </button>
-        <button onClick={() => setZoom(1)} aria-label="适合画布">
-          {Math.round(zoom * 100)}%
-        </button>
-        <button
-          onClick={() => setZoom((value) => Math.min(8, value * 1.25))}
-          aria-label="放大视口"
-        >
-          ＋
-        </button>
-      </div>
+      {controlsHost === undefined
+        ? tools
+        : controlsHost && createPortal(tools, controlsHost)}
       <canvas
         ref={canvas}
-        aria-label="模型画布"
+        aria-label={label}
+        data-ready={
+          !!view &&
+          !error &&
+          masksReady &&
+          images.size === (assets?.length ?? 0)
+        }
         onPointerDown={(event) => {
           if (!view) return;
           const bounds = event.currentTarget.getBoundingClientRect();
@@ -176,30 +264,57 @@ export function Viewport({
           const x = ((event.clientX - bounds.left) * view.width) / bounds.width;
           const y =
             ((event.clientY - bounds.top) * view.height) / bounds.height;
-          const id = hitTest(
-            model.drawItems ?? [],
-            images,
-            x,
-            y,
-            model.groups,
-            buffers,
-            view,
-          );
-          if (id) editor.selectDrawing(id);
+          const id = view.scene?.meshes.size
+            ? renderer.current?.pick(x, y)
+            : hitTest(
+                model.drawItems ?? [],
+                images,
+                x,
+                y,
+                model.groups,
+                buffers,
+                view,
+              );
+          if (id) {
+            if (onPick) onPick(id);
+            else editor.selectDrawing(id);
+          }
         }}
       />
-      {view && item && asset && (
+      {view && overlay?.(view)}
+      {view && item && asset && !overlay && (
         <svg
           className="selection-overlay"
           viewBox={`0 0 ${view.width} ${view.height}`}
           aria-hidden="true"
         >
-          <rect
-            x={view.x + item.x * view.scale}
-            y={view.y + item.y * view.scale}
-            width={asset.width * view.scale}
-            height={asset.height * view.scale}
-          />
+          {mesh ? (
+            <path
+              d={mesh.triangles
+                .map(
+                  (t) =>
+                    t
+                      .map((i, k) => {
+                        const [x, y] = mesh.vertices[i]!;
+                        return (
+                          (k ? "L" : "M") +
+                          (view.x + x * view.scale) +
+                          " " +
+                          (view.y + y * view.scale)
+                        );
+                      })
+                      .join("") + "Z",
+                )
+                .join("")}
+            />
+          ) : (
+            <rect
+              x={view.x + item.x * view.scale}
+              y={view.y + item.y * view.scale}
+              width={asset.width * view.scale}
+              height={asset.height * view.scale}
+            />
+          )}
         </svg>
       )}
       {error && (
