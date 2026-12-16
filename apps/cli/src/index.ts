@@ -9,9 +9,11 @@ import {
   geometryPrepareRequest,
   poseRequest,
   RiloomClient,
-  waitForPaintJob,
+  waitForJob,
+  recipeLimits,
 } from "@riloom/sdk";
 import { candidateCommand } from "./candidates.js";
+import { recipeCommand } from "./recipe.js";
 import { openingCommand } from "./opening.js";
 import { paintCommand, paintOptions, exitCode } from "./paint.js";
 import { serviceEntryPoint } from "@riloom/service";
@@ -87,6 +89,8 @@ async function main(): Promise<void> {
       workspace: { type: "string" },
       json: { type: "boolean" },
       input: { type: "string" },
+      recipe: { type: "string" },
+      step: { type: "string" },
       name: { type: "string" },
       directory: { type: "string" },
       width: { type: "string" },
@@ -117,11 +121,17 @@ async function main(): Promise<void> {
   }
   try {
     const print = async (result: import("@riloom/contracts").Receipt) => {
-      if (values.wait && result.result.jobId && result.scope.projectId) {
-        const job = await waitForPaintJob(
+      const target = result.result.job as
+        { jobId: string; kind?: string } | undefined;
+      const jobId = result.result.jobId ?? target?.jobId;
+      if (values.wait && typeof jobId === "string" && result.scope.projectId) {
+        const job = await waitForJob(
           client,
           result.scope.projectId,
-          result.result.jobId as string,
+          jobId,
+          target?.kind === "recipe"
+            ? { timeoutMs: recipeLimits.timeoutMs + 10000 }
+            : {},
         );
         console.log(
           JSON.stringify(
@@ -130,7 +140,7 @@ async function main(): Promise<void> {
             values.json ? undefined : 2,
           ),
         );
-        if (job.status !== "succeeded")
+        if (job.status !== "succeeded" && job.status !== "paused")
           process.exitCode = exitCode(
             job.status === "cancelled" ? "CANCELLED" : job.error?.code,
           );
@@ -161,6 +171,8 @@ async function main(): Promise<void> {
       request = JSON.parse(
         readFileSync(values.input, "utf8"),
       ) as CommandRequest;
+    else if (positionals[0] === "recipe")
+      request = recipeCommand(client.workspaceId, positionals, values);
     else if (positionals[0] === "candidate")
       request = candidateCommand(positionals, values);
     else if (positionals[0] === "opening" || positionals[0] === "geometry") {
@@ -371,7 +383,7 @@ async function main(): Promise<void> {
       if (!command)
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 studio、mcp、project create/list/get、asset import、candidate、geometry、opening、paint、job、backup、call 或 stop",
+          "请选择 studio、mcp、project create/list/get、asset import、candidate、geometry、recipe、opening、paint、job、backup、call 或 stop",
         );
       request = {
         requestId: randomUUID(),

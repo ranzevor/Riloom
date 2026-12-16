@@ -16,6 +16,7 @@ import type { Editor } from "./editor.js";
 export function Viewport({
   model,
   selected,
+  highlightedFace,
   editor,
   overlay,
   pose,
@@ -27,6 +28,7 @@ export function Viewport({
 }: {
   model: ProjectModel;
   selected: string | null;
+  highlightedFace?: number | undefined;
   editor: Editor;
   overlay?: (view: ViewTransform) => ReactNode;
   pose?: Pose;
@@ -212,6 +214,10 @@ export function Viewport({
       buffers.has(mask.coverage.hash.digest),
   );
   const mesh = item ? view?.scene?.meshes.get(item.id) : undefined;
+  const face =
+    highlightedFace === undefined
+      ? undefined
+      : mesh?.triangles[highlightedFace];
   const tools = (
     <div className="viewport-controls">
       {focusPoints && (
@@ -326,6 +332,23 @@ export function Viewport({
               y={view.y + item.y * view.scale}
               width={asset.width * view.scale}
               height={asset.height * view.scale}
+            />
+          )}
+          {face && mesh && (
+            <polygon
+              points={face
+                .map((i) => {
+                  const [x, y] = mesh.vertices[i]!;
+                  return (
+                    view.x + x * view.scale + "," + (view.y + y * view.scale)
+                  );
+                })
+                .join(" ")}
+              fill="#fc835983"
+              stroke="#ffb36b"
+              strokeWidth={3}
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
             />
           )}
         </svg>

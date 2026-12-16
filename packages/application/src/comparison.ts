@@ -51,6 +51,7 @@ function readSource(tx: ProjectTransaction, request: CommandRequest) {
     );
   const source: CandidateSummary = {
     ...(saved ? { candidateId: saved.candidateId } : {}),
+    ...(saved?.recipe ? { recipe: saved.recipe } : {}),
     draftId: draft.draftId,
     draftVersion: version,
     currentDraftVersion: draft.draftVersion,

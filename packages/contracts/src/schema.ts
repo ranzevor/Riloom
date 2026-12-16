@@ -7,6 +7,8 @@ import {
   type Controller,
 } from "./geometry.js";
 export * from "./geometry.js";
+import { recipeCommands, stationResults, type RecipeOrigin } from "./recipe.js";
+export * from "./recipe.js";
 import {
   openingCommands,
   openingFormat,
@@ -301,6 +303,13 @@ const objectChangeSchema = {
 export const changeSchema = {
   oneOf: [...objectChangeSchema.oneOf, ...geometryChanges],
 } as const;
+export const stationOutputSchemas = stationResults({
+  oneOf: [
+    addChange("addParameter", parameterSchema),
+    updateChange("setFormat", { enum: projectFormats } as const),
+    ...geometryChanges,
+  ],
+});
 export type Change = FromSchema<typeof objectChangeSchema> | GeometryChange;
 export type Canvas = { width: number; height: number };
 export interface ProjectModel {
@@ -342,6 +351,7 @@ export interface Draft {
   inverseChanges: Change[];
 }
 export interface Candidate {
+  recipe?: RecipeOrigin;
   opening?: OpeningSummary;
   candidateId: string;
   draftId: string;
@@ -353,6 +363,7 @@ export interface Candidate {
   status: "ready" | "applied";
 }
 export interface CandidateSummary {
+  recipe?: RecipeOrigin;
   candidateId?: string;
   draftId: string;
   draftVersion: number;
@@ -564,6 +575,7 @@ export const commands = {
   ...paintCommands,
   ...geometryCommands,
   ...openingCommands,
+  ...recipeCommands,
   "riloom.asset.import": {
     scope: "project",
     kind: "prepare",
@@ -834,7 +846,11 @@ export const requestSchema = (command: CommandName) => {
     ].includes(command)
   )
     required.push("expectedDraftVersion");
-  if (command === "riloom.project.reprepareCandidate")
+  if (
+    command === "riloom.project.reprepareCandidate" ||
+    command === "riloom.authoring.recipe.plan" ||
+    command === "riloom.authoring.recipe.run"
+  )
     required.push(
       "expectedRevision",
       "expectedStateHash",
@@ -842,7 +858,11 @@ export const requestSchema = (command: CommandName) => {
     );
   if (spec.kind === "apply")
     required.push("expectedRevision", "expectedStateHash");
-  if (command === "riloom.job.cancel" || command === "riloom.job.resume")
+  if (
+    command === "riloom.job.cancel" ||
+    command === "riloom.job.resume" ||
+    command === "riloom.job.pause"
+  )
     required.push("expectedJobVersion");
   if (command === "riloom.project.undo" || command === "riloom.project.redo")
     required.push("expectedHistoryVersion");

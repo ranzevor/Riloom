@@ -14,6 +14,12 @@ import {
   artworkImportRequest,
   candidateCompareRequest,
   candidateReprepareRequest,
+  recipeSaveRequest,
+  recipeStationsRequest,
+  recipeRunRequest,
+  jobGetRequest,
+  waitForRecipeJob,
+  type StationRecipe,
   candidateApplyRequest,
   type CandidateComparison,
   geometryPrepareRequest,
@@ -1117,3 +1123,182 @@ it("S2 shares field choices and the same prepared result across CLI, MCP, HTTP a
     ).error?.code,
   ).toBe("REVISION_CONFLICT");
 });
+
+it("T14 shares the workspace library, pinned input, worker receipt and resulting candidate across CLI, MCP, HTTP and SDK", async () => {
+  const { client, projectId, state, directory, mcp } = await setup();
+  const api = await browserCommands(client);
+  const cli = cliEntry(directory, projectId);
+  const input = success(
+    await client.execute(
+      artworkImportRequest({
+        projectId,
+        expectedStorageGeneration: state.storageGeneration,
+        requestId: randomUUID(),
+        expectedDraftVersion: 0,
+        format: "psd",
+        name: "纸舟",
+        source: readFileSync(path.resolve("tests/fixtures/paper-boat.psd")),
+      }),
+    ),
+  ).result;
+  const base = success(
+    await client.execute(
+      candidateApplyRequest({
+        projectId,
+        expectedStorageGeneration: state.storageGeneration,
+        expectedRevision: state.revision,
+        expectedStateHash: state.stateHash,
+        requestId: randomUUID(),
+        expectedDraftVersion: 1,
+        draftId: (input.draft as Draft).draftId,
+        candidateId: (input.candidate as Candidate).candidateId,
+      }),
+    ),
+  ).result.project as ProjectState;
+  const catalog = success(
+    await client.execute(
+      recipeStationsRequest({
+        workspaceId: client.workspaceId,
+        requestId: randomUUID(),
+      }),
+    ),
+  );
+  expect(catalog.result.capabilities).toContainEqual(
+    expect.objectContaining({
+      station: "check.pose",
+      resultType: "CheckResult",
+      inputSchema: expect.any(Object),
+      outputSchema: expect.any(Object),
+    }),
+  );
+  const recipe: StationRecipe = {
+    protocolVersion: "riloom.recipe/1",
+    id: "sails",
+    name: "帆与灯",
+    driverName: "风",
+    parts: [
+      { id: "sail", label: "帆", gain: 1, pivot: [0.5, 1] },
+      { id: "light", label: "灯", gain: 0.5, pivot: [0.5, 1] },
+    ],
+    steps: [
+      {
+        id: "grid",
+        version: "1.0.0",
+        station: "mesh.grid",
+        columns: 4,
+        rows: 3,
+        enabled: true,
+        dependsOn: [],
+      },
+      {
+        id: "check",
+        version: "1.0.0",
+        station: "check.pose",
+        samples: 3,
+        rejectFold: true,
+        enabled: true,
+        dependsOn: ["grid"],
+      },
+    ],
+    budget: {
+      maxSamples: 20,
+      maxOperations: 20,
+      maxVertices: 1000,
+      timeoutMs: 60000,
+    },
+  };
+  const save = recipeSaveRequest({
+    workspaceId: client.workspaceId,
+    requestId: randomUUID(),
+    recipe,
+    expectedVersion: 0,
+  });
+  const callMcp = async ({ command, ...fields }: CommandRequest) =>
+    (await mcp.callTool({ name: command, arguments: fields }))
+      .structuredContent as unknown as Receipt;
+  const recorded = success(await callMcp(save));
+  expect(success(await client.execute(save))).toEqual(recorded);
+  expect((await (await api(save)).json()) as Receipt).toEqual(recorded);
+  const runInput = {
+    projectId,
+    requestId: randomUUID(),
+    expectedStorageGeneration: base.storageGeneration,
+    expectedRevision: base.revision,
+    expectedStateHash: base.stateHash,
+    editorId: "maker",
+    recipeId: recipe.id,
+    recipeVersion: 1,
+    bindings: recipe.parts.map((p, i) => ({
+      partId: p.id,
+      drawingId: base.model.drawItems!.find(
+        (d) => d.name === ["船帆", "灯芯"][i],
+      )!.id,
+    })),
+  };
+  const ready = success(
+    await cli(["recipe", "plan", "--input", "-"], 0, {
+      ...runInput,
+      requestId: randomUUID(),
+    }),
+  );
+  expect(ready.result.plan).toMatchObject({ operations: expect.any(Array) });
+  const accepted = await cli(["recipe", "run", "--input", "-"], 0, runInput);
+  expect(accepted.status).toBe("accepted");
+  const run = recipeRunRequest(runInput);
+  expect(await callMcp(run)).toEqual(accepted);
+  expect(await client.execute(run)).toEqual(accepted);
+  const job = await waitForRecipeJob(
+    client,
+    projectId,
+    accepted.result.jobId as string,
+  );
+  expect(job.status, job.error?.message).toBe("succeeded");
+  expect(job.steps.map((s) => s.visits.length)).toEqual([2, 2]);
+  const polled = (await (
+    await api(
+      jobGetRequest({ projectId, requestId: randomUUID(), jobId: job.jobId }),
+    )
+  ).json()) as Receipt;
+  expect(success(polled).result.job).toEqual(job);
+  const result = job.result!;
+  if (!("candidateId" in result)) throw new Error("expected candidate");
+  const { candidateId, draftId } = result;
+  const detail = success(
+    await callMcp(
+      candidateCompareRequest({
+        requestId: randomUUID(),
+        projectId,
+        candidateId,
+        draftId,
+        includeModels: true,
+      }),
+    ),
+  ).result.comparison as CandidateComparison;
+  expect(detail.models!.current).toEqual(base.model);
+  expect(
+    detail.models!.candidate.meshes?.map((m) => m.vertices.length),
+  ).toEqual([12, 12]);
+  expect(detail.source.recipe?.jobId).toBe(job.jobId);
+  const stage = success(
+    await cli(["recipe", "preview", "--job", job.jobId, "--step", "grid"]),
+  );
+  expect(stage.result.model).toEqual(detail.models!.candidate);
+  const summary = success(await cli(["recipe", "runs"])).result;
+  expect(summary.items).toHaveLength(1);
+  const applied = success(
+    await client.execute(
+      candidateApplyRequest({
+        projectId,
+        candidateId,
+        draftId,
+        requestId: randomUUID(),
+        expectedDraftVersion: 1,
+        expectedStorageGeneration: base.storageGeneration,
+        expectedRevision: base.revision,
+        expectedStateHash: base.stateHash,
+      }),
+    ),
+  ).result.project as ProjectState;
+  expect(applied.model).toEqual(detail.models!.candidate);
+  expect(applied.revision).toBe(base.revision + 1);
+}, 60000);

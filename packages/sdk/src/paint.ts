@@ -1,12 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { setTimeout as pause } from "node:timers/promises";
 import {
   RiloomError,
   maxPaintBytes,
   paintPartBytes,
   type BlobRef,
   type CommandRequest,
-  type PaintJob,
   type PaintPrepareArgs,
   type PaintRunArgs,
   type Receipt,
@@ -173,42 +171,4 @@ export async function readArtifact(
   if (createHash("sha256").update(bytes).digest("hex") !== blob.hash.digest)
     throw new RiloomError("DATA_CORRUPT", "素材完整性校验失败");
   return bytes;
-}
-
-export async function waitForPaintJob(
-  client: Execute,
-  projectId: string,
-  jobId: string,
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
-): Promise<PaintJob> {
-  const until = Date.now() + (options.timeoutMs ?? 30000);
-  for (;;) {
-    options.signal?.throwIfAborted();
-    const response = await client.execute({
-      command: "riloom.job.get",
-      commandVersion: "1.0.0",
-      requestId: randomUUID(),
-      projectId,
-      arguments: { jobId },
-    });
-    if (response.error)
-      throw new RiloomError(
-        response.error.code,
-        response.error.message,
-        response.error.details,
-      );
-    const job = response.result.job as PaintJob;
-    if (
-      job.status === "succeeded" ||
-      job.status === "failed" ||
-      job.status === "cancelled"
-    )
-      return job;
-    const left = until - Date.now();
-    if (left <= 0)
-      throw new RiloomError("EFFECT_UNRESOLVED", "等待超时，请按任务标识查询", {
-        jobId,
-      });
-    await pause(Math.min(150, left), undefined, { signal: options.signal });
-  }
 }

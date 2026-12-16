@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { Application } from "@riloom/application";
 import { ArtworkWorkers } from "./artwork-workers.js";
 import { PaintQueue } from "./paint-queue.js";
+import { RecipeQueue } from "./recipe-queue.js";
 import { decodePsd } from "@riloom/psd";
 import {
   commands,
@@ -162,6 +163,7 @@ export async function startService(
   };
   const workers = new ArtworkWorkers();
   const paintQueue = new PaintQueue(workspace, workers);
+  const recipeQueue = new RecipeQueue(workspace);
   const execute = async (grant: Grant, value: unknown) => {
     validGrant(grant.token);
     const request = validateRequest(value);
@@ -188,6 +190,7 @@ export async function startService(
         project.storageGeneration;
     }
     paintQueue.observe(request, receipt);
+    recipeQueue.observe(request, receipt);
     return receipt;
   };
   const browserLink = () => {
@@ -574,6 +577,7 @@ export async function startService(
   }
   origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
   paintQueue.start();
+  recipeQueue.start();
   markReady();
   let closePromise: Promise<void> | undefined;
   function close(): Promise<void> {
@@ -582,7 +586,7 @@ export async function startService(
   async function closeActual(): Promise<void> {
     stopping = true;
     grants.clear();
-    await paintQueue.close();
+    await Promise.all([paintQueue.close(), recipeQueue.close()]);
     await workers.close();
     tickets.clear();
     for (const timer of eventTimers) clearInterval(timer);

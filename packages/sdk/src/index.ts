@@ -15,6 +15,8 @@ import {
 
 export type { GamutPolicy, GamutRange, WorkingImage } from "@riloom/contracts";
 export * from "./paint.js";
+export * from "./jobs.js";
+export * from "./recipe.js";
 export * from "./geometry.js";
 export * from "./opening.js";
 export * from "./candidates.js";

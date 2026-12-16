@@ -12,6 +12,8 @@ import {
   controllerSchema,
   geometryEditSchema,
   keyformSchema,
+  recipeSchema,
+  stationOutputSchemas,
 } from "./dist/schema.js";
 
 const ajv = new Ajv2020({
@@ -37,6 +39,7 @@ function register(schema, name) {
   ajv.addSchema(reference(schema), name);
   references.set(schema, name);
 }
+register(recipeSchema, "recipe");
 register(keyformSchema, "keyform");
 register(assetSchema, "asset");
 register(drawItemSchema, "drawing");
@@ -44,6 +47,8 @@ register(groupSchema, "group");
 register(meshSchema, "mesh");
 register(controllerSchema, "controller");
 register(geometryEditSchema, "geometryEdit");
+register(stationOutputSchemas.Candidate, "stationCandidate");
+register(stationOutputSchemas.CheckResult, "stationCheck");
 const shapes = {
   meshValidator: "mesh",
   controllerValidator: "controller",
@@ -78,7 +83,18 @@ await writeFile(
     "};\n",
 );
 await writeFile(
+  new URL("./dist/compiled-recipe.js", import.meta.url),
+  compile({ recipeValidator: "recipe" }),
+);
+await writeFile(
+  new URL("./dist/compiled-station-results.js", import.meta.url),
+  compile({
+    stationCandidateValidator: "stationCandidate",
+    stationCheckValidator: "stationCheck",
+  }),
+);
+await writeFile(
   new URL("./dist/compiled.js", import.meta.url),
   compile(shapes) +
-    '\nexport { requestValidators } from "./compiled-requests.js";\n',
+    '\nexport { requestValidators } from "./compiled-requests.js";\nexport { recipeValidator } from "./compiled-recipe.js";\nexport { stationCandidateValidator, stationCheckValidator } from "./compiled-station-results.js";\n',
 );

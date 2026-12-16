@@ -1,5 +1,6 @@
 import { geometryDependencies } from "./geometry.js";
 export * from "./geometry.js";
+export * from "./recipe.js";
 export * from "./comparison.js";
 export { objectChanges } from "./object-changes.js";
 export {

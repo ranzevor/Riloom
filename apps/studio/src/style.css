@@ -154,6 +154,25 @@ main {
   min-width: 0;
   overflow: auto;
 }
+.recipe-trigger {
+  color: #d6ceff;
+  background: #302e47;
+  border-color: #524d78;
+}
+.studio > .panel-loading {
+  position: fixed;
+  z-index: 10;
+  inset: 76px 50% auto auto;
+  transform: translateX(50%);
+  background: #27283a;
+  border: 1px solid #524d78;
+  box-shadow: 0 6px 24px #080a1460;
+  border-radius: 8px;
+  padding: 8px 14px;
+  white-space: nowrap;
+  font-size: 13px;
+  color: #e3ddff;
+}
 .canvas-toolbar {
   display: flex;
   align-items: center;

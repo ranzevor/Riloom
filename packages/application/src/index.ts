@@ -4,6 +4,21 @@ import {
   publishCandidate,
 } from "./comparison.js";
 import { geometryDraft, queryPose } from "./geometry.js";
+import { orderSteps, stationCatalog } from "@riloom/plugin-api";
+import {
+  acceptRecipe,
+  recipeRunItems,
+  recipePreview,
+  recipePlan,
+  controlRecipe,
+  verifyRecipeCandidate,
+} from "./recipe-jobs.js";
+export { dispatchRecipeJob, checkRecipeRecord } from "./recipe-jobs.js";
+export {
+  executeRecipeStep,
+  type RecipeWork,
+  type RecipeOutput,
+} from "@riloom/authoring";
 import { verifyGeometryChanges } from "@riloom/authoring";
 export { verifyGeometryChanges };
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
@@ -20,6 +35,7 @@ import {
   type Receipt,
   type StateHash,
   type BlobRef,
+  type StationRecipe,
 } from "@riloom/contracts";
 import { applyChanges, asJson, validateModel } from "@riloom/core";
 import type {
@@ -289,6 +305,59 @@ export class Application {
         if (previous) return rejectReuse(previous, inputHash);
       }
       this.requireVersion(request);
+      if (request.command === "riloom.authoring.recipe.stations")
+        return this.receipt(
+          request,
+          inputHash,
+          stationCatalog(
+            request.arguments.protocolVersion as string | undefined,
+          ),
+          0,
+        );
+      if (request.command === "riloom.authoring.recipe.list") {
+        const book = this.workspace.recipes();
+        return this.receipt(
+          request,
+          inputHash,
+          this.page(
+            book.items,
+            book.version,
+            request,
+            "recipes",
+            (item) => item.recipeId,
+          ),
+          0,
+        );
+      }
+      if (request.command === "riloom.authoring.recipe.get") {
+        const entry = this.workspace.recipe(
+          request.arguments.recipeId as string,
+        );
+        if (!entry) throw new RiloomError("NOT_FOUND", "配方不存在");
+        return this.receipt(request, inputHash, { ...entry }, 0);
+      }
+      if (
+        request.command === "riloom.authoring.recipe.save" ||
+        request.command === "riloom.authoring.recipe.delete"
+      ) {
+        const recipe =
+          request.command === "riloom.authoring.recipe.save"
+            ? (request.arguments.recipe as StationRecipe)
+            : null;
+        let failure: RiloomError | undefined;
+        if (recipe)
+          try {
+            orderSteps(recipe);
+          } catch (e) {
+            if (!(e instanceof RiloomError)) throw e;
+            failure = e;
+          }
+        return this.workspace.changeRecipe(
+          { request, inputHash, operationId: randomUUID() },
+          recipe,
+          failure,
+        );
+      }
       if (request.command === "riloom.project.create") {
         const args = request.arguments as {
           name: string;
@@ -382,11 +451,33 @@ export class Application {
       return store.read((tx) => {
         let result: Record<string, unknown>;
         switch (request.command) {
+          case "riloom.authoring.recipe.plan":
+            result = recipePlan(this.workspace, tx.state(), request);
+            break;
+          case "riloom.authoring.recipe.preview":
+            result = recipePreview(tx, request);
+            break;
+          case "riloom.authoring.recipe.runs": {
+            const runs = recipeRunItems(tx);
+            result = this.page(
+              runs.items,
+              runs.version,
+              request,
+              "recipeRuns",
+              (item) => item.jobId,
+              tx.state().storageGeneration,
+            );
+            break;
+          }
           case "riloom.evaluate.pose":
             result = queryPose(tx, request);
             break;
           case "riloom.job.get":
-            result = { job: readJob(tx, request.arguments.jobId as string) };
+            result = {
+              job:
+                tx.recipeRecord(request.arguments.jobId as string)?.job ??
+                readJob(tx, request.arguments.jobId as string),
+            };
             break;
           case "riloom.asset.read": {
             const data = tx.readBlob(request.arguments.blob as BlobRef);
@@ -679,7 +770,10 @@ export class Application {
             output.afterRevision = after.revision;
             output.stateHash = after.stateHash;
           }
-          if (request.command === "riloom.authoring.paint.run")
+          if (
+            request.command === "riloom.authoring.paint.run" ||
+            request.command === "riloom.authoring.recipe.run"
+          )
             output.status = "accepted";
           if (request.command === "riloom.authoring.opening.prepare") {
             output.artifactRefs.push(
@@ -713,7 +807,8 @@ export class Application {
         receipt.status = "failed";
         if (
           request.command === "riloom.authoring.geometry.prepare" ||
-          request.command.startsWith("riloom.authoring.opening.")
+          request.command.startsWith("riloom.authoring.opening.") ||
+          request.command === "riloom.authoring.recipe.run"
         )
           receipt.result = { changes: [] };
         receipt.error = {
@@ -750,6 +845,8 @@ export class Application {
     const paint =
       preparation && "paint" in preparation ? preparation.paint : undefined;
     switch (request.command) {
+      case "riloom.authoring.recipe.run":
+        return acceptRecipe(this.workspace, tx, request, operationId);
       case "riloom.authoring.opening.prepare":
         return publishOpening(
           tx,
@@ -795,9 +892,15 @@ export class Application {
         return receivePaint(tx, request, operationId, paint);
       case "riloom.authoring.paint.run":
         return acceptPaintJob(tx, request, operationId, hashValue(request));
+      case "riloom.job.pause":
       case "riloom.job.cancel":
-      case "riloom.job.resume":
+      case "riloom.job.resume": {
+        const record = tx.recipeRecord(request.arguments.jobId as string);
+        if (record) return controlRecipe(tx, record, request, operationId);
+        if (request.command === "riloom.job.pause")
+          throw new RiloomError("UNSUPPORTED_FEATURE", "暂停仅适用于配方批次");
         return controlPaintJob(tx, request, operationId);
+      }
     }
     if (
       request.command === "riloom.asset.import" ||
@@ -1010,6 +1113,7 @@ export class Application {
       }
       if (draft.kind === "opening")
         validateOpeningCandidate(tx, draft, candidate, state.model);
+      verifyRecipeCandidate(tx, candidate, draft);
       const calculated = applyChanges(state.model, candidate.changes);
       verifyGeometryChanges(state.model, candidate.changes, calculated.model);
       const project = tx.apply(

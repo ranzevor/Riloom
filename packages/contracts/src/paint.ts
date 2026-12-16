@@ -218,19 +218,19 @@ export const paintCommands = {
   "riloom.job.get": {
     ...common,
     kind: "query",
-    description: "读取补画任务进度和结果",
+    description: "读取补画或配方任务进度和结果",
     schema: record({ jobId: id }),
   },
   "riloom.job.cancel": {
     ...common,
     kind: "maintenance",
-    description: "请求停止指定版本的补画任务",
+    description: "请求停止指定版本的补画或配方任务",
     schema: record({ jobId: id }),
   },
   "riloom.job.resume": {
     ...common,
     kind: "maintenance",
-    description: "在原预算和期限内恢复未完成的补画任务",
+    description: "在原预算和期限内恢复未完成的补画或配方任务",
     schema: record({ jobId: id }),
   },
 } as const;

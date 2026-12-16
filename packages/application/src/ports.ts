@@ -11,15 +11,26 @@ import type {
   PixelMask,
   ProjectState,
   Receipt,
+  RiloomError,
   RegisteredProject,
   StateHash,
   PaintJob,
+  RecipeJob,
+  RecipeRunSummary,
+  SavedRecipe,
+  StationRecipe,
 } from "@riloom/contracts";
 export interface HistoryGroup {
   id: string;
   ordinal: number;
   changes: Change[];
   inverse: Change[];
+}
+export interface RecipeRecord {
+  job: RecipeJob;
+  // Only the application can read the unpublished prefix.
+  changes: Change[];
+  checkpointHash: StateHash;
 }
 export interface ProjectTransaction {
   state(): ProjectState;
@@ -48,6 +59,11 @@ export interface ProjectTransaction {
     offset: number,
     part: Uint8Array,
   ): Uint8Array | null;
+  recipeRecord(id: string): RecipeRecord | null;
+  recipeSummaries(): RecipeRunSummary[];
+  recipeCount(): number;
+  activeRecipes(): Pick<RecipeJob, "jobId" | "status">[];
+  saveRecipeRecord(record: RecipeRecord): void;
   paintJobs(draftId?: string): PaintJob[];
   paintJob(id: string): PaintJob | null;
   savePaintJob(job: PaintJob): void;
@@ -93,6 +109,22 @@ export interface WorkspaceOperation {
 export interface WorkspacePersistence {
   readonly workspaceId: string;
   listProjects(): { version: number; items: RegisteredProject[] };
+  recipe(id: string): SavedRecipe | null;
+  recipes(): {
+    version: number;
+    items: {
+      recipeId: string;
+      name: string;
+      recordVersion: number;
+      parts: number;
+      steps: number;
+    }[];
+  };
+  changeRecipe(
+    input: WorkspaceOperation,
+    recipe: StationRecipe | null,
+    error?: RiloomError,
+  ): Receipt;
   receipt(requestId: string): Receipt | null;
   createProject(input: CreateProjectInput): Receipt;
   manageBackup(input: WorkspaceOperation): Receipt;

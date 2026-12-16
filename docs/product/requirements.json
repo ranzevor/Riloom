@@ -322,11 +322,25 @@
       "milestone": "M2",
       "designDocuments": [
         "docs/reference/commands-and-tasks.md",
+        "docs/reference/authoring-and-evaluation.md",
+        "docs/reference/project-format.md",
+        "docs/design/studio.md",
         "docs/architecture/overview.md"
       ],
       "plannedModules": [
         "plugin-api",
-        "jobs"
+        "jobs",
+        "contracts",
+        "core",
+        "authoring",
+        "evaluation",
+        "application",
+        "storage",
+        "apps/service",
+        "apps/studio",
+        "apps/cli",
+        "apps/mcp",
+        "sdk"
       ],
       "acceptanceIds": [
         "T14"

@@ -24,7 +24,10 @@ CREATE TABLE paint_jobs (id TEXT PRIMARY KEY,draft_id TEXT NOT NULL REFERENCES d
 PRAGMA user_version=3;
 `;
 export function hasPaintTables(db: DatabaseSync) {
-  return db.prepare("PRAGMA user_version").get()!.user_version === 3;
+  return Number(db.prepare("PRAGMA user_version").get()!.user_version) >= 3;
+}
+export function ensurePaintTables(db: DatabaseSync) {
+  if (!hasPaintTables(db)) db.exec(schema);
 }
 function parseJob(data: unknown) {
   const job = JSON.parse(data as string) as PaintJob;
@@ -51,7 +54,7 @@ function parseJob(data: unknown) {
 export class PaintRecords {
   constructor(protected readonly db: DatabaseSync) {}
   protected preparePaintTables(draft: Draft) {
-    if (!hasPaintTables(this.db)) this.db.exec(schema);
+    ensurePaintTables(this.db);
     if (draft.draftVersion > 1)
       this.db
         .prepare("DELETE FROM paint_parts WHERE draft_id=? AND version<>?")

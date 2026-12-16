@@ -371,7 +371,9 @@ function sourceLabel(s: CandidateSummary, local: string | null) {
         : "旧版本 · ";
   return (
     state +
-    origin +
+    (s.recipe
+      ? "配方 · " + s.recipe.name + " · v" + s.recipe.recipeVersion
+      : origin) +
     " · 修订 " +
     s.sourceRevision +
     " · " +
@@ -529,6 +531,14 @@ export default function CandidatePanel({
             <details className="comparison-ids">
               <summary>来源详情</summary>
               <div>
+                {s.recipe && (
+                  <>
+                    配方 {s.recipe.name} · 版本 {s.recipe.recipeVersion}
+                    <br />
+                    批次 <code>{s.recipe.jobId}</code>
+                    <br />
+                  </>
+                )}
                 编辑会话 <code>{s.editorId}</code>
                 <br />
                 草稿 <code>{s.draftId}</code> · 版本 {s.draftVersion} /{" "}

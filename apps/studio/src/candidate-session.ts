@@ -61,6 +61,7 @@ export class CandidateSession {
     private readonly execute: Execute,
     private readonly editorId: string,
     project: ProjectState,
+    private readonly initialCandidateId?: string,
   ) {
     this.projectId = project.model.projectId;
     this.storageGeneration = project.storageGeneration;
@@ -236,7 +237,17 @@ export class CandidateSession {
           priority(b) - priority(a) ||
           b.sourceRevision - a.sourceRevision,
       );
+      const requested =
+        !old && this.initialCandidateId
+          ? items.find((item) => item.candidateId === this.initialCandidateId)
+          : undefined;
+      if (!old && this.initialCandidateId && !requested)
+        throw new RiloomError(
+          "NOT_FOUND",
+          "此批次的候选已不可用，请返回批次列表",
+        );
       const target =
+        requested ??
         continued ??
         (old &&
           (items.find(
