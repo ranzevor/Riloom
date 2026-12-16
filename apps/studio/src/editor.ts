@@ -2,8 +2,6 @@ import {
   applyChanges,
   replayChanges,
   orderedDrawItems,
-  canonicalJson,
-  requiredFormat,
   validateGeometry,
 } from "@riloom/core";
 import {
@@ -22,6 +20,7 @@ import {
   type BlobRef,
   type RestorePlan,
   type Candidate,
+  type CandidateSummary,
   type Change,
   type CommandRequest,
   type Draft,
@@ -32,16 +31,19 @@ import {
   type RegisteredProject,
 } from "@riloom/contracts";
 
-import { paintSourceChanges, prepareGeometry } from "@riloom/authoring";
 import { evaluatePose } from "@riloom/evaluation";
+import { geometryHistory, sameGeometry } from "./geometry-history.js";
 import {
+  compareChanges,
+  objectChanges,
+  paintSourceChanges,
+  prepareGeometry,
   attachmentChanges,
   drawingFormat,
   isGeometry,
-  rebaseGeometry,
-  sameGeometry,
   type GeometryStep,
-} from "./geometry-history.js";
+} from "@riloom/authoring";
+import { CandidateSession } from "./candidate-session.js";
 import { PaintSession } from "./paint-session.js";
 import { OpeningSession } from "./opening-session.js";
 
@@ -77,38 +79,6 @@ export interface EditorState {
   rechecking: boolean;
   error: string | null;
 }
-const parameterFields = [
-  "name",
-  "unit",
-  "min",
-  "max",
-  "default",
-  "value",
-] as const;
-function rebaseGroup(
-  current: LayerGroup,
-  before: LayerGroup,
-  after: LayerGroup,
-): LayerGroup {
-  const merged = { ...current };
-  const fields = Object.keys({ ...before, ...after }) as (keyof LayerGroup)[];
-  for (const key of fields) {
-    const original = canonicalJson(before[key] ?? null);
-    const edited = canonicalJson(after[key] ?? null);
-    if (edited === original) continue;
-    const latest = canonicalJson(current[key] ?? null);
-    if (edited === latest) continue;
-    if (latest !== original)
-      throw new RiloomError("REVISION_CONFLICT", "分组的同一字段已被修改", {
-        groupId: current.id,
-        field: key,
-      });
-    if (after[key] === undefined) delete merged[key];
-    else Object.assign(merged, { [key]: after[key] });
-  }
-  return merged;
-}
-
 export type Execute = (request: CommandRequest) => Promise<Receipt>;
 export class Editor {
   private state: EditorState = {
@@ -253,7 +223,8 @@ export class Editor {
     }
   }
   private async editingDrafts(projectId: string) {
-    const choices: EditorState["recoverableDrafts"] = [];
+    const choices: (EditorState["recoverableDrafts"][number] &
+      Pick<CandidateSummary, "draftStatus" | "currentDraftVersion">)[] = [];
     let cursor: string | null = null;
     do {
       const { result } = await this.call(
@@ -268,6 +239,8 @@ export class Editor {
         if (draft.draftStatus === "editing" && draft.kind === undefined)
           choices.push({
             draftId: draft.draftId,
+            draftStatus: draft.draftStatus,
+            currentDraftVersion: draft.draftVersion,
             baseRevision: draft.baseRevision,
             changes: draft.changes.length,
           });
@@ -276,7 +249,11 @@ export class Editor {
     } while (cursor);
     return choices;
   }
-  async open(projectId: string, restoreId?: string): Promise<void> {
+  async open(
+    projectId: string,
+    restoreId?: string,
+    expectedDraftVersion?: number,
+  ): Promise<void> {
     if (
       this.opening ||
       this.rebasing ||
@@ -316,11 +293,34 @@ export class Editor {
             base = result.base as ProjectModel;
           }
         }
-        if (restoreId && !draft)
+        if (
+          restoreId &&
+          (!draft ||
+            (expectedDraftVersion !== undefined &&
+              draft.draftVersion !== expectedDraftVersion))
+        )
           throw new RiloomError(
             "REVISION_CONFLICT",
             "所选草稿已变化，请重新打开工程。",
           );
+        // A different editor can overwrite a previously saved draft while
+        // the destination is loading. Check the outgoing version last.
+        if (this.state.project && this.draftVersion && this.changes().length) {
+          const previous = (
+            await this.call(
+              "riloom.project.getDraft",
+              { draftId: this.draftId },
+              this.state.project.model.projectId,
+            )
+          ).result.draft as Draft;
+          this.checkActiveDraft([
+            {
+              draftId: previous.draftId,
+              draftStatus: previous.draftStatus,
+              currentDraftVersion: previous.draftVersion,
+            },
+          ]);
+        }
         const viewModel = draft?.changes.length
           ? applyChanges(base, draft.changes).model
           : base;
@@ -333,6 +333,7 @@ export class Editor {
         this.draftId = draft?.draftId ?? crypto.randomUUID();
         this.draftEditorId = draft?.editorId ?? this.editorId;
         this.draftVersion = draft?.draftVersion ?? 0;
+        this.versionConflict = false;
         this.pendingSave = null;
         this.storage.setItem("riloom.project", projectId);
         this.storage.setItem("riloom.draft." + projectId, this.draftId);
@@ -463,73 +464,13 @@ export class Editor {
     base: ProjectModel,
     format: ProjectModel["formatVersion"],
   ): Change[] {
-    const result: Change[] = attachmentChanges(base, this.state.parameters),
-      current = new Map(
-        this.state.parameters.map((parameter) => [parameter.id, parameter]),
-      );
-    const positions = new Map(
-      base.parameters.map((parameter, index) => [parameter.id, index]),
-    );
-    const retained = new Set<string>();
-    let lastPosition = -1;
-    for (const parameter of this.state.parameters) {
-      const index = positions.get(parameter.id);
-      if (index !== undefined && index > lastPosition) {
-        retained.add(parameter.id);
-        lastPosition = index;
-      }
-    }
-    for (const before of base.parameters) {
-      const after = current.get(before.id);
-      if (!after || !retained.has(before.id))
-        result.push({ type: "removeParameter", before });
-      else if (
-        parameterFields.some((key) => !Object.is(before[key], after[key]))
-      )
-        result.push({ type: "updateParameter", before, after });
-    }
-    let length = retained.size;
-    for (const [index, after] of this.state.parameters.entries()) {
-      if (retained.has(after.id)) continue;
-      result.push({
-        type: "addParameter",
-        after,
-        ...(index < length ? { index } : {}),
-      });
-      length++;
-    }
-    const beforeAssets = base.assets ?? [],
-      beforeDrawings = base.drawItems ?? [];
-    const oldGroups = new Map(base.groups?.map((group) => [group.id, group]));
-    for (const after of this.state.groups) {
-      const before = oldGroups.get(after.id);
-      oldGroups.delete(after.id);
-      if (!before) result.push({ type: "addGroup", after });
-      else if (canonicalJson(before) !== canonicalJson(after))
-        result.push({ type: "updateGroup", before, after });
-    }
-    for (const asset of this.state.assets)
-      if (!beforeAssets.some((item) => item.id === asset.id))
-        result.push({ type: "addAsset", after: asset });
-    for (const before of beforeDrawings) {
-      const after = this.state.drawItems.find((item) => item.id === before.id);
-      if (!after) result.push({ type: "removeDrawItem", before });
-      else if (JSON.stringify(before) !== JSON.stringify(after))
-        result.push({ type: "updateDrawItem", before, after });
-    }
-    for (const after of this.state.drawItems)
-      if (!beforeDrawings.some((item) => item.id === after.id))
-        result.push({ type: "addDrawItem", after });
-    for (const before of beforeAssets)
-      if (!this.state.assets.some((asset) => asset.id === before.id))
-        result.push({ type: "removeAsset", before });
-    for (const before of oldGroups.values())
-      result.push({ type: "removeGroup", before });
-    const before = base.formatVersion,
-      after = format;
-    if (before < after) result.unshift({ type: "setFormat", before, after });
-    if (before > after) result.push({ type: "setFormat", before, after });
-    return result;
+    return objectChanges(base, {
+      parameters: this.state.parameters,
+      assets: this.state.assets,
+      groups: this.state.groups,
+      drawItems: this.state.drawItems,
+      formatVersion: format,
+    });
   }
 
   private geometry: GeometryStep | null = null;
@@ -543,31 +484,7 @@ export class Editor {
   }
   private resumeGeometry(model: ProjectModel, changes: Change[]) {
     this.geometry = changes.some(isGeometry) ? { model, changes } : null;
-    this.earlier = [];
-    // Parameter deletion may project stored poses before the first actual
-    // gesture. Replaying field changes already restores that projection.
-    const cleanup =
-      this.base && changes.some((c) => c.type === "removeParameter")
-        ? attachmentChanges(this.base, model.parameters)
-        : [];
-    let previousEnd = -1,
-      projected = 0;
-    for (const [i, c] of changes.entries()) {
-      if (!isGeometry(c)) continue;
-      if (
-        previousEnd < 0 &&
-        !c.gestureStart &&
-        projected < cleanup.length &&
-        canonicalJson(c) === canonicalJson(cleanup[projected])
-      ) {
-        projected++;
-        continue;
-      }
-      if (previousEnd < 0) this.earlier.push(null);
-      else if (c.gestureStart)
-        this.earlier.push(changes.slice(0, previousEnd + 1));
-      previousEnd = i;
-    }
+    this.earlier = geometryHistory(this.base, model, changes);
     this.later = [];
     return { meshes: model.meshes ?? [], controllers: model.controllers ?? [] };
   }
@@ -876,6 +793,81 @@ export class Editor {
       this.publish({ loading: false });
     }
   }
+  get activeDraftId() {
+    return this.draftVersion ? this.draftId : null;
+  }
+  async candidateCount(projectId: string) {
+    const { result } = await this.call(
+      "riloom.project.listCandidates",
+      { activeOnly: true, limit: 1 },
+      projectId,
+    );
+    return result.total as number;
+  }
+  candidateSession() {
+    if (!this.state.project) throw new RiloomError("NOT_FOUND", "请打开工程");
+    return new CandidateSession(
+      this,
+      this.execute,
+      this.editorId,
+      this.state.project,
+    );
+  }
+  async acceptCandidate(
+    project: ProjectState,
+    source: CandidateSummary,
+    applied?: Draft,
+  ) {
+    const view = this.viewGeneration;
+    const current = this.state.project;
+    if (
+      !current ||
+      current.model.projectId !== project.model.projectId ||
+      current.storageGeneration !== project.storageGeneration
+    )
+      return;
+    try {
+      const drafts = await this.editingDrafts(project.model.projectId);
+      if (view !== this.viewGeneration) return;
+      const state = this.state;
+      const latest =
+        state.project!.revision > project.revision ? state.project! : project;
+      const ownsSource =
+        this.draftId === source.draftId &&
+        this.draftVersion === source.draftVersion;
+      // Only applying this precise draft legitimately terminates our version.
+      // Applying a prepared copy does not tell us if the original still exists.
+      const consumed =
+        applied?.draftId === this.draftId &&
+        applied.draftStatus === "applied" &&
+        applied.draftVersion === this.draftVersion + 1;
+      if (!consumed) this.checkActiveDraft(drafts);
+      if (
+        !state.saving &&
+        state.generation === state.savedGeneration &&
+        (ownsSource || consumed || !this.changes().length)
+      ) {
+        this.acceptProject(latest);
+      } else if (latest.revision !== this.baseRevision) {
+        this.publish({
+          project: latest,
+          error: applied
+            ? "候选已应用。本地草稿已保留，请比较后继续编辑。"
+            : "当前工程已更新。本地草稿已保留，请比较后继续编辑。",
+        });
+      }
+      this.publish({
+        recoverableDrafts: drafts.filter(
+          (item) => item.draftId !== this.draftId && item.changes > 0,
+        ),
+      });
+    } catch (error) {
+      if (view !== this.viewGeneration) return;
+      if (project.revision > this.state.project!.revision)
+        this.publish({ project });
+      this.showError(error);
+    }
+  }
   openingSession() {
     if (!this.state.project) throw new RiloomError("NOT_FOUND", "请打开工程");
     return new OpeningSession(
@@ -952,6 +944,42 @@ export class Editor {
     }
     return output;
   }
+  private versionConflict = false;
+  checkActiveDraft(
+    sources: Pick<
+      CandidateSummary,
+      "draftId" | "currentDraftVersion" | "draftStatus"
+    >[],
+  ) {
+    if (!this.draftVersion || !this.changes().length) return;
+    if (
+      sources.some(
+        (item) =>
+          item.draftId === this.draftId &&
+          item.draftStatus === "editing" &&
+          item.currentDraftVersion === this.draftVersion,
+      )
+    )
+      return;
+    this.versionConflict = true;
+    const message =
+      "其他会话已更新或终结同一草稿，请另存本地编辑以保留两份内容。";
+    this.publish({ error: message });
+    throw new RiloomError("REVISION_CONFLICT", message);
+  }
+  get canSaveCopy() {
+    return this.versionConflict && this.draftVersion > 0 && !this.pendingSave;
+  }
+  async saveCopy() {
+    if (!this.canSaveCopy || !this.canEdit() || this.state.saving) return;
+    this.draftId = crypto.randomUUID();
+    this.draftVersion = 0;
+    this.draftEditorId = this.editorId;
+    this.versionConflict = false;
+    this.publish({ savedGeneration: 0 });
+    // Switch the recovery pointer only after the fork has a durable receipt.
+    await this.save();
+  }
   async save(): Promise<void> {
     if (this.pendingImport) return;
     clearTimeout(this.timer);
@@ -994,10 +1022,13 @@ export class Editor {
               draft.draftId,
             );
           this.draftVersion = draft.draftVersion;
+          this.versionConflict = false;
           this.pendingSave = null;
           this.publish({ savedGeneration: draft.editGeneration, error: null });
         }
       } catch (error) {
+        this.versionConflict =
+          error instanceof RiloomError && error.code === "REVISION_CONFLICT";
         if (error instanceof RiloomError && error.code !== "EFFECT_UNRESOLVED")
           this.pendingSave = null;
         this.showError(error);
@@ -1090,6 +1121,7 @@ export class Editor {
     this.baseRevision = project.revision;
     this.baseHash = project.stateHash;
     this.draftId = crypto.randomUUID();
+    this.versionConflict = false;
     this.draftEditorId = this.editorId;
     this.draftVersion = 0;
     this.pendingSave = null;
@@ -1189,183 +1221,22 @@ export class Editor {
           projectId: this.state.project.model.projectId,
         })
       ).result.project as ProjectState;
-      if (changes.some(isGeometry)) {
-        const step = rebaseGeometry(this.base, project.model, changes);
-        const { model } = step;
-        this.acceptProject(project, false);
-        this.publish({
-          ...this.resumeGeometry(model, step.changes),
-          formatVersion: model.formatVersion,
-          parameters: model.parameters,
-          assets: model.assets ?? [],
-          groups: model.groups ?? [],
-          drawItems: model.drawItems ?? [],
-          generation: 1,
-        });
-        await this.save();
+      const step = compareChanges(this.base, project.model, changes).resolve();
+      if (!step.changes.length) {
+        this.acceptProject(project);
         return;
       }
-      const parameters = structuredClone(project.model.parameters);
-      for (const change of changes) {
-        if (change.type === "addParameter") {
-          const index = change.index ?? parameters.length;
-          if (
-            parameters.some((p) => p.id === change.after.id) ||
-            index > parameters.length
-          )
-            throw new RiloomError(
-              "REVISION_CONFLICT",
-              "新增参数与当前工程冲突",
-            );
-          parameters.splice(index, 0, change.after);
-        } else if (change.type === "removeParameter") {
-          const index = parameters.findIndex((p) => p.id === change.before.id);
-          if (index >= 0) parameters.splice(index, 1);
-        } else if (change.type === "updateParameter") {
-          const current = parameters.find((p) => p.id === change.before.id);
-          if (!current)
-            throw new RiloomError(
-              "REVISION_CONFLICT",
-              "本次编辑的参数已经删除",
-            );
-          for (const key of parameterFields) {
-            if (change.before[key] !== change.after[key])
-              Object.assign(current, { [key]: change.after[key] });
-          }
-        }
-      }
-      const latest = { ...project.model, parameters };
-      const pending: Change[] = [];
-      let targetFormat = latest.formatVersion;
-      for (const change of changes) {
-        if (
-          isGeometry(change) ||
-          change.type === "addParameter" ||
-          change.type === "removeParameter" ||
-          change.type === "updateParameter"
-        )
-          continue;
-        if (change.type === "setFormat") {
-          if (change.after < change.before) {
-            if (latest.formatVersion !== change.after) pending.push(change);
-          } else if (targetFormat < change.after) targetFormat = change.after;
-          continue;
-        }
-        if (
-          change.type === "removeGroup" ||
-          change.type === "removeAsset" ||
-          change.type === "removeDrawItem"
-        ) {
-          const items =
-            change.type === "removeGroup"
-              ? latest.groups
-              : change.type === "removeAsset"
-                ? latest.assets
-                : latest.drawItems;
-          if (items?.some((item) => item.id === change.before.id))
-            pending.push(change);
-          continue;
-        }
-        if (
-          change.type === "addGroup" ||
-          change.type === "addAsset" ||
-          change.type === "addDrawItem"
-        ) {
-          const items =
-            change.type === "addGroup"
-              ? latest.groups
-              : change.type === "addAsset"
-                ? latest.assets
-                : latest.drawItems;
-          const current = items?.find((item) => item.id === change.after.id);
-          if (!current) pending.push(change);
-          else if (canonicalJson(current) !== canonicalJson(change.after))
-            throw new RiloomError(
-              "REVISION_CONFLICT",
-              "导入对象与当前工程冲突",
-              {
-                id: current.id,
-                name: change.after.name,
-              },
-            );
-          continue;
-        }
-        if (change.type === "updateGroup") {
-          const current = latest.groups?.find(
-            (group) => group.id === change.before.id,
-          );
-          if (!current)
-            throw new RiloomError(
-              "REVISION_CONFLICT",
-              "本次编辑的分组已经删除",
-            );
-          const after = rebaseGroup(current, change.before, change.after);
-          if (canonicalJson(current) !== canonicalJson(after))
-            pending.push({ ...change, before: current, after });
-          continue;
-        }
-        const current = latest.drawItems?.find(
-          (item) => item.id === change.before.id,
-        );
-        if (!current)
-          throw new RiloomError("REVISION_CONFLICT", "本次编辑的绘画已经删除");
-        const after = { ...current };
-        for (const key of [
-          "name",
-          "assetId",
-          "x",
-          "y",
-          "visible",
-          "opacity",
-          "drawOrder",
-          "orderToken",
-        ] as const)
-          if (change.before[key] !== change.after[key])
-            Object.assign(after, { [key]: change.after[key] });
-        const beforeMask = canonicalJson(change.before.mask ?? null);
-        const afterMask = canonicalJson(change.after.mask ?? null);
-        if (beforeMask !== afterMask) {
-          const currentMask = canonicalJson(current.mask ?? null);
-          if (currentMask !== beforeMask && currentMask !== afterMask)
-            throw new RiloomError(
-              "REVISION_CONFLICT",
-              "绘画遮罩已被其他入口修改",
-            );
-          if (change.after.mask) after.mask = change.after.mask;
-          else delete after.mask;
-        }
-        if (change.before.parentId !== change.after.parentId) {
-          if (change.after.parentId === undefined) delete after.parentId;
-          else after.parentId = change.after.parentId;
-        }
-        if (canonicalJson(current) !== canonicalJson(after))
-          pending.push({ ...change, before: current, after });
-      }
-      // A saved draft may refer to groups or assets that it adds later in the same batch.
-      for (const change of pending) {
-        const needed = requiredFormat(change);
-        if (targetFormat < needed) targetFormat = needed;
-      }
-      if (targetFormat > latest.formatVersion)
-        pending.unshift({
-          type: "setFormat",
-          before: latest.formatVersion,
-          after: targetFormat,
-        });
-      const rebased = pending.length
-        ? applyChanges(latest, pending).model
-        : latest;
-      validateGeometry(rebased);
-      // Until the replacement has a successful receipt, reopening must still
-      // recover the previous saved draft, including after an interrupted save.
+      const { model } = step;
+      // Keep the old recovery pointer until the replacement is persisted.
       this.acceptProject(project, false);
       this.publish({
-        formatVersion: rebased.formatVersion,
-        parameters: rebased.parameters,
-        assets: rebased.assets ?? [],
-        groups: rebased.groups ?? [],
-        drawItems: rebased.drawItems ?? [],
-        generation: this.state.generation + 1,
+        ...this.resumeGeometry(model, step.changes),
+        formatVersion: model.formatVersion,
+        parameters: model.parameters,
+        assets: model.assets ?? [],
+        groups: model.groups ?? [],
+        drawItems: model.drawItems ?? [],
+        generation: 1,
       });
       await this.save();
     } catch (error) {

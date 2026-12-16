@@ -1,5 +1,13 @@
 import { geometryDependencies } from "./geometry.js";
 export * from "./geometry.js";
+export * from "./comparison.js";
+export { objectChanges } from "./object-changes.js";
+export {
+  isGeometry,
+  drawingFormat,
+  attachmentChanges,
+  type GeometryStep,
+} from "./geometry-rebase.js";
 import {
   RiloomError,
   maxImagePixels,

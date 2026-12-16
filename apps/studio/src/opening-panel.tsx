@@ -196,10 +196,12 @@ function SampleList({
 }
 
 export default function OpeningPanel({
+  draftId,
   editor,
   state,
   close,
 }: {
+  draftId?: string;
   editor: Editor;
   state: EditorState;
   close: () => void;
@@ -284,7 +286,7 @@ export default function OpeningPanel({
   useEffect(() => {
     const node = dialog.current!;
     node.showModal();
-    void session.load();
+    void session.load(draftId);
     return () => {
       session.dispose();
       node.close();

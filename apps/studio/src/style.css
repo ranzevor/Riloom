@@ -603,3 +603,47 @@ label input {
   border-color: #574e78;
   padding: 6px 10px;
 }
+
+.header-actions > select {
+  min-width: 0;
+  max-width: clamp(128px, 16vw, 240px);
+  background: #202634;
+  border: 1px solid #3a4155;
+  color: #c5cde0;
+  border-radius: 7px;
+  padding: 0 6px;
+  text-overflow: ellipsis;
+}
+.comparison-trigger span {
+  display: inline-block;
+  padding: 1px 6px;
+  margin-left: 6px;
+  color: #201934;
+  background: #c2b5ff;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+@media (max-width: 1100px) {
+  .header-actions > select {
+    max-width: 128px;
+  }
+}
+@media (max-width: 930px) {
+  .header-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .studio {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  header {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 780px) {
+  .studio {
+    grid-template-rows: auto minmax(460px, 1fr) auto;
+  }
+}

@@ -1,3 +1,4 @@
+import { publishCandidate } from "./comparison.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   paintEngine,
@@ -471,17 +472,12 @@ export function publishPaint(
     status: "ready",
   };
   tx.saveDraft(saved);
-  tx.saveCandidate(candidate);
   tx.addEvent("draft.saved", operationId, {
     draftId,
     draftVersion,
     kind: "paint",
   });
-  tx.addEvent("candidate.prepared", operationId, {
-    candidateId,
-    draftId,
-    draftVersion,
-  });
+  publishCandidate(tx, operationId, candidate);
   return {
     draft: saved,
     draftId,

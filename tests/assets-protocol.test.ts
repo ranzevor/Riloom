@@ -12,6 +12,10 @@ import {
 } from "../apps/service/dist/index.js";
 import {
   artworkImportRequest,
+  candidateCompareRequest,
+  candidateReprepareRequest,
+  candidateApplyRequest,
+  type CandidateComparison,
   geometryPrepareRequest,
   openingPrepareRequest,
   openingReviewRequest,
@@ -148,7 +152,7 @@ async function browserCommands(client: RiloomClient) {
 }
 
 function cliEntry(directory: string, projectId: string) {
-  return async (args: string[], code = 0) => {
+  return async (args: string[], code = 0, input?: unknown) => {
     const child = spawn(
       process.execPath,
       [
@@ -160,8 +164,9 @@ function cliEntry(directory: string, projectId: string) {
         path.join(directory, "workspace"),
         "--json",
       ],
-      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+      { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
     );
+    child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
     let stdout = "",
       stderr = "";
     child.stdout.on("data", (chunk) => (stdout += chunk));
@@ -951,3 +956,164 @@ it("prepares one PSD opening through CLI, inspects it through MCP, reviews in St
   expect(model.drawItems).toContainEqual(body);
   expect(model.assets!.filter((a) => a.opening)).toHaveLength(2);
 }, 30000);
+
+it("S2 shares field choices and the same prepared result across CLI, MCP, HTTP and SDK", async () => {
+  const { client, mcp, projectId, state, directory } = await setup();
+  const cli = cliEntry(directory, projectId),
+    http = await browserCommands(client);
+  const scope = {
+    projectId,
+    expectedStorageGeneration: state.storageGeneration,
+  };
+  const local = parameter("angle", "手工角度"),
+    remote = { ...local, name: "外部角度", value: 10 };
+  async function save(editorId: string, after: typeof local) {
+    const draftId = randomUUID();
+    success(
+      await client.execute(
+        request(
+          "riloom.project.saveDraft",
+          {
+            draftId,
+            editorId,
+            baseRevision: state.revision,
+            baseStateHash: state.stateHash,
+            editGeneration: 1,
+            changes: [{ type: "addParameter", after }],
+          },
+          { ...scope, expectedDraftVersion: 0 },
+        ),
+      ),
+    );
+    const candidate = success(
+      await client.execute(
+        request(
+          "riloom.project.prepareDraft",
+          { draftId },
+          { ...scope, expectedDraftVersion: 1 },
+        ),
+      ),
+    ).result.candidate as Candidate;
+    return {
+      draftId,
+      candidateId: candidate.candidateId,
+      expectedDraftVersion: 1,
+    };
+  }
+  const first = await save("manual", local);
+  const current = success(
+    await client.execute(
+      candidateApplyRequest({
+        ...scope,
+        ...first,
+        expectedRevision: state.revision,
+        expectedStateHash: state.stateHash,
+        requestId: randomUUID(),
+      }),
+    ),
+  ).result.project as ProjectState;
+  const target = await save("incoming", remote);
+  const listing = success(
+    await cli(["candidate", "list", "--input", "-"], 0, { activeOnly: true }),
+  );
+  expect(listing.result).toMatchObject({
+    total: 1,
+    items: [{ candidateId: target.candidateId }],
+  });
+  const compare = candidateCompareRequest({
+    ...target,
+    projectId,
+    requestId: randomUUID(),
+  });
+  const detail = success((await (await http(compare)).json()) as Receipt).result
+    .comparison as CandidateComparison;
+  expect(detail.differences).toMatchObject([
+    { status: "conflict", field: "object", current: local, candidate: remote },
+  ]);
+  const viaCli = success(
+    await cli([
+      "candidate",
+      "compare",
+      "--draft",
+      target.draftId,
+      "--candidate",
+      target.candidateId,
+    ]),
+  );
+  expect(viaCli.result.comparison).toEqual(detail);
+  const invalid = {
+    ...target,
+    projectId,
+    requestId: randomUUID(),
+    expectedStorageGeneration: "",
+  };
+  const malformed = candidateCompareRequest(invalid);
+  expect(malformed.expectedStorageGeneration).toBe("");
+  await expect(client.execute(malformed)).rejects.toMatchObject({
+    code: "INVALID_INPUT",
+  });
+  const direct = await http({ ...compare, expectedStorageGeneration: "" });
+  expect(((await direct.json()) as Receipt).error?.code).toBe("INVALID_INPUT");
+  expect(
+    (await cli(["candidate", "compare", "--input", "-"], 2, invalid)).error
+      ?.code,
+  ).toBe("INVALID_INPUT");
+  expect(
+    (
+      await cli(["candidate", "compare", "--input", "-"], 2, {
+        ...target,
+        expectedStateHash: null,
+      })
+    ).error?.code,
+  ).toBe("INVALID_INPUT");
+  const pinned = {
+    ...scope,
+    ...target,
+    expectedRevision: current.revision,
+    expectedStateHash: current.stateHash,
+  };
+  const proposed = {
+    ...pinned,
+    requestId: randomUUID(),
+    editorId: "author",
+    choices: [
+      {
+        kind: "parameter" as const,
+        objectId: local.id,
+        field: "object",
+        choice: "candidate" as const,
+      },
+    ],
+  };
+  const result = success(
+    await cli(["candidate", "reprepare", "--input", "-"], 0, proposed),
+  );
+  const replay = candidateReprepareRequest(proposed);
+  expect(await client.execute(replay)).toEqual(result);
+  const { command, ...args } = replay;
+  expect(
+    (await mcp.callTool({ name: command, arguments: args })).structuredContent,
+  ).toEqual(result);
+  const candidate = result.result.candidate as Candidate;
+  const apply = {
+    ...pinned,
+    draftId: candidate.draftId,
+    candidateId: candidate.candidateId,
+    requestId: randomUUID(),
+  };
+  const applied = success(
+    await cli(["candidate", "apply", "--input", "-"], 0, apply),
+  );
+  expect((applied.result.project as ProjectState).model.parameters).toEqual([
+    remote,
+  ]);
+  expect(await client.execute(candidateApplyRequest(apply))).toEqual(applied);
+  expect(
+    (
+      await cli(["candidate", "reprepare", "--input", "-"], 3, {
+        ...proposed,
+        requestId: randomUUID(),
+      })
+    ).error?.code,
+  ).toBe("REVISION_CONFLICT");
+});

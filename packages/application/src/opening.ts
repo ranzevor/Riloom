@@ -1,3 +1,4 @@
+import { publishCandidate } from "./comparison.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   openingEngine,
@@ -327,9 +328,8 @@ export function publishOpening(
     opening: info,
   };
   tx.saveDraft(draft);
-  tx.saveCandidate(candidate);
   tx.addEvent("draft.saved", operationId, { draftId, draftVersion: 1 });
-  tx.addEvent("candidate.prepared", operationId, { draftId, candidateId });
+  publishCandidate(tx, operationId, candidate);
   return {
     draft,
     candidate,
