@@ -620,9 +620,12 @@ export class RecipeSession {
                   expectedJobVersion: current.jobVersion,
                 },
               ),
-              async ({ job }) => {
-                this.update({ selected: job as RecipeJob, page: "results" });
+              async () => {
+                // A replayed receipt describes the earlier action. The worker
+                // may have resumed or finished in another client since then.
+                this.update({ page: "results" });
                 await this.history();
+                await this.readBatch(shown.jobId);
               },
             );
             return;

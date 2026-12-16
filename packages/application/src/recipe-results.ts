@@ -3,6 +3,7 @@ import {
   RiloomError,
   validateStationOutput,
   type Candidate,
+  type Change,
   type ProjectModel,
   type RecipeOrigin,
   type RecipeJob,
@@ -52,6 +53,33 @@ export function matchesRecipeCandidate(
     canonicalJson(candidate.recipe) === canonicalJson(recipeOrigin(job)) &&
     sameHash(result.changesHash, hashValue(candidate.changes))
   );
+}
+
+// Older batch/1 records predate neutralAxis. Derive it only for a verified
+// recipe's single-axis additions, after checking the stored bytes. Never
+// rewrite a checkpoint or use this inference for hand-authored keyforms.
+export function missingNeutralAxis(change: Change): string | undefined {
+  if (
+    change.type !== "replaceController" ||
+    change.neutralAxis !== undefined ||
+    !change.before ||
+    !change.after ||
+    change.after.keyforms.length !== change.before.keyforms.length + 1
+  )
+    return;
+  const key = change.after.keyforms.at(-1)!;
+  if (
+    (key.target === "angle" || key.target === "nodes") &&
+    key.axes.length === 1
+  )
+    return key.axes[0];
+}
+
+export function recordedRecipeChanges(changes: Change[]): Change[] {
+  return changes.map((change) => {
+    const neutralAxis = missingNeutralAxis(change);
+    return neutralAxis ? { ...change, neutralAxis } : change;
+  });
 }
 
 // Check a worker result against the scheduled objects, not only the general
@@ -195,6 +223,8 @@ export function recipeVerifier(job: RecipeJob, base: ProjectModel) {
           (change.type !== "replaceController" &&
             change.type !== "replaceMesh") ||
           (change.type === "replaceMesh") !== (station === "key.opacity") ||
+          (change.type === "replaceController" &&
+            change.neutralAxis !== axis.id) ||
           change.index !== undefined ||
           change.before?.id !== owner.id ||
           change.after?.id !== owner.id
@@ -235,6 +265,7 @@ export function recipeVerifier(job: RecipeJob, base: ProjectModel) {
           const control = changes[next++];
           if (
             control?.type !== "replaceController" ||
+            control.neutralAxis !== undefined ||
             control.index !== undefined ||
             control.before !== null ||
             !control.after ||

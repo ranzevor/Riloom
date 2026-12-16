@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import {
   dispatchRecipeJob,
   executeRecipeStep,
+  hashValue,
 } from "../packages/application/dist/index.js";
 import {
   RiloomError,
@@ -27,6 +28,7 @@ import { identity } from "../packages/core/dist/index.js";
 import { evaluatePose } from "../packages/evaluation/dist/index.js";
 import {
   artworkImportRequest,
+  geometryPrepareRequest,
   recipeRunRequest,
   recipePreviewRequest,
   recipeSaveRequest,
@@ -1170,3 +1172,272 @@ it("T14 compares a published batch after manual edits and rejects altered result
   );
   expect(f.project(projectId).revision).toBe(state.revision);
 });
+
+it("T14 follows the current batch after a lost pause response and a resume in another client", async () => {
+  const { f, projectId, start, control, read } = setup();
+  const jobId = start();
+  let lost = false;
+  const editor = new Editor(
+    async (cmd) => {
+      const reply = f.execute(cmd);
+      if (cmd.command === "riloom.job.pause" && !lost) {
+        expect(reply.result.job).toMatchObject({ status: "paused" });
+        lost = true;
+        throw new RiloomError("EFFECT_UNRESOLVED", "回执中断");
+      }
+      return reply;
+    },
+    f.store.workspaceId,
+    {
+      getItem: () => null,
+      setItem: () => undefined,
+      removeItem: () => undefined,
+    },
+  );
+  try {
+    await editor.open(projectId);
+    const session = editor.recipeSession();
+    await session.select(jobId);
+    await session.control("pause");
+    expect(session.getSnapshot().retry).toBe(true);
+    success(control("resume", read(jobId)));
+    await dispatchRecipeJob(f.store, projectId, jobId, compute);
+    const completed = read(jobId);
+    expect(completed.status).toBe("succeeded");
+    await session.retry();
+    const view = session.getSnapshot();
+    expect(view.retry).toBe(false);
+    expect(view.error).toBe("");
+    expect(view.selected).toEqual(completed);
+    expect(view.batches[0]?.jobVersion).toBe(completed.jobVersion);
+    expect(view.comparison?.source.recipe?.jobId).toBe(jobId);
+    expect(read(jobId)).toEqual(completed);
+    session.dispose();
+  } finally {
+    editor.dispose();
+  }
+});
+
+it.each(["key.swing", "key.bend", "key.opacity"] as const)(
+  "T14 rechecks the driver's default only for a selected neutral gesture (%s)",
+  async (station) => {
+    const { f, state, projectId, recipe, step, command, scope, read, save } =
+      setup();
+    const axis = {
+      id: "wind",
+      name: "风",
+      unit: "",
+      min: -1,
+      max: 1,
+      value: 0,
+      default: 0,
+    };
+    f.apply(projectId, [{ type: "addParameter", after: axis }]);
+    const base = f.project(projectId);
+    const mesh = recipe.steps[0]!;
+    recipe.steps =
+      station === "key.swing"
+        ? [
+            mesh,
+            { ...step("turn"), station: "control.rotate" },
+            { ...step("swing"), station, degrees: 12 },
+          ]
+        : station === "key.bend"
+          ? [
+              mesh,
+              { ...step("cage"), station: "control.warp", columns: 2, rows: 2 },
+              { ...step("bend"), station, offset: [8, 0] },
+            ]
+          : [mesh, { ...step("opacity"), station, low: 0.1, high: 1 }];
+    success(f.execute(save()));
+    async function batch(project: ProjectState) {
+      const args = command(project);
+      const jobId = f.execute(
+        recipeRunRequest({
+          ...args,
+          bindings: args.bindings.map((link) => ({
+            ...link,
+            parameterId: axis.id,
+          })),
+        }),
+      ).result.jobId as string;
+      await dispatchRecipeJob(f.store, projectId, jobId, compute);
+      const result = read(jobId).result;
+      if (!result || !("candidateId" in result))
+        throw new Error("expected a published batch");
+      return { draftId: result.draftId, candidateId: result.candidateId };
+    }
+    const source = await batch(base);
+    const changed = { ...axis, default: 0.5 };
+    f.apply(projectId, [
+      { type: "updateParameter", before: axis, after: changed },
+    ]);
+    const current = f.project(projectId);
+    const compare = (args: { draftId: string; candidateId?: string }) =>
+      success(
+        f.execute(
+          request("riloom.project.compareCandidate", args, {
+            ...scope(current),
+            expectedDraftVersion: 1,
+          }),
+        ),
+      ).result.comparison;
+    const prepared = f.execute(
+      candidateReprepareRequest({
+        ...source,
+        ...scope(current),
+        requestId: randomUUID(),
+        expectedDraftVersion: 1,
+        choices: [],
+        editorId: "recheck",
+      }),
+    );
+    if (station === "key.opacity") {
+      expect(success(prepared).result.candidate).toBeDefined();
+      return;
+    }
+    const conflict = {
+      code: "REVISION_CONFLICT",
+      details: { objectId: axis.id, field: "default" },
+    };
+    expect(compare(source)).toMatchObject({ preview: null, issue: conflict });
+    expect(compare({ draftId: source.draftId })).toMatchObject({
+      preview: null,
+      issue: conflict,
+    });
+    expect(prepared.error).toMatchObject(conflict);
+    expect(f.project(projectId).revision).toBe(state.revision + 2);
+
+    // Recreate the earlier batch/1 encoding, including its original seal.
+    const project = f.store.openProject(projectId);
+    const jobId = project.write((tx) => {
+      const c = tx.candidate(source.candidateId)!;
+      const record = tx.recipeForCandidate(source.candidateId)!;
+      const result = record.job.result!;
+      if (!("candidateId" in result)) throw new Error("no candidate");
+      for (const change of c.changes)
+        if (change.type === "replaceController") delete change.neutralAxis;
+      tx.saveCandidate(c);
+      tx.saveDraft({ ...tx.draft(c.draftId)!, changes: c.changes });
+      result.changesHash = hashValue(c.changes);
+      record.checkpointHash = hashValue({
+        job: record.job,
+        changes: record.changes,
+      });
+      tx.saveRecipeRecord(record);
+      return record.job.jobId;
+    });
+    const prior = read(jobId);
+    const original = project.read((tx) => tx.draft(source.draftId)!);
+    const another = f.prepare(projectId, original);
+    const restored = success(
+      f.execute(
+        request(
+          "riloom.project.getDraft",
+          { draftId: source.draftId },
+          { projectId },
+        ),
+      ),
+    ).result.draft as Draft;
+    expect(restored.changes).toContainEqual(
+      expect.objectContaining({ neutralAxis: axis.id }),
+    );
+    for (const entry of [
+      source,
+      { draftId: source.draftId },
+      { draftId: source.draftId, candidateId: another.candidateId },
+    ]) {
+      expect(compare(entry)).toMatchObject({
+        preview: null,
+        issue: conflict,
+      });
+      expect(
+        f.execute(
+          candidateReprepareRequest({
+            ...entry,
+            ...scope(current),
+            requestId: randomUUID(),
+            expectedDraftVersion: 1,
+            choices: [],
+            editorId: "legacy",
+          }),
+        ).error,
+      ).toMatchObject(conflict);
+    }
+    expect(project.read((tx) => tx.draft(source.draftId))).toEqual(original);
+    success(
+      f.execute(
+        recipePreviewRequest({
+          projectId,
+          jobId,
+          requestId: randomUUID(),
+          stepId: station === "key.swing" ? "swing" : "bend",
+        }),
+      ),
+    );
+    const edit = {
+      projectId,
+      requestId: randomUUID(),
+      draftId: original.draftId,
+      editorId: original.editorId,
+      baseRevision: original.baseRevision,
+      baseStateHash: original.baseStateHash,
+      expectedStorageGeneration: current.storageGeneration,
+      expectedDraftVersion: 1,
+    };
+    const meshId = original.changes.find((c) => c.type === "replaceMesh")!
+      .after!.id;
+    const appended = success(
+      f.execute(
+        station === "key.swing"
+          ? geometryPrepareRequest({
+              ...edit,
+              edits: [{ op: "pin", meshId, vertices: [0], fixed: true }],
+            })
+          : artworkImportRequest({
+              ...edit,
+              name: "追加绘画",
+              format: "psd",
+              source: paper,
+            }),
+      ),
+    ).result;
+    const next = appended.draft as Draft;
+    expect(next.draftVersion).toBe(2);
+    expect(
+      next.changes.filter(
+        (c) => c.type === "replaceController" && c.neutralAxis === axis.id,
+      ),
+    ).toHaveLength(2);
+    expect(
+      f.execute(
+        candidateReprepareRequest({
+          ...scope(current),
+          requestId: randomUUID(),
+          draftId: next.draftId,
+          candidateId: (appended.candidate as Candidate).candidateId,
+          expectedDraftVersion: 2,
+          choices: [],
+          editorId: "appended",
+        }),
+      ).error,
+    ).toMatchObject(conflict);
+    expect(read(jobId)).toEqual(prior);
+
+    const fresh = await batch(current);
+    const applied = success(
+      f.execute(
+        request("riloom.project.apply", fresh, {
+          ...scope(current),
+          expectedDraftVersion: 1,
+        }),
+      ),
+    ).result.project as ProjectState;
+    for (const ctrl of evaluatePose(applied.model, {
+      [axis.id]: changed.default,
+    }).controllers) {
+      if (ctrl.mode === "rotate") expect(ctrl.angle).toBe(0);
+      else expect(ctrl.nodes[0]).toEqual([0, 0]);
+    }
+  },
+);

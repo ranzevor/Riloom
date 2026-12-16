@@ -128,6 +128,8 @@ export type GeometryChange = { gestureStart?: true } & (
     }
   | {
       type: "replaceController";
+      /** The generated rotation or bend used this parameter's default as its neutral key. */
+      neutralAxis?: string;
       before: Controller | null;
       after: Controller | null;
       index?: number;
@@ -385,8 +387,9 @@ const replacement = (type: string, shape: unknown) =>
       after: nullable(shape),
       index,
       gestureStart: { const: true },
+      ...(type === "replaceController" ? { neutralAxis: id } : {}),
     },
-    ["index", "gestureStart"],
+    ["index", "gestureStart", "neutralAxis"],
   );
 export const geometryChanges = [
   replacement("replaceMesh", meshSchema),

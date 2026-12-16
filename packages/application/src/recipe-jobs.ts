@@ -29,6 +29,7 @@ import type {
 import { hashValue, sameHash } from "./preconditions.js";
 import {
   matchesRecipeCandidate,
+  recordedRecipeChanges,
   recipeOrigin,
   recipeVerifier,
   verifyRecipeMeasurements,
@@ -359,6 +360,7 @@ export function checkRecipeRecord(
     job.steps.reduce((count, step) => count + step.changeCount, 0)
   )
     invalid();
+  changes = recordedRecipeChanges(changes);
   const verify = recipeVerifier(job, base);
   let consumed = 0,
     previewCount = changes.length;
@@ -556,7 +558,7 @@ export async function dispatchRecipeJob(
             steps: [...saved.steps, output.progress],
           };
           if (updated.steps.length === ids.length) {
-            publish(tx, updated, lease.base, changes);
+            publish(tx, updated, lease.base, recordedRecipeChanges(changes));
             updated.status = "succeeded";
             remaining(updated);
             persist(tx, updated, []);

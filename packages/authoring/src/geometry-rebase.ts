@@ -183,6 +183,27 @@ function checkDependencies(
     asset.bitDepth,
     workingPixels(asset),
   ]);
+  // Only generated swing and bend gestures take the neutral position from
+  // the driver default. Check the selected gesture at its original prefix.
+  if (step.type === "replaceController" && step.neutralAxis) {
+    const id = step.neutralAxis;
+    const source = base.parameters.find((p) => p.id === id);
+    const driver = current.parameters.find((p) => p.id === id);
+    if (source && driver && source.default !== driver.default)
+      throw new RiloomError(
+        "REVISION_CONFLICT",
+        "驱动参数“" +
+          driver.name +
+          "”的默认值已变化，请核对中性位置后重新运行配方。",
+        {
+          objectId: id,
+          field: "default",
+          controllerId: target,
+          baseDefault: source.default,
+          currentDefault: driver.default,
+        },
+      );
+  }
   compare(
     base.parameters,
     current.parameters,

@@ -34,6 +34,7 @@ export interface RecipeRecord {
 }
 export interface ProjectTransaction {
   state(): ProjectState;
+  storageGeneration(): string;
   putBlob(data: Uint8Array): BlobRef;
   readBlob(reference: BlobRef): Uint8Array;
   blobs(): BlobRef[];
@@ -61,6 +62,7 @@ export interface ProjectTransaction {
   ): Uint8Array | null;
   recipeRecord(id: string): RecipeRecord | null;
   recipeForCandidate(candidateId: string): RecipeRecord | null;
+  recipeForDraft(draftId: string): RecipeRecord | null;
   recipeSummaries(): RecipeRunSummary[];
   recipeCount(): number;
   activeRecipes(): Pick<RecipeJob, "jobId" | "status">[];

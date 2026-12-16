@@ -1,5 +1,6 @@
 import {
   compareCandidate,
+  editingDraft,
   reprepareCandidate,
   publishCandidate,
   verifyRecipeCandidate,
@@ -122,6 +123,14 @@ interface ImportResult extends ImportBase {
   source: Buffer;
   result: PreparedArtwork;
 }
+
+type Publication =
+  | ImportResult
+  | VerifiedDraft
+  | PaintPublication
+  | OpeningPublication
+  | RiloomError;
+type CheckDelivery = (receipt: Receipt) => void;
 
 function rejectReuse(receipt: Receipt, inputHash: StateHash): Receipt {
   if (!sameHash(receipt.inputHash, inputHash))
@@ -256,8 +265,9 @@ export class Application {
     value: unknown,
     run: (input: ArtworkJob) => Promise<ArtworkResult>,
     reauthorize: () => void,
+    checkDelivery?: CheckDelivery,
   ): Promise<Receipt> {
-    const plan = this.plan(value);
+    const plan = this.plan(value, checkDelivery);
     if (!("jobs" in plan)) return plan;
     // Share only the pure computation. Each caller needs its own live grant
     // and rechecks the transaction ledger before publishing or replaying.
@@ -285,7 +295,10 @@ export class Application {
         this.activeArtwork.delete(plan.key);
     }
   }
-  private plan(value: unknown): Receipt | ArtworkPlan {
+  private plan(
+    value: unknown,
+    checkDelivery?: CheckDelivery,
+  ): Receipt | ArtworkPlan {
     const input = validateRequest(value);
     const request =
       input.command === "riloom.project.saveDraft" ||
@@ -546,7 +559,7 @@ export class Application {
             if (!draft) throw new RiloomError("NOT_FOUND", "草稿不存在");
             const base = tx.modelAt(draft.baseRevision);
             result = {
-              draft,
+              draft: editingDraft(tx, draft),
               base,
               ...paintInfo(tx, draft, base),
               ...openingInfo(tx, draft, base),
@@ -571,6 +584,8 @@ export class Application {
         return this.receipt(request, inputHash, result, tx.state().eventCursor);
       });
     }
+    const write = (prepared?: Publication) =>
+      this.writeProject(request, inputHash, prepared, checkDelivery);
     const key = JSON.stringify([request.projectId, request.requestId]);
     const active = this.activeArtwork.get(key);
     if (active && !sameHash(active.inputHash, inputHash))
@@ -605,16 +620,15 @@ export class Application {
             }),
         ],
         finish: (result) => {
-          if (result instanceof RiloomError)
-            return this.writeProject(request, inputHash, result);
+          if (result instanceof RiloomError) return write(result);
           if (!("kind" in result))
             throw new RiloomError("INTERNAL_ERROR", "缺少制作结果");
           if (result.kind === "opening-result")
-            return this.writeProject(request, inputHash, {
+            return write({
               storageGeneration: initial,
               opening: result,
             });
-          return this.writeProject(request, inputHash, {
+          return write({
             storageGeneration: initial,
             paint: result,
           });
@@ -653,12 +667,10 @@ export class Application {
         }
         return pinned;
       });
-      if (initial instanceof RiloomError)
-        return this.writeProject(request, inputHash, initial);
+      if (initial instanceof RiloomError) return write(initial);
       if ("requestId" in initial) return rejectReuse(initial, inputHash);
       if ("batches" in initial) {
-        if (!initial.batches.length)
-          return this.writeProject(request, inputHash);
+        if (!initial.batches.length) return write();
         const { storageGeneration, batches } = initial;
         const batchHash = hashValue(batches);
         return {
@@ -678,11 +690,10 @@ export class Application {
               }),
           ),
           finish: (result) => {
-            if (result instanceof RiloomError)
-              return this.writeProject(request, inputHash, result);
+            if (result instanceof RiloomError) return write(result);
             if (!("legacyKeys" in result))
               throw new RiloomError("INTERNAL_ERROR", "缺少素材校验结果");
-            return this.writeProject(request, inputHash, {
+            return write({
               storageGeneration,
               batchHash,
               legacyKeys: result.legacyKeys,
@@ -697,9 +708,7 @@ export class Application {
       const finish = (result: ArtworkResult | RiloomError) => {
         if ("legacyKeys" in result || "kind" in result)
           throw new RiloomError("INTERNAL_ERROR", "缺少素材导入结果");
-        return this.writeProject(
-          request,
-          inputHash,
+        return write(
           result instanceof RiloomError
             ? result
             : { ...initial, source, result },
@@ -727,17 +736,13 @@ export class Application {
         finish,
       };
     }
-    return this.writeProject(request, inputHash);
+    return write();
   }
   private writeProject(
     request: CommandRequest,
     inputHash: StateHash,
-    artwork?:
-      | ImportResult
-      | VerifiedDraft
-      | PaintPublication
-      | OpeningPublication
-      | RiloomError,
+    artwork?: Publication,
+    checkDelivery?: CheckDelivery,
   ): Receipt {
     const spec = commands[request.command as keyof typeof commands];
     const store = this.workspace.openProject(request.projectId!);
@@ -794,6 +799,9 @@ export class Application {
                 output.artifactRefs.push(result[field] as BlobRef);
             }
           }
+          // If the caller requires an inline receipt, fail inside the
+          // savepoint while both the model and its events can still roll back.
+          checkDelivery?.(output);
           return output;
         });
       } catch (error) {
@@ -987,13 +995,14 @@ export class Application {
         ? applyChanges(base, fields.changes)
         : { model: base, inverse: [] };
       verifyGeometryChanges(base, fields.changes, calculated.model);
-      const draft: Draft = {
+      // Direct saves, geometry edits and artwork imports share this boundary.
+      const draft = editingDraft(tx, {
         projectId: request.projectId!,
         ...fields,
         draftVersion: (old?.draftVersion ?? 0) + 1,
         draftStatus: "editing",
         inverseChanges: calculated.inverse,
-      };
+      });
       tx.saveDraft(draft);
       tx.addEvent("draft.saved", operationId, {
         draftId: draft.draftId,
@@ -1016,10 +1025,9 @@ export class Application {
       return { draft };
     }
     if (request.command === "riloom.project.prepareDraft") {
-      const draft = requireDraft(
+      const draft = editingDraft(
         tx,
-        args.draftId as string,
-        request.expectedDraftVersion,
+        requireDraft(tx, args.draftId as string, request.expectedDraftVersion),
       );
       if (draft.kind === "opening")
         return { candidate: openingCandidate(tx, draft) };

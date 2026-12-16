@@ -15,7 +15,11 @@ import { compareChanges } from "@riloom/authoring";
 import { canonicalJson, changeBlobs } from "@riloom/core";
 import type { ProjectTransaction } from "./ports.js";
 import { hashValue, sameHash } from "./preconditions.js";
-import { matchesRecipeCandidate } from "./recipe-results.js";
+import {
+  matchesRecipeCandidate,
+  missingNeutralAxis,
+  recordedRecipeChanges,
+} from "./recipe-results.js";
 
 export function publishCandidate(
   tx: ProjectTransaction,
@@ -52,6 +56,51 @@ export function verifyRecipeCandidate(
     throw new RiloomError("DATA_CORRUPT", "配方候选与批次或草稿记录不一致");
 }
 
+// A batch can be opened as an ordinary draft, or prepared again with a
+// different candidate id. Project only the verified recipe gestures that
+// survived unchanged, including when a later edit appended more operations.
+export function editingDraft(tx: ProjectTransaction, draft: Draft): Draft {
+  if (draft.kind || !draft.changes.some(missingNeutralAxis)) return draft;
+  const job = tx.recipeForDraft(draft.draftId)?.job;
+  const result = job?.result;
+  if (
+    !job ||
+    !result ||
+    !("draftId" in result) ||
+    result.draftVersion > draft.draftVersion
+  )
+    return draft;
+  const original = tx.candidate(result.candidateId);
+  if (
+    !original ||
+    !matchesRecipeCandidate(job, original) ||
+    result.draftId !== draft.draftId ||
+    (result.draftVersion === draft.draftVersion &&
+      !sameHash(result.changesHash, hashValue(draft.changes)))
+  )
+    throw new RiloomError("DATA_CORRUPT", "配方草稿与已发布的批次不一致");
+  const published = recordedRecipeChanges(original.changes);
+  if (result.draftVersion === draft.draftVersion)
+    return { ...draft, changes: published };
+
+  let restored = false;
+  const changes = draft.changes.map((change, index) => {
+    const neutralAxis = missingNeutralAxis(change);
+    const saved = published[index];
+    if (
+      !neutralAxis ||
+      saved?.type !== "replaceController" ||
+      saved.neutralAxis !== neutralAxis
+    )
+      return change;
+    const projected = { ...change, neutralAxis };
+    if (canonicalJson(projected) !== canonicalJson(saved)) return change;
+    restored = true;
+    return projected;
+  });
+  return restored ? { ...draft, changes } : draft;
+}
+
 function readSource(tx: ProjectTransaction, request: CommandRequest) {
   const { draftId, candidateId } = request.arguments;
   const draft = tx.draft(draftId as string);
@@ -59,7 +108,6 @@ function readSource(tx: ProjectTransaction, request: CommandRequest) {
   const saved = candidateId ? tx.candidate(candidateId as string) : null;
   if (candidateId && (!saved || saved.draftId !== draft.draftId))
     throw new RiloomError("NOT_FOUND", "此草稿没有指定的候选");
-  const changes = saved?.changes ?? draft.changes;
   const version = saved?.draftVersion ?? draft.draftVersion;
   if (
     request.expectedDraftVersion !== undefined &&
@@ -71,6 +119,18 @@ function readSource(tx: ProjectTransaction, request: CommandRequest) {
       { draftVersion: draft.draftVersion },
     );
   if (saved) verifyRecipeCandidate(tx, saved, draft);
+  const projected =
+    !saved?.recipe && version === draft.draftVersion
+      ? editingDraft(tx, draft)
+      : draft;
+  let changes = saved?.changes ?? projected.changes;
+  if (saved?.recipe) changes = recordedRecipeChanges(saved.changes);
+  else if (
+    saved &&
+    projected !== draft &&
+    canonicalJson(saved.changes) === canonicalJson(draft.changes)
+  )
+    changes = projected.changes;
   const source: CandidateSummary = {
     ...(saved ? { candidateId: saved.candidateId } : {}),
     ...(saved?.recipe ? { recipe: saved.recipe } : {}),
@@ -93,7 +153,7 @@ function readSource(tx: ProjectTransaction, request: CommandRequest) {
         (!draft.kind &&
           !saved.recipe &&
           version === draft.draftVersion &&
-          canonicalJson(changes) !== canonicalJson(draft.changes))))
+          canonicalJson(changes) !== canonicalJson(projected.changes))))
   )
     throw new RiloomError("DATA_CORRUPT", "候选来源与草稿记录不一致");
   return { base, source, changes };

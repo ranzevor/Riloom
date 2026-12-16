@@ -264,6 +264,10 @@ pnpm start -- candidate compare --workspace ./.local/workspace --project <projec
 
 本地 IPC 使用 riloom.ipc/1 握手和长度前缀 UTF-8 JSON 帧（32 位无符号小端长度，单帧最多 24 MiB）；大对象通过登记的文件引用获取。消息区分 request/response/event，响应关联 requestId，通知不伪装为请求。协议版本不相容时在接收命令前拒绝。MCP stdio 遵循协商后的 MCP 协议，不使用这套内部帧格式。
 
+SDK 在 hello 中声明 `responseFiles: "riloom.response-file/1"`，服务在 ready 中确认。单帧能容纳的结果直接返回。较大的响应按原消息编码成 UTF-8 JSON 内存文件，服务只向发起请求的连接返回 fileId、bytes 和 sha256。SDK 通过 `response.read` 按 fileId 和原始字节 offset 顺序读取，每段原始数据最多 1 MiB，分别用原始 DEFLATE 压缩并以 Base64 传送。长度和 SHA-256 均按解压后的原文计算。每段都要核对会话及相关工程的存储世代。读完、连接关闭或空闲 30 秒后释放文件。引用不写入工程或命令回执。SDK 核对长度、摘要和原消息标识后返回完整结果，CLI 与 MCP 共用该读取流程。
+
+协商响应文件后，SDK 为工程应用、撤销、重做与候选重新准备留出 120 秒等待首响应。其他请求和每段读取各自的等待时间为 30 秒。查询恢复操作的工作区回执时，响应文件同样绑定恢复所涉及的工程。传输中断后按原 requestId 重投相同写请求，或用 `riloom.project.getOperation` 查询已提交的回执。旧客户端未协商分段时，如果新的工程写操作无法在单帧返回结果，服务在提交前回滚该操作，返回 RESOURCE_LIMIT。已提交的大回执需由支持分段的客户端读取。
+
 Worker 使用独立 riloom.worker/1 协议：hello、start、progress、checkpoint、artifact、result、cancel 和 stopped。每条消息绑定 jobId、stepId 与 leaseEpoch；单帧最多 1 MiB。宿主收到 cancel 的受理响应后继续等待实际停止及资源回收。诊断写 stderr，不污染协议输出。
 
 CLI 的 --json 仅向 stdout 输出契约结果，诊断写 stderr；提交异步任务返回 jobId 和 accepted，--wait 等待实际终态或批次进入已暂停状态。退出码为 0（已完成查询/同步操作或已受理异步提交）、2（输入错误）、3（冲突）、4（运行条件缺失）、5（执行失败）、130（取消）。机器消费者同时读取结果状态，异步提交的 0 不被记录为任务已完成。
@@ -509,7 +513,7 @@ pnpm start -- job get --workspace ./.local/workspace --project <project-id> --jo
 
 通过 `riloom.job.get`、jobGetRequest 或 CLI 的 job get 取得 jobVersion。暂停、取消和恢复分别使用 `riloom.job.pause`、`riloom.job.cancel`、`riloom.job.resume`，传入 jobId，封套携带当前存储世代和 expectedJobVersion。SDK 使用 jobControlRequest，CLI 使用 job pause、job cancel、job resume 和 --job-version。暂停只适用于配方。过期版本返回 REVISION_CONFLICT，先查询再决定操作。waitForRecipeJob 与 --wait 在成功、失败、取消或暂停后返回，通过 job.status 区分。关闭客户端不取消批次。
 
-批次使用 `riloom.batch/1`，原期限从受理起算，排队、暂停和重启期间继续计算。最多领取三次执行租约，最后一次运行不能再暂停。每次恢复保留完整步骤和使用过的预算，当前未完成步骤从头计算。已取消任务保持终态。重投原请求会取得当时的回执，调度以当前存储世代和实际任务状态为准。先前的暂停回执不能终止已经恢复的工作线程。失败记录指明步骤，部件或字段可定位时随诊断返回。调整设置后可新建批次。
+批次使用 `riloom.batch/1`，原期限从受理起算，排队、暂停和重启期间继续计算。最多领取三次执行租约，最后一次运行不能再暂停。每次恢复保留完整步骤和使用过的预算，当前未完成步骤从头计算。已取消任务保持终态。重投原请求会取得当时的回执，调度以当前存储世代和实际任务状态为准。先前的暂停回执不能终止已经恢复的工作线程。控制请求确认后，Studio 重新读取当前批次及其结果，列表和详情按任务版本更新。失败记录指明步骤，部件或字段可定位时随诊断返回。调整设置后可新建批次。
 
 成功制作后 job.result 给出 draftId、draftVersion、candidateId 和完整操作的 changesHash，沿用[候选对比与应用](#candidate-commands)。仅检查或全部绑定保持原状时返回 `{ unchanged: true }`。job.steps 保存逐部件结果，检查器以 CheckResult 提供范围和异常信息。应用服务按计划核对工位的 Candidate 变更及来源。布网不会附加其他父级，插入和改绑不得改变原网格表面，新增关键形不得改写其他属性。检查器不能提交模型修改。服务根据部件原图、轮廓与间距核对网格、UV 和固定点，按全部计划样本复验姿态范围、翻转和压平次数、首次异常以及遇错停止的判据。[存储与恢复](project-format.md#recipe-storage)说明个人配方、批次和备份的边界。
 

@@ -398,6 +398,11 @@ export function executeRecipeStep({
       }
       if (edits.length) {
         const prepared = prepareGeometry(model, edits);
+        if (step.station === "key.swing" || step.station === "key.bend") {
+          for (const change of prepared.changes)
+            if (change.type === "replaceController")
+              change.neutralAxis = parameter!.id;
+        }
         changes.push(...prepared.changes);
         model = prepared.model;
       }

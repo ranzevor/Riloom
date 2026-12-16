@@ -22,13 +22,27 @@ import {
   type ProjectModel,
 } from "@riloom/contracts";
 
+// Numeric rows in vertices, UVs and triangles have no object keys to sort.
+// Only dense finite rows can go through JSON.stringify as a whole.
+function numericRows(rows: unknown[]): boolean {
+  if (!Array.isArray(rows[0]) || "toJSON" in rows) return false;
+  for (const row of rows) {
+    if (!Array.isArray(row) || "toJSON" in row) return false;
+    for (let i = 0; i < row.length; i++)
+      if (!Number.isFinite(row[i])) return false;
+  }
+  return true;
+}
+
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === "string" || typeof value === "boolean")
     return JSON.stringify(value);
   if (typeof value === "number" && Number.isFinite(value))
     return JSON.stringify(value);
-  if (Array.isArray(value))
+  if (Array.isArray(value)) {
+    if (numericRows(value)) return JSON.stringify(value);
     return "[" + value.map(canonicalJson).join(",") + "]";
+  }
   if (typeof value === "object" && value !== null) {
     return (
       "{" +

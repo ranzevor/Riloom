@@ -247,6 +247,9 @@ class ProjectTransactionImpl
   recipeForCandidate(candidateId: string) {
     return readRecord(this.db, candidateId, "candidate");
   }
+  recipeForDraft(draftId: string) {
+    return readRecord(this.db, draftId, "draft");
+  }
   recipeSummaries() {
     return readBatches(this.db);
   }
@@ -311,6 +314,17 @@ class ProjectTransactionImpl
       .prepare("UPDATE meta SET value=? WHERE key=?")
       .run(canonicalJson(value), key);
   }
+  // A response file can span many frames. Checking its generation should
+  // never deserialize the project and the last undo group for every part.
+  storageGeneration(): string {
+    const generation = this.get<string>("storageGeneration");
+    if (
+      typeof generation !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(generation)
+    )
+      throw new RiloomError("DATA_CORRUPT", "工程修订或存储世代记录无效");
+    return generation;
+  }
   state(): ProjectState {
     const model = this.get<ProjectModel>("model");
     if (!model || typeof model !== "object")
@@ -329,7 +343,7 @@ class ProjectTransactionImpl
     if (!sameHash(hashValue(model), stateHash))
       throw new RiloomError("DATA_CORRUPT", "工程状态与记录不一致");
     const revision = this.get<number>("revision"),
-      storageGeneration = this.get<string>("storageGeneration");
+      storageGeneration = this.storageGeneration();
     for (const key of [
       "revision",
       "historyVersion",
@@ -341,18 +355,16 @@ class ProjectTransactionImpl
         throw new RiloomError("DATA_CORRUPT", "工程版本记录无效");
     }
     if (
-      typeof storageGeneration !== "string" ||
-      !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(storageGeneration) ||
       revision !==
-        Number(
-          (
-            this.db
-              .prepare(
-                "SELECT COALESCE(MAX(revision),0) AS revision FROM revisions",
-              )
-              .get() as { revision: number }
-          ).revision,
-        )
+      Number(
+        (
+          this.db
+            .prepare(
+              "SELECT COALESCE(MAX(revision),0) AS revision FROM revisions",
+            )
+            .get() as { revision: number }
+        ).revision,
+      )
     ) {
       throw new RiloomError("DATA_CORRUPT", "工程修订或存储世代记录无效");
     }
@@ -369,8 +381,8 @@ class ProjectTransactionImpl
         ).seq,
       ),
       historyVersion: this.get("historyVersion"),
-      undoGroupId: this.historyGroup("undo")?.id ?? null,
-      redoGroupId: this.historyGroup("redo")?.id ?? null,
+      undoGroupId: this.historyId("undo"),
+      redoGroupId: this.historyId("redo"),
     };
   }
   requiresStorageGeneration(): boolean {
@@ -557,25 +569,29 @@ class ProjectTransactionImpl
       );
     return Number(result.lastInsertRowid);
   }
-  historyGroup(direction: "undo" | "redo"): HistoryGroup | null {
+  private historyId(direction: "undo" | "redo"): string | null {
     const cursor = this.get<number>("historyCursor");
     const row = this.db
       .prepare(
         direction === "undo"
-          ? "SELECT * FROM history_groups WHERE active=1 AND ordinal=?"
-          : "SELECT * FROM history_groups WHERE active=1 AND ordinal>? ORDER BY ordinal LIMIT 1",
+          ? "SELECT id FROM history_groups WHERE active=1 AND ordinal=?"
+          : "SELECT id FROM history_groups WHERE active=1 AND ordinal>? ORDER BY ordinal LIMIT 1",
       )
-      .get(cursor) as
-      | { id: string; ordinal: number; changes: string; inverse: string }
-      | undefined;
-    return row
-      ? {
-          id: row.id,
-          ordinal: row.ordinal,
-          changes: parse(row.changes),
-          inverse: parse(row.inverse),
-        }
-      : null;
+      .get(cursor) as { id: string } | undefined;
+    return row?.id ?? null;
+  }
+  historyGroup(direction: "undo" | "redo"): HistoryGroup | null {
+    const id = this.historyId(direction);
+    if (id === null) return null;
+    const row = this.db
+      .prepare("SELECT ordinal,changes,inverse FROM history_groups WHERE id=?")
+      .get(id) as { ordinal: number; changes: string; inverse: string };
+    return {
+      id,
+      ordinal: row.ordinal,
+      changes: parse(row.changes),
+      inverse: parse(row.inverse),
+    };
   }
   apply(
     model: ProjectModel,
@@ -595,14 +611,11 @@ class ProjectTransactionImpl
     this.set("model", { ...model, parameters: [] });
     this.set("revision", revision);
     this.set("stateHash", hashValue(model));
+    const forwardJson = canonicalJson(changes);
+    const inverseJson = canonicalJson(inverse);
     this.db
       .prepare("INSERT INTO revisions VALUES (?,?,?,?)")
-      .run(
-        revision,
-        operationId,
-        canonicalJson(changes),
-        canonicalJson(inverse),
-      );
+      .run(revision, operationId, forwardJson, inverseJson);
     if (navigation) {
       const cursor =
         navigation.direction === "redo"
@@ -632,12 +645,7 @@ class ProjectTransactionImpl
       );
       this.db
         .prepare("INSERT INTO history_groups VALUES (?,?,1,?,?)")
-        .run(
-          randomUUID(),
-          ordinal,
-          canonicalJson(changes),
-          canonicalJson(inverse),
-        );
+        .run(randomUUID(), ordinal, forwardJson, inverseJson);
       this.set("historyCursor", ordinal);
     }
     this.set("historyVersion", this.get<number>("historyVersion") + 1);
@@ -1957,9 +1965,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     return database;
   }
   projectGeneration(projectId: string): string {
-    return this.openProject(projectId).read(
-      (tx) => tx.state().storageGeneration,
-    );
+    return this.openProject(projectId).read((tx) => tx.storageGeneration());
   }
   close(): void {
     for (const project of this.opened.values()) project.close();

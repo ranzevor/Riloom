@@ -71,13 +71,15 @@ function parseJob(id: unknown, value: unknown): RecipeJob {
 export function readRecord(
   db: DatabaseSync,
   id: string,
-  by: "job" | "candidate" = "job",
+  by: "job" | "candidate" | "draft" = "job",
 ): RecipeRecord | null {
   if (!hasRecipeJobs(db)) return null;
   const query =
     by === "candidate"
       ? "SELECT * FROM recipe_jobs WHERE json_extract(job,'$.result.candidateId')=?"
-      : "SELECT * FROM recipe_jobs WHERE id=?";
+      : by === "draft"
+        ? "SELECT * FROM recipe_jobs WHERE json_extract(job,'$.result.draftId')=?"
+        : "SELECT * FROM recipe_jobs WHERE id=?";
   try {
     const row = db.prepare(query).get(id);
     if (!row) return null;
