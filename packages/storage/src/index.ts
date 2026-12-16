@@ -244,6 +244,9 @@ class ProjectTransactionImpl
   recipeRecord(id: string) {
     return readRecord(this.db, id);
   }
+  recipeForCandidate(candidateId: string) {
+    return readRecord(this.db, candidateId, "candidate");
+  }
   recipeSummaries() {
     return readBatches(this.db);
   }
@@ -451,7 +454,11 @@ class ProjectTransactionImpl
     const row = this.db
       .prepare("SELECT data FROM candidates WHERE id=?")
       .get(id) as { data: string } | undefined;
-    return row ? parse(row.data) : null;
+    if (!row) return null;
+    const candidate = parse<Candidate>(row.data);
+    if (candidate?.candidateId !== id)
+      throw new RiloomError("DATA_CORRUPT", "候选标识与工程记录不一致");
+    return candidate;
   }
   candidateSummaries(includeDrafts: boolean) {
     // Keep large ChangeSets out of the list response, including for superseded versions.
@@ -674,12 +681,22 @@ function validateStoredProject(
     )
       expectedTables.push("blobs");
     if (hasPaintTables(db)) expectedTables.push(...paintTables);
-    if (hasRecipeJobs(db)) expectedTables.push("recipe_jobs");
+    const recipes = hasRecipeJobs(db);
+    if (recipes) expectedTables.push("recipe_jobs");
     const definitions = db
       .prepare(
-        "SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+        "SELECT type,name,tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
       )
-      .all() as { type: string; name: string }[];
+      .all()
+      .filter(
+        (row) =>
+          !(
+            recipes &&
+            row.type === "index" &&
+            row.tbl_name === "recipe_jobs" &&
+            row.name === "recipe_candidate"
+          ),
+      ) as { type: string; name: string }[];
     if (
       definitions.some(
         (item) => item.type !== "table" || !expectedTables.includes(item.name),

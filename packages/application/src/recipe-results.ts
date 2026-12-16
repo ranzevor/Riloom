@@ -2,12 +2,57 @@ import {
   geometryFormat,
   RiloomError,
   validateStationOutput,
+  type Candidate,
   type ProjectModel,
+  type RecipeOrigin,
   type RecipeJob,
   type RecipeVisit,
 } from "@riloom/contracts";
-import type { RecipeOutput } from "@riloom/authoring";
-import { sameHash } from "./preconditions.js";
+import {
+  gridMesh,
+  planGeometry,
+  inspectRecipePose,
+  type RecipeWork,
+  recipeControlPair,
+  recipeKeyEdit,
+  recipeMeshBinding,
+  recipeSampleValue,
+  type RecipeOutput,
+} from "@riloom/authoring";
+import { canonicalJson, identity } from "@riloom/core";
+import { hashValue, sameHash } from "./preconditions.js";
+
+export function recipeOrigin(job: RecipeJob): RecipeOrigin {
+  const { recipe, recordVersion } = job.source.saved;
+  return {
+    jobId: job.jobId,
+    recipeId: recipe.id,
+    name: recipe.name,
+    recipeVersion: recordVersion,
+    executorVersion: job.executorVersion,
+    inputHash: job.inputHash,
+  };
+}
+
+export function matchesRecipeCandidate(
+  job: RecipeJob,
+  candidate: Candidate,
+): boolean {
+  const { source, result } = job;
+  return (
+    job.status === "succeeded" &&
+    !!result &&
+    "candidateId" in result &&
+    result.candidateId === candidate.candidateId &&
+    result.draftId === candidate.draftId &&
+    result.draftVersion === candidate.draftVersion &&
+    source.revision === candidate.sourceRevision &&
+    sameHash(source.stateHash, candidate.sourceStateHash) &&
+    !!candidate.recipe &&
+    canonicalJson(candidate.recipe) === canonicalJson(recipeOrigin(job)) &&
+    sameHash(result.changesHash, hashValue(candidate.changes))
+  );
+}
 
 // Check a worker result against the scheduled objects, not only the general
 // draft schema. The same checks cover restored prefixes and complete batches.
@@ -15,9 +60,16 @@ export function recipeVerifier(job: RecipeJob, base: ProjectModel) {
   const recipe = job.source.saved.recipe;
   const steps = [...new Set(job.plan.operations.map((o) => o.stepId))];
   const meshes = new Map(base.meshes?.map((m) => [m.drawItemId, m]));
-  const axes = new Set(base.parameters.map((p) => p.id));
-  const controls = new Set(base.controllers?.map((p) => p.id));
+  const axes = new Map(base.parameters.map((p) => [p.id, p]));
+  const controls = new Map(base.controllers?.map((p) => [p.id, p]));
   let format = base.formatVersion;
+  const model = (): ProjectModel => ({
+    ...base,
+    formatVersion: format,
+    parameters: [...axes.values()],
+    meshes: [...meshes.values()],
+    controllers: [...controls.values()],
+  });
   const driver = "axis." + job.jobId;
   return (index: number, output: RecipeOutput) => {
     const stepId = steps[index];
@@ -59,6 +111,13 @@ export function recipeVerifier(job: RecipeJob, base: ProjectModel) {
         reject("drawingId", v);
       const previous = meshes.get(link.drawingId);
       const station = step.station;
+      const part = recipe.parts.find((p) => p.id === link.partId)!;
+      const suffix =
+        job.jobId +
+        "." +
+        recipe.steps.indexOf(step) +
+        "." +
+        recipe.parts.indexOf(part);
       if (
         station.startsWith("key.") &&
         !link.parameterId &&
@@ -67,53 +126,51 @@ export function recipeVerifier(job: RecipeJob, base: ProjectModel) {
         const add = changes[next++];
         if (
           add?.type !== "addParameter" ||
+          add.index !== undefined ||
           add.after.id !== driver ||
           add.after.name !== recipe.driverName ||
+          add.after.unit !== "" ||
           add.after.min !== -1 ||
           add.after.max !== 1 ||
           add.after.default !== 0 ||
           add.after.value !== 0
         )
           reject("changes.parameter", v);
-        axes.add(driver);
+        axes.set(driver, add.after);
       }
-      const axis = link.parameterId ?? (axes.has(driver) ? driver : undefined);
-      if (v.parameterId !== axis || (axis && !axes.has(axis)))
+      const axis = axes.get(link.parameterId ?? driver);
+      if (v.parameterId !== axis?.id || (link.parameterId && !axis))
         reject("parameterId", v);
       if (format < geometryFormat && station !== "check.pose") {
         const update = changes[next++];
-        if (update?.type !== "setFormat" || update.after !== geometryFormat)
+        if (
+          update?.type !== "setFormat" ||
+          update.before !== format ||
+          update.after !== geometryFormat
+        )
           reject("changes.format", v);
         format = geometryFormat;
       }
-      if (station === "control.rotate" || station === "control.warp") {
-        const control = changes[next++];
-        if (
-          control?.type !== "replaceController" ||
-          control.before !== null ||
-          !control.after ||
-          control.after.id !== v.controllerId ||
-          control.after.mode !==
-            (station === "control.rotate" ? "rotate" : "warp") ||
-          (control.after.parent && !controls.has(control.after.parent))
-        )
-          reject("changes.controller", v);
-        controls.add(control.after.id);
-      }
       if (station === "check.pose") {
         const c = v.check!;
+        const issue = c.firstIssue;
         if (
           !previous ||
           c.samples !== (axis ? step.samples : 1) ||
           c.bounds[0] > c.bounds[2] ||
           c.bounds[1] > c.bounds[3] ||
-          !!(c.folded + c.collapsed) !== !!c.firstIssue ||
-          (step.rejectFold && c.firstIssue) ||
-          (c.firstIssue &&
-            (c.firstIssue.sample >= c.samples ||
-              c.firstIssue.face >= previous.triangles.length))
+          !!(c.folded + c.collapsed) !== !!issue ||
+          c.folded + c.collapsed > c.samples * previous.triangles.length ||
+          (step.rejectFold && issue)
         )
           reject("check", v);
+        if (issue) {
+          if (!previous.triangles[issue.face])
+            reject("check.firstIssue.face", v);
+          if (issue.sample >= c.samples) reject("check.firstIssue.sample", v);
+          if (issue.value !== recipeSampleValue(axis, c.samples, issue.sample))
+            reject("check.firstIssue.value", v);
+        }
       } else if (v.status === "skipped") {
         if (
           station !== "control.attach" ||
@@ -121,57 +178,125 @@ export function recipeVerifier(job: RecipeJob, base: ProjectModel) {
           previous.parent !== link.parentId
         )
           reject("status", v);
-      } else if (station.startsWith("key.")) {
+      } else if (
+        station === "key.opacity" ||
+        station === "key.swing" ||
+        station === "key.bend"
+      ) {
+        if (!previous || !axis) reject("changes.keyform", v);
+        const control = previous.parent
+          ? controls.get(previous.parent)
+          : undefined;
+        const owner = station === "key.opacity" ? previous : control;
         const change = changes[next++];
-        const owner =
-          station === "key.opacity" ? previous?.id : previous?.parent;
         if (
           !owner ||
-          !axis ||
           !change ||
-          (change.type !== "replaceMesh" &&
-            change.type !== "replaceController") ||
-          change.before?.id !== owner ||
-          change.after?.id !== owner ||
-          change.after.keyforms.length !== change.before.keyforms.length + 1
+          (change.type !== "replaceController" &&
+            change.type !== "replaceMesh") ||
+          (change.type === "replaceMesh") !== (station === "key.opacity") ||
+          change.index !== undefined ||
+          change.before?.id !== owner.id ||
+          change.after?.id !== owner.id
         )
           reject("changes.keyform", v);
-        const key = change.after.keyforms.at(-1)!;
-        const target =
-          station === "key.opacity"
-            ? "opacity"
-            : station === "key.bend"
-              ? "nodes"
-              : "angle";
-        if (
-          key.target !== target ||
-          key.axes.length !== 1 ||
-          key.axes[0] !== axis
-        )
-          reject("changes.keyform.axes", v);
+        const { keyform } = recipeKeyEdit(
+          step,
+          previous,
+          control,
+          axis,
+          part.gain,
+          "key." + suffix,
+        );
+        const changed = { ...owner, keyforms: [...owner.keyforms, keyform] };
+        if (canonicalJson(change.after) !== canonicalJson(changed))
+          reject("changes.keyform", v);
         if (change.type === "replaceMesh" && change.after)
-          meshes.set(link.drawingId, change.after);
+          meshes.set(v.drawingId, change.after);
+        if (change.type === "replaceController" && change.after)
+          controls.set(change.after.id, change.after);
       } else {
+        let expectedMesh;
+        if (station === "control.rotate" || station === "control.warp") {
+          if (!previous) reject("changes.mesh", v);
+          const inserted = steps.slice(0, index).some((id) => {
+            const prior = recipe.steps.find((s) => s.id === id)!;
+            return (
+              (prior.station === "control.rotate" ||
+                prior.station === "control.warp") &&
+              job.plan.operations.some(
+                (op) => op.stepId === id && op.partId === link.partId,
+              )
+            );
+          });
+          const parent = inserted
+            ? previous.parent
+            : (link.parentId ?? previous.parent);
+          const control = changes[next++];
+          if (
+            control?.type !== "replaceController" ||
+            control.index !== undefined ||
+            control.before !== null ||
+            !control.after ||
+            control.after.parent !== parent ||
+            control.after.id !== v.controllerId
+          )
+            reject("changes.controller.parent", v);
+          const pair = recipeControlPair(
+            model(),
+            previous,
+            part,
+            step,
+            parent,
+            "control." + suffix,
+          );
+          if (canonicalJson(control.after) !== canonicalJson(pair.controller))
+            reject("changes.controller", v);
+          controls.set(control.after.id, control.after);
+          expectedMesh = pair.child;
+        } else if (station === "control.attach") {
+          if (!previous || !link.parentId || previous.parent === link.parentId)
+            reject("changes.parent", v);
+          expectedMesh = recipeMeshBinding(
+            model(),
+            previous,
+            link.parentId,
+            step.preserve,
+          );
+        }
         const change = changes[next++];
         if (
           change?.type !== "replaceMesh" ||
+          change.index !== undefined ||
           !change.after ||
           change.after.drawItemId !== link.drawingId ||
-          change.before?.id !== previous?.id ||
-          (previous && change.after.id !== previous.id)
+          change.before?.id !== previous?.id
         )
           reject("changes.mesh", v);
-        if (
-          station === "control.attach" &&
-          change.after.parent !== link.parentId
-        )
-          reject("changes.parent", v);
-        if (
-          station === "mesh.grid" &&
-          change.after.vertices.length !== step.rows * step.columns
-        )
-          reject("changes.vertices", v);
-        meshes.set(link.drawingId, change.after);
+        const mesh = change.after;
+        if (station === "mesh.grid" || station === "mesh.contour") {
+          if (
+            previous ||
+            mesh.id !== "mesh." + suffix ||
+            mesh.parent ||
+            mesh.attachment ||
+            mesh.remesh ||
+            mesh.keyforms.length ||
+            canonicalJson(mesh.binding) !== canonicalJson(identity())
+          )
+            reject("changes.mesh.binding", v);
+          if (station === "mesh.grid")
+            expectedMesh = gridMesh(
+              model(),
+              v.drawingId,
+              mesh.id,
+              step.columns,
+              step.rows,
+            );
+        }
+        if (expectedMesh && canonicalJson(mesh) !== canonicalJson(expectedMesh))
+          reject("changes.mesh", v);
+        meshes.set(link.drawingId, mesh);
       }
       const mesh = meshes.get(link.drawingId);
       if (!mesh || mesh.id !== v.meshId || v.vertices !== mesh.vertices.length)
@@ -193,4 +318,80 @@ export function recipeVerifier(job: RecipeJob, base: ProjectModel) {
         stepId: step.id,
       });
   };
+}
+
+// The service schedules this pure verification on its own built-in worker
+// before opening the checkpoint transaction. Only newly produced results are
+// measured; resuming a batch reuses its validated, sealed prefix.
+export function verifyRecipeMeasurements(
+  { model, job, stepId }: RecipeWork,
+  output: RecipeOutput,
+) {
+  const { saved, bindings } = job.source;
+  const recipe = saved.recipe;
+  const step = recipe.steps.find((s) => s.id === stepId)!;
+  for (const visit of output.progress.visits) {
+    const { partId, drawingId } = visit;
+    const fail = (field: string): never => {
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "工位结果与原始输入的复算结果不一致，请核对 " + field,
+        { field, partId, drawingId, stepId, station: step.station },
+      );
+    };
+    const part = recipe.parts.find((p) => p.id === partId)!;
+    if (step.station === "mesh.contour") {
+      const drawing = model.drawItems!.find((d) => d.id === drawingId)!;
+      const asset = model.assets!.find((a) => a.id === drawing.assetId)!;
+      const actual = output.changes.find(
+        (change) =>
+          change.type === "replaceMesh" &&
+          change.after?.drawItemId === drawingId,
+      );
+      if (actual?.type !== "replaceMesh" || !actual.after || !part.outline)
+        return fail("changes.mesh");
+      const reference = planGeometry(model, {
+        op: "contour",
+        meshId: visit.meshId,
+        drawItemId: drawingId,
+        outline: part.outline.map(([x, y]) => [
+          x * asset.width,
+          y * asset.height,
+        ]),
+        spacing: step.spacing,
+        pinBoundary: step.pinBoundary,
+      });
+      if (reference.type !== "replaceMesh" || !reference.after)
+        return fail("changes.mesh");
+      for (const field of ["pinned", "uv", "vertices", "triangles"] as const) {
+        if (
+          canonicalJson(reference.after[field] ?? null) !==
+          canonicalJson(actual.after[field] ?? null)
+        )
+          fail("changes.mesh." + field);
+      }
+    } else if (step.station === "check.pose") {
+      const mesh = model.meshes!.find((m) => m.drawItemId === drawingId)!;
+      const binding = bindings.find((b) => b.partId === partId)!;
+      const axis = model.parameters.find(
+        (p) => p.id === (binding.parameterId ?? "axis." + job.jobId),
+      );
+      const actual = visit.check!;
+      // A missing or later report cannot select which samples get checked.
+      const reference = inspectRecipePose(model, mesh, axis, {
+        ...step,
+        rejectFold: false,
+      });
+      if (!!reference.firstIssue !== !!actual.firstIssue)
+        fail("check.firstIssue");
+      for (const field of ["sample", "face", "value"] as const)
+        if (reference.firstIssue?.[field] !== actual.firstIssue?.[field])
+          fail("check.firstIssue." + field);
+      for (const field of ["samples", "folded", "collapsed"] as const)
+        if (reference[field] !== actual[field]) fail("check." + field);
+      if (reference.bounds.some((value, i) => value !== actual.bounds[i]))
+        fail("check.bounds");
+      if (step.rejectFold && reference.firstIssue) fail("check.firstIssue");
+    }
+  }
 }

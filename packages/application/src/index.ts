@@ -2,6 +2,7 @@ import {
   compareCandidate,
   reprepareCandidate,
   publishCandidate,
+  verifyRecipeCandidate,
 } from "./comparison.js";
 import { geometryDraft, queryPose } from "./geometry.js";
 import { orderSteps, stationCatalog } from "@riloom/plugin-api";
@@ -11,8 +12,8 @@ import {
   recipePreview,
   recipePlan,
   controlRecipe,
-  verifyRecipeCandidate,
 } from "./recipe-jobs.js";
+export { verifyRecipeMeasurements } from "./recipe-results.js";
 export { dispatchRecipeJob, checkRecipeRecord } from "./recipe-jobs.js";
 export {
   executeRecipeStep,

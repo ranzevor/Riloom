@@ -7,6 +7,7 @@ import {
   type ProjectModel,
   type RecipeVisit,
   type RecipeBinding,
+  type RecipeSourceBinding,
   type RecipeRunSummary,
   type RecipeJob,
   type RecipePart,
@@ -82,10 +83,25 @@ function template(
   };
 }
 
+function pendingReference(b: RecipeBinding) {
+  return b.parameterId === "" || b.parentId === "";
+}
+function projectBindings(
+  recipe: StationRecipe,
+  projectId: string,
+): RecipeBinding[] {
+  const source = recipe.source;
+  if (!source) return [];
+  return source.bindings.flatMap((entry) => {
+    if ((entry.projectId ?? source.projectId) !== projectId) return [];
+    const binding = { ...entry };
+    delete binding.projectId;
+    return [binding];
+  });
+}
+
 function confirmReferences(recipe: StationRecipe, bindings: RecipeBinding[]) {
-  const missing = bindings.find(
-    (b) => b.parameterId === "" || b.parentId === "",
-  );
+  const missing = bindings.find(pendingReference);
   if (!missing) return;
   const part = recipe.parts.find((p) => p.id === missing.partId);
   throw new RiloomError(
@@ -384,12 +400,48 @@ export class RecipeSession {
       badStep: undefined,
     });
   }
+  // Keep a foreign slot's original references until that slot has been
+  // explicitly rebound. The form, JSON view and library use the same projection.
+  structured(): StationRecipe {
+    const { definition, bindings } = this.view;
+    const projectId = this.current().model.projectId;
+    const next = { ...definition };
+    const saved: RecipeSourceBinding[] = bindings.filter(
+      (b) => !pendingReference(b),
+    );
+    const original = definition.source;
+    for (const link of original?.bindings ?? []) {
+      const owner = link.projectId ?? original!.projectId;
+      if (
+        owner === projectId ||
+        saved.some((b) => b.partId === link.partId) ||
+        !definition.parts.some((p) => p.id === link.partId)
+      )
+        continue;
+      saved.push({ ...link, projectId: owner });
+    }
+    if (saved.length) next.source = { projectId, bindings: saved };
+    else delete next.source;
+    return next;
+  }
+  editStructured(next: StationRecipe) {
+    const links = projectBindings(next, this.current().model.projectId);
+    for (const pending of this.view.bindings) {
+      if (
+        pendingReference(pending) &&
+        next.parts.some((p) => p.id === pending.partId) &&
+        !links.some((b) => b.partId === pending.partId)
+      )
+        links.push(pending);
+    }
+    this.change(next, links);
+  }
   private use(saved: SavedRecipe) {
     const { recipe: definition, recordVersion: version } = saved;
-    const bindings =
-      definition.source?.projectId === this.current().model.projectId
-        ? definition.source.bindings
-        : [];
+    const bindings = projectBindings(
+      definition,
+      this.current().model.projectId,
+    );
     this.update({
       definition,
       version,
@@ -433,25 +485,11 @@ export class RecipeSession {
       const { definition, bindings, version } = this.view;
       confirmReferences(definition, bindings);
       const recipe = {
-        ...definition,
+        ...this.structured(),
         ...(copy
           ? { id: crypto.randomUUID(), name: copyName(definition.name) }
           : {}),
       };
-      const previous = recipe.source;
-      delete recipe.source;
-      if (bindings.length)
-        recipe.source = { projectId: this.current().model.projectId, bindings };
-      else if (
-        previous &&
-        previous.projectId !== this.current().model.projectId
-      ) {
-        const retained = previous.bindings.filter((b) =>
-          recipe.parts.some((p) => p.id === b.partId),
-        );
-        if (retained.length)
-          recipe.source = { projectId: previous.projectId, bindings: retained };
-      }
       if (!recipe.parts.length)
         throw new RiloomError("INVALID_INPUT", "请先添加部件");
       if (!recipe.steps.length)

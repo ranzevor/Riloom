@@ -6,6 +6,7 @@ import {
   type Change,
   type CommandRequest,
   type ConflictChoice,
+  type Draft,
   type ProjectModel,
   type ProjectState,
   RiloomError,
@@ -14,6 +15,7 @@ import { compareChanges } from "@riloom/authoring";
 import { canonicalJson, changeBlobs } from "@riloom/core";
 import type { ProjectTransaction } from "./ports.js";
 import { hashValue, sameHash } from "./preconditions.js";
+import { matchesRecipeCandidate } from "./recipe-results.js";
 
 export function publishCandidate(
   tx: ProjectTransaction,
@@ -29,6 +31,25 @@ export function publishCandidate(
     recordVersion: draftVersion,
     collectionVersion: tx.candidateSummaries(false).version,
   });
+}
+
+export function verifyRecipeCandidate(
+  tx: ProjectTransaction,
+  candidate: Candidate,
+  draft: Draft,
+) {
+  const job = tx.recipeForCandidate(candidate.candidateId)?.job;
+  if (!job && !candidate.recipe) return;
+  // The batch owns the published version. Later edits belong to the draft alone.
+  if (
+    !job ||
+    !matchesRecipeCandidate(job, candidate) ||
+    candidate.draftId !== draft.draftId ||
+    candidate.draftVersion > draft.draftVersion ||
+    (candidate.draftVersion === draft.draftVersion &&
+      canonicalJson(candidate.changes) !== canonicalJson(draft.changes))
+  )
+    throw new RiloomError("DATA_CORRUPT", "配方候选与批次或草稿记录不一致");
 }
 
 function readSource(tx: ProjectTransaction, request: CommandRequest) {
@@ -49,6 +70,7 @@ function readSource(tx: ProjectTransaction, request: CommandRequest) {
       "所选草稿版本已更新，请重新比较",
       { draftVersion: draft.draftVersion },
     );
+  if (saved) verifyRecipeCandidate(tx, saved, draft);
   const source: CandidateSummary = {
     ...(saved ? { candidateId: saved.candidateId } : {}),
     ...(saved?.recipe ? { recipe: saved.recipe } : {}),
@@ -69,6 +91,7 @@ function readSource(tx: ProjectTransaction, request: CommandRequest) {
       (saved.sourceRevision !== draft.baseRevision ||
         !sameHash(saved.sourceStateHash, draft.baseStateHash) ||
         (!draft.kind &&
+          !saved.recipe &&
           version === draft.draftVersion &&
           canonicalJson(changes) !== canonicalJson(draft.changes))))
   )

@@ -1,5 +1,7 @@
 import { afterEach, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { RecipeQueue } from "../apps/service/dist/recipe-queue.js";
 import { readFileSync } from "node:fs";
 import {
   dispatchRecipeJob,
@@ -7,6 +9,9 @@ import {
 } from "../packages/application/dist/index.js";
 import {
   RiloomError,
+  deformation,
+  geometryMath,
+  type GeometryEdit,
   recipeProtocol,
   stationVersion,
   defaultRecipeBudget,
@@ -17,6 +22,8 @@ import {
   type StationRecipe,
   type RecipeStep,
 } from "../packages/contracts/dist/index.js";
+import { prepareGeometry } from "../packages/authoring/dist/index.js";
+import { identity } from "../packages/core/dist/index.js";
 import { evaluatePose } from "../packages/evaluation/dist/index.js";
 import {
   artworkImportRequest,
@@ -30,6 +37,7 @@ import {
   candidateReprepareRequest,
   jobControlRequest,
   jobGetRequest,
+  waitForRecipeJob,
 } from "../packages/sdk/dist/index.js";
 import { Editor } from "../apps/studio/src/editor.js";
 import { fixture, request, success } from "./helpers.js";
@@ -742,4 +750,423 @@ it("T14 handles pause and cancel from Studio when the worker has already claimed
   } finally {
     editor.dispose();
   }
+});
+
+it("T14 replays a queued pause receipt without stopping the resumed worker", async () => {
+  const { f, state, projectId, start, read } = setup();
+  const jobId = start();
+  const requestFor = (action: "pause" | "resume") =>
+    jobControlRequest(action, {
+      projectId,
+      jobId,
+      requestId: randomUUID(),
+      expectedJobVersion: read(jobId).jobVersion,
+      expectedStorageGeneration: state.storageGeneration,
+    });
+  const pause = requestFor("pause");
+  const paused = success(f.execute(pause));
+  expect(read(jobId).status).toBe("paused");
+  const queue = new RecipeQueue(f.store);
+  try {
+    const resume = requestFor("resume");
+    queue.observe(resume, success(f.execute(resume)));
+    // The first turn claims a new lease and starts the worker.
+    await nextTurn();
+    const running = read(jobId);
+    expect(running.status).toBe("running");
+    const replay = success(f.execute(pause));
+    queue.observe(pause, replay);
+    expect(replay).toEqual(paused);
+    const complete = await waitForRecipeJob(
+      { execute: async (input) => f.execute(input) },
+      projectId,
+      jobId,
+      { timeoutMs: 20000 },
+    );
+    expect(complete.status, complete.error?.message).toBe("succeeded");
+    expect(complete.leaseEpoch).toBe(running.leaseEpoch);
+    expect(complete.steps.map((s) => s.stepId)).toEqual([
+      "mesh",
+      "pivot",
+      "swing",
+      "test",
+    ]);
+    expect(complete.result).toHaveProperty("candidateId");
+    expect(f.project(projectId).model).toEqual(state.model);
+  } finally {
+    await queue.close();
+  }
+});
+
+function batchWithParents() {
+  const { f, recipe, projectId, step, command, save, read, state, scope } =
+    setup();
+  const parents = ["left", "up", "spin"];
+  const parentEdits = parents.map((id, i): GeometryEdit => ({
+    op: "replaceController",
+    controller: {
+      id,
+      name: id,
+      mode: "rotate",
+      algorithm: deformation,
+      kernel: geometryMath,
+      pivot: [0, 0],
+      translation: i === 0 ? [12, 0] : i === 1 ? [0, 12] : [8, -2],
+      angle: i === 2 ? 90 : 0,
+      binding: identity(),
+      keyforms: [],
+    },
+  }));
+  f.apply(projectId, prepareGeometry(state.model, parentEdits).changes);
+  const base = f.project(projectId);
+  recipe.parts = ["船帆", "灯芯", "船身"].map((label, i) => ({
+    id: "p" + i,
+    label,
+    pivot: [0, 0],
+    gain: 1,
+  }));
+  recipe.steps = [
+    { ...step("grid"), station: "mesh.grid", rows: 2, columns: 2 },
+    {
+      ...step("link"),
+      station: "control.attach",
+      parts: ["p2"],
+      preserve: true,
+    },
+    { ...step("turn"), station: "control.rotate", parts: ["p0", "p2"] },
+    {
+      ...step("swing"),
+      station: "key.swing",
+      degrees: 90,
+      parts: ["p0", "p2"],
+    },
+    {
+      ...step("cage"),
+      station: "control.warp",
+      columns: 2,
+      rows: 2,
+      parts: ["p1"],
+    },
+    { ...step("bend"), station: "key.bend", offset: [1, 0], parts: ["p1"] },
+    { ...step("inner"), station: "control.rotate", parts: ["p1"] },
+    {
+      ...step("inspect"),
+      station: "check.pose",
+      samples: 3,
+      rejectFold: false,
+    },
+  ];
+  success(f.execute(save()));
+  const submit = () => {
+    const input = command(base);
+    const receipt = f.execute(
+      recipeRunRequest({
+        ...input,
+        bindings: input.bindings.map((b, i) => ({
+          ...b,
+          parentId: parents[i]!,
+        })),
+      }),
+    );
+    expect(receipt.status).toBe("accepted");
+    return receipt.result.jobId as string;
+  };
+  return { f, projectId, base, read, scope, submit };
+}
+
+it("T14 keeps source pivots and the cage base fixed under translated, rotated and nested parents", async () => {
+  const { f, projectId, base, read, submit, scope } = batchWithParents();
+  const jobId = submit();
+  await dispatchRecipeJob(f.store, projectId, jobId, compute);
+  const job = read(jobId);
+  expect(job.status, job.error?.message).toBe("succeeded");
+  const result = job.result!;
+  if (!("draftId" in result)) throw new Error("missing candidate");
+  const current = success(
+    f.execute(
+      request(
+        "riloom.project.apply",
+        { draftId: result.draftId, candidateId: result.candidateId },
+        { ...scope(base), expectedDraftVersion: 1 },
+      ),
+    ),
+  ).result.project as ProjectState;
+  const model = current.model;
+  const [sail, wick, hull] = model.meshes!;
+  const inner = model.controllers!.find((c) => c.id === wick!.parent)!;
+  expect(model.controllers!.find((c) => c.id === inner.parent)).toMatchObject({
+    mode: "warp",
+    parent: "up",
+  });
+  const origin = [sail!, wick!, hull!].map((m) => {
+    const d = model.drawItems!.find((d) => d.id === m.drawItemId)!;
+    return [d.x, d.y] as const;
+  });
+  for (const value of [-1, 0, 1]) {
+    const poses = evaluatePose(model, {
+      [model.parameters[0]!.id]: value,
+    }).meshes;
+    expect(poses[0]!.vertices[0]).toEqual(origin[0]);
+    expect(poses[2]!.vertices[0]).toEqual(origin[2]);
+    const [x, y] = origin[1]!;
+    expect(poses[1]!.vertices[0]).toEqual([x + value, y]);
+    expect(poses[1]!.vertices[2]).toEqual([x, y + wick!.vertices[2]![1]]);
+  }
+  success(
+    f.execute(
+      request(
+        "riloom.project.undo",
+        { undoGroupId: current.undoGroupId },
+        { ...scope(current), expectedHistoryVersion: current.historyVersion },
+      ),
+    ),
+  );
+  expect(f.project(projectId).model).toEqual(base.model);
+});
+
+it("T14 rejects off-plan edits and a checker's incorrect sample value before publishing", async () => {
+  const { f, projectId, base, read, submit } = batchWithParents();
+  for (const station of [
+    "grid",
+    "link",
+    "turn",
+    "cage",
+    "inner",
+    "swing",
+    "inspect",
+  ]) {
+    const jobId = submit();
+    await dispatchRecipeJob(f.store, projectId, jobId, async (work) => {
+      const out = await compute(work);
+      if (work.stepId !== station) return out;
+      const mesh = out.changes.find((c) => c.type === "replaceMesh")?.after;
+      const ctrl = out.changes.find(
+        (c) => c.type === "replaceController",
+      )?.after;
+      const visit = out.progress.visits[0]!;
+      if (station === "grid") {
+        mesh!.parent = "up";
+        visit.controllerId = "up";
+      } else if (station === "link" || station === "cage")
+        mesh!.vertices[0]![0] += 1;
+      else if (station === "inspect")
+        Object.assign(visit.check!, {
+          folded: 1,
+          firstIssue: { sample: 1, value: 0.5, face: 0 },
+        });
+      else ctrl!.parent = "up";
+      return out;
+    });
+    const job = read(jobId);
+    expect(job).toMatchObject({
+      status: "failed",
+      error: {
+        code: "INVALID_INPUT",
+        details: { stepId: station, field: expect.any(String), changes: [] },
+      },
+    });
+    expect(job.result).toBeUndefined();
+  }
+  expect(
+    f.store
+      .openProject(projectId)
+      .read((tx) => tx.drafts().filter((d) => d.draftStatus === "editing")),
+  ).toEqual([]);
+  expect(f.project(projectId).model).toEqual(base.model);
+});
+
+it("T14 verifies the requested contour and all pose samples before publishing a batch", async () => {
+  const { f, recipe, command, save, step, read, state, projectId } = setup();
+  const wick = state.model.drawItems!.find((item) => item.name === "灯芯")!;
+  const asset = state.model.assets!.find((item) => item.id === wick.assetId)!;
+  recipe.parts = [
+    {
+      id: "wick",
+      label: wick.name,
+      pivot: [0, 0],
+      gain: 1,
+      outline: [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [0, 1],
+      ],
+    },
+  ];
+  const inspect = {
+    ...step("check"),
+    station: "check.pose" as const,
+    samples: 5,
+    rejectFold: false,
+  };
+  recipe.steps = [
+    {
+      ...step("outline"),
+      station: "mesh.contour",
+      spacing: 32,
+      pinBoundary: true,
+    },
+    { ...step("warp"), station: "control.warp", columns: 2, rows: 2 },
+    { ...step("bend"), station: "key.bend", offset: [0, asset.height * 2.5] },
+    inspect,
+  ];
+  success(f.execute(save()));
+  async function perform(variant: string) {
+    const run = f.execute(
+      recipeRunRequest({
+        ...command(),
+        recipeVersion: inspect.rejectFold ? 2 : 1,
+      }),
+    );
+    expect(run.status).toBe("accepted");
+    const id = run.result.jobId as string;
+    await dispatchRecipeJob(f.store, projectId, id, async (input) => {
+      const work = structuredClone(input);
+      if (variant === "hide") {
+        const check = work.job.source.saved.recipe.steps.at(-1)!;
+        if (check.station === "check.pose") check.rejectFold = false;
+      }
+      const out = executeRecipeStep(work);
+      if (work.stepId === "outline") {
+        const mesh = out.changes.find((c) => c.type === "replaceMesh")!.after!;
+        if (variant === "pin") delete mesh.pinned;
+        if (variant === "uv") mesh.uv[0]![0] = 0.3;
+      }
+      if (work.stepId === "check") {
+        const check = out.progress.visits[0]!.check!;
+        if (variant === "later")
+          check.firstIssue = { sample: 4, face: 0, value: 1 };
+        if (variant === "face") check.firstIssue!.face = 23;
+        if (variant === "bounds") check.bounds = [1, 1, 1, 1];
+        if (variant === "count") check.folded--;
+        if (variant === "hide") {
+          delete check.firstIssue;
+          check.folded = 0;
+        }
+      }
+      return out;
+    });
+    return read(id);
+  }
+  const valid = await perform("valid");
+  expect(valid.status, valid.error?.message).toBe("succeeded");
+  expect(valid.steps.at(-1)!.visits[0]!.check).toMatchObject({
+    samples: 5,
+    folded: 4,
+    collapsed: 0,
+    firstIssue: { sample: 3, face: 0, value: 0.5 },
+  });
+  for (const [variant, field] of Object.entries({
+    pin: "changes.mesh.pinned",
+    uv: "changes.mesh.uv",
+    later: "check.firstIssue.sample",
+    face: "check.firstIssue.face",
+    bounds: "check.bounds",
+    count: "check.folded",
+  })) {
+    const result = await perform(variant);
+    expect(result).toMatchObject({
+      status: "failed",
+      error: { details: { field, changes: [] } },
+    });
+    expect(result.result).toBeUndefined();
+  }
+  inspect.rejectFold = true;
+  success(f.execute(save(1)));
+  expect((await perform("blocked")).status).toBe("failed");
+  expect(await perform("hide")).toMatchObject({
+    status: "failed",
+    error: { details: { field: "check.firstIssue", changes: [] } },
+  });
+  expect(
+    f.store
+      .openProject(projectId)
+      .read((tx) =>
+        tx.candidateSummaries(false).items.filter((item) => item.recipe),
+      ),
+  ).toHaveLength(1);
+  expect(f.project(projectId).model).toEqual(state.model);
+});
+
+it("T14 compares a published batch after manual edits and rejects altered results before reprepare or comparison", async () => {
+  const { f, recipe, start, read, scope, state, projectId } = setup();
+  recipe.steps = recipe.steps.slice(0, 1);
+  const id = start();
+  await dispatchRecipeJob(f.store, projectId, id, compute);
+  const result = read(id).result!;
+  if (!("candidateId" in result)) throw new Error("missing candidate");
+  const { draftId, candidateId, draftVersion } = result;
+  const project = f.store.openProject(projectId);
+  const original = project.read((tx) => tx.candidate(candidateId)!);
+  function edited(u: number) {
+    const changes = structuredClone(original.changes);
+    changes.find((change) => change.type === "replaceMesh")!.after!.uv[0]![0] =
+      u;
+    return changes;
+  }
+  const draft = project.read((tx) => tx.draft(draftId)!);
+  const source = { draftId, candidateId };
+  const input = { ...scope(state), expectedDraftVersion: draftVersion };
+  const compare = (id = candidateId) =>
+    f.execute(
+      request(
+        "riloom.project.compareCandidate",
+        { draftId, candidateId: id },
+        input,
+      ),
+    );
+  const ordinary = f.prepare(projectId, draft);
+  expect(ordinary.recipe).toBeUndefined();
+  expect(
+    success(compare(ordinary.candidateId)).result.comparison,
+  ).toMatchObject({
+    source: { candidateId: ordinary.candidateId },
+  });
+  const unlinked = { ...original };
+  delete unlinked.recipe;
+  project.write((tx) => tx.saveCandidate(unlinked));
+  expect(() => compare()).toThrowError(
+    expect.objectContaining({ code: "DATA_CORRUPT" }),
+  );
+  expect(
+    f.execute(f.applyRequest(projectId, draft, unlinked)).error?.code,
+  ).toBe("DATA_CORRUPT");
+
+  const altered = { ...original, changes: edited(0.25) };
+  project.write((tx) => {
+    tx.saveCandidate(altered);
+    tx.saveDraft({ ...tx.draft(draftId)!, changes: altered.changes });
+  });
+  expect(
+    f.execute(
+      candidateReprepareRequest({
+        ...input,
+        ...source,
+        requestId: randomUUID(),
+        editorId: "review",
+        choices: [],
+      }),
+    ).error?.code,
+  ).toBe("DATA_CORRUPT");
+
+  project.write((tx) => {
+    tx.saveCandidate(original);
+    tx.saveDraft({ ...tx.draft(draftId)!, changes: original.changes });
+  });
+  success(
+    f.save(projectId, edited(0.12), input, {
+      draftId,
+      editorId: "test",
+      editGeneration: 2,
+    }),
+  );
+  expect(success(compare()).result.comparison).toMatchObject({
+    source: { draftVersion: 1, currentDraftVersion: 2 },
+    issue: { code: "REVISION_CONFLICT" },
+  });
+  project.write((tx) => tx.saveCandidate(altered));
+  expect(compare).toThrowError(
+    expect.objectContaining({ code: "DATA_CORRUPT" }),
+  );
+  expect(f.project(projectId).revision).toBe(state.revision);
 });

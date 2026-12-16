@@ -448,7 +448,7 @@ Studio、MCP、CLI 和 SDK 使用同一组 1.0.0 命令。下表中的动作名�
 
 [配方](../../packages/contracts/src/recipe.ts)使用 `riloom.recipe/1`，步骤声明工位名、精确版本、唯一 id、enabled 和 dependsOn。parts 省略时处理所有部件，提供时仅处理指定部件。前置关系决定顺序，独立步骤按配方顺序处理。条件 when 只允许 always、with-mesh、without-mesh，按执行到该步时的网格状态判定。停用和条件跳过只影响该步，后续步骤仍要满足各自的对象前提。没有可执行操作时返回 INVALID_INPUT。版本不兼容时返回 UNSUPPORTED_VERSION。每个工位的参数见[内建工位](authoring-and-evaluation.md#recipe-stations)。
 
-plan 和 run 需要 recipeId、recipeVersion、editorId、bindings，以及封套中的 expectedStorageGeneration、expectedRevision 和 expectedStateHash。每个绑定指定 partId、drawingId，可选 parameterId 和 parentId。配方的 source 可以保存原工程的绑定供加载时使用。运行仍需提交完整绑定，按标识查找，重名对象由制作者消歧。保存配方和创建批次分别校验版本。若预检后工程或配方变化，重新读取并核对来源。
+plan 和 run 需要 recipeId、recipeVersion、editorId、bindings，以及封套中的 expectedStorageGeneration、expectedRevision 和 expectedStateHash。每个绑定指定 partId、drawingId，可选 parameterId 和 parentId。配方的 source.projectId 指定默认来源工程。分批重绑时，source.bindings 中尚未重绑的条目可带单独的 projectId，标明该条目仍属于哪个工程。同一工程内的绘画只能绑定一个部件，跨工程同名或同标识均不视为已确认。plan 和 run 的 bindings 只接受当前工程的完整绑定，不传单条 projectId，重名对象由制作者消歧。保存配方和创建批次分别校验版本。若预检后工程或配方变化，重新读取并核对来源。
 
 以下 SDK 示例假定 client 已连接，project 是已应用两幅绘画的 ProjectState，drawingIds 是这两幅绘画的标识。已有配方可从 get 读取并直接复用返回的 recordVersion。
 
@@ -509,9 +509,9 @@ pnpm start -- job get --workspace ./.local/workspace --project <project-id> --jo
 
 通过 `riloom.job.get`、jobGetRequest 或 CLI 的 job get 取得 jobVersion。暂停、取消和恢复分别使用 `riloom.job.pause`、`riloom.job.cancel`、`riloom.job.resume`，传入 jobId，封套携带当前存储世代和 expectedJobVersion。SDK 使用 jobControlRequest，CLI 使用 job pause、job cancel、job resume 和 --job-version。暂停只适用于配方。过期版本返回 REVISION_CONFLICT，先查询再决定操作。waitForRecipeJob 与 --wait 在成功、失败、取消或暂停后返回，通过 job.status 区分。关闭客户端不取消批次。
 
-批次使用 `riloom.batch/1`，原期限从受理起算，排队、暂停和重启期间继续计算。最多领取三次执行租约，最后一次运行不能再暂停。每次恢复保留完整步骤和使用过的预算，当前未完成步骤从头计算。已取消任务保持终态。失败记录指明步骤，部件或字段可定位时随诊断返回。调整设置后可新建批次。
+批次使用 `riloom.batch/1`，原期限从受理起算，排队、暂停和重启期间继续计算。最多领取三次执行租约，最后一次运行不能再暂停。每次恢复保留完整步骤和使用过的预算，当前未完成步骤从头计算。已取消任务保持终态。重投原请求会取得当时的回执，调度以当前存储世代和实际任务状态为准。先前的暂停回执不能终止已经恢复的工作线程。失败记录指明步骤，部件或字段可定位时随诊断返回。调整设置后可新建批次。
 
-成功制作后 job.result 给出 draftId、draftVersion 和 candidateId，沿用[候选对比与应用](#candidate-commands)。仅检查或全部绑定保持原状时返回 `{ unchanged: true }`。job.steps 保存逐部件结果，检查器以 CheckResult 提供范围和异常信息。应用服务按计划验证工位的 Candidate 变更及来源，检查器不能提交模型修改。[存储与恢复](project-format.md#recipe-storage)说明个人配方、批次和备份的边界。
+成功制作后 job.result 给出 draftId、draftVersion、candidateId 和完整操作的 changesHash，沿用[候选对比与应用](#candidate-commands)。仅检查或全部绑定保持原状时返回 `{ unchanged: true }`。job.steps 保存逐部件结果，检查器以 CheckResult 提供范围和异常信息。应用服务按计划核对工位的 Candidate 变更及来源。布网不会附加其他父级，插入和改绑不得改变原网格表面，新增关键形不得改写其他属性。检查器不能提交模型修改。服务根据部件原图、轮廓与间距核对网格、UV 和固定点，按全部计划样本复验姿态范围、翻转和压平次数、首次异常以及遇错停止的判据。[存储与恢复](project-format.md#recipe-storage)说明个人配方、批次和备份的边界。
 
 ### 编辑操作族
 

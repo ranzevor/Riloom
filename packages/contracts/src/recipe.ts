@@ -40,6 +40,11 @@ export interface RecipeBinding {
   parameterId?: string;
   parentId?: string;
 }
+// Only a saved template can retain a binding from another project. A run
+// always supplies project-local bindings explicitly.
+export interface RecipeSourceBinding extends RecipeBinding {
+  projectId?: string;
+}
 export type StationOperation =
   | { station: "mesh.grid"; columns: number; rows: number }
   | { station: "mesh.contour"; spacing: number; pinBoundary: boolean }
@@ -67,7 +72,7 @@ export interface StationRecipe {
   parts: RecipePart[];
   steps: RecipeStep[];
   budget: RecipeBudget;
-  source?: { projectId: string; bindings: RecipeBinding[] };
+  source?: { projectId: string; bindings: RecipeSourceBinding[] };
 }
 export interface SavedRecipe {
   recipe: StationRecipe;
@@ -159,7 +164,12 @@ export interface RecipeJob {
   steps: RecipeProgress[];
   error?: NonNullable<Receipt["error"]>;
   result?:
-    | { draftId: string; draftVersion: number; candidateId: string }
+    | {
+        draftId: string;
+        draftVersion: number;
+        candidateId: string;
+        changesHash: StateHash;
+      }
     | { unchanged: true };
 }
 
@@ -245,11 +255,14 @@ export const stationInputs = Object.entries(fields).map(
     ),
   }),
 );
+const bindingFields = {
+  partId: id,
+  drawingId: id,
+  parameterId: id,
+  parentId: id,
+};
 const bindings = array(
-  obj({ partId: id, drawingId: id, parameterId: id, parentId: id }, [
-    "parameterId",
-    "parentId",
-  ]),
+  obj(bindingFields, ["parameterId", "parentId"]),
   1,
   recipeLimits.parts,
 );
@@ -284,7 +297,18 @@ export const recipeSchema = obj(
       maxSamples: int(1, recipeLimits.samples),
       timeoutMs: int(1, recipeLimits.timeoutMs),
     }),
-    source: obj({ projectId: id, bindings }),
+    source: obj({
+      projectId: id,
+      bindings: array(
+        obj({ ...bindingFields, projectId: id }, [
+          "parameterId",
+          "parentId",
+          "projectId",
+        ]),
+        1,
+        recipeLimits.parts,
+      ),
+    }),
   },
   ["source"],
 );

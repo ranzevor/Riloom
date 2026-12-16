@@ -4,7 +4,6 @@ import { RiloomError, type Receipt } from "@riloom/contracts";
 type Work = {
   key: string;
   projectId: string;
-  generation: string;
   execute: (signal: AbortSignal) => Promise<void>;
   failed: () => void;
 };
@@ -51,9 +50,9 @@ export class JobPool {
     this.active.get(key)?.abort.abort();
     this.waiting = this.waiting.filter((w) => w.key !== key);
   }
-  replaceGeneration(projectId: string, generation: string) {
+  reconcile(projectId: string, activeKeys: ReadonlySet<string>) {
     const obsolete = (job: Work) =>
-      job.projectId === projectId && job.generation !== generation;
+      job.projectId === projectId && !activeKeys.has(job.key);
     this.waiting = this.waiting.filter((w) => !obsolete(w));
     for (const { work, abort } of this.active.values())
       if (obsolete(work)) abort.abort();

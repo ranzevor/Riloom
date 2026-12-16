@@ -8,6 +8,7 @@ import {
   stationOutputSchemas,
   validateRecipeShape,
   type RecipeBinding,
+  type RecipeSourceBinding,
   type RecipePlan,
   type RecipeStep,
   type StationId,
@@ -123,7 +124,7 @@ export function orderSteps(recipe: StationRecipe): RecipeStep[] {
 
 function bindingMap(
   recipe: StationRecipe,
-  bindings: RecipeBinding[],
+  bindings: RecipeSourceBinding[],
   complete = true,
 ) {
   const map = new Map<string, RecipeBinding>(),
@@ -131,9 +132,15 @@ function bindingMap(
   for (const link of bindings) {
     if (!recipe.parts.some((p) => p.id === link.partId) || map.has(link.partId))
       invalid("部件绑定重复或已失效", undefined, link.partId);
-    if (drawings.has(link.drawingId))
+    const drawing = complete
+      ? link.drawingId
+      : JSON.stringify([
+          link.projectId ?? recipe.source?.projectId,
+          link.drawingId,
+        ]);
+    if (drawings.has(drawing))
       invalid("请为不同部件选择不同的绘画", undefined, link.partId);
-    drawings.add(link.drawingId);
+    drawings.add(drawing);
     map.set(link.partId, link);
   }
   if (complete)

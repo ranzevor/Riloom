@@ -26,9 +26,11 @@ export function hasRecipeJobs(db: DatabaseSync) {
 export function storeRecord(db: DatabaseSync, record: RecipeRecord) {
   if (!hasRecipeJobs(db)) {
     ensurePaintTables(db);
-    db.exec(
-      "CREATE TABLE recipe_jobs(id TEXT PRIMARY KEY,job TEXT NOT NULL,changes TEXT NOT NULL,checkpoint TEXT NOT NULL); PRAGMA user_version=4;",
-    );
+    db.exec(`
+      CREATE TABLE recipe_jobs(id TEXT PRIMARY KEY,job TEXT NOT NULL,changes TEXT NOT NULL,checkpoint TEXT NOT NULL);
+      CREATE UNIQUE INDEX recipe_candidate ON recipe_jobs(json_extract(job,'$.result.candidateId'));
+      PRAGMA user_version=4;
+    `);
   }
   db.prepare(
     "INSERT INTO recipe_jobs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET job=excluded.job,changes=excluded.changes,checkpoint=excluded.checkpoint",
@@ -66,12 +68,20 @@ function parseJob(id: unknown, value: unknown): RecipeJob {
     return corrupt();
   }
 }
-export function readRecord(db: DatabaseSync, id: string): RecipeRecord | null {
+export function readRecord(
+  db: DatabaseSync,
+  id: string,
+  by: "job" | "candidate" = "job",
+): RecipeRecord | null {
   if (!hasRecipeJobs(db)) return null;
-  const row = db.prepare("SELECT * FROM recipe_jobs WHERE id=?").get(id);
-  if (!row) return null;
+  const query =
+    by === "candidate"
+      ? "SELECT * FROM recipe_jobs WHERE json_extract(job,'$.result.candidateId')=?"
+      : "SELECT * FROM recipe_jobs WHERE id=?";
   try {
-    const job = parseJob(id, row.job);
+    const row = db.prepare(query).get(id);
+    if (!row) return null;
+    const job = parseJob(row.id, row.job);
     const changes = JSON.parse(row.changes as string);
     const checkpointHash = JSON.parse(row.checkpoint as string);
     if (

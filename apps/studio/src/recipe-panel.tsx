@@ -34,7 +34,6 @@ export default function RecipePanel({
     comparison,
     definition,
     dirty,
-    bindings,
     busy,
     retry,
     message,
@@ -118,11 +117,7 @@ export default function RecipePanel({
         throw new Error("请输入配方对象");
       const next = { ...value, id: definition.id } as StationRecipe;
       orderSteps(next);
-      const links =
-        next.source?.projectId === project.model.projectId
-          ? next.source.bindings
-          : bindings.filter((b) => next.parts.some((p) => p.id === b.partId));
-      session.change(next, links);
+      session.editStructured(next);
       setAdvanced(null);
       setParseError("");
       pick("");
@@ -249,11 +244,7 @@ export default function RecipePanel({
                   disabled={locked}
                   onClick={(e) => {
                     e.currentTarget.closest("details")!.open = false;
-                    const next = { ...definition };
-                    delete next.source;
-                    if (bindings.length)
-                      next.source = { projectId: model.projectId, bindings };
-                    setAdvanced(JSON.stringify(next, null, 2));
+                    setAdvanced(JSON.stringify(session.structured(), null, 2));
                     setParseError("");
                   }}
                 >

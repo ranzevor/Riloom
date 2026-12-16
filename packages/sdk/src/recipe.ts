@@ -18,6 +18,7 @@ export type {
   StationId,
   RecipePart,
   RecipeBinding,
+  RecipeSourceBinding,
   RecipeStep,
   RecipePlan,
   RecipeRunArgs,

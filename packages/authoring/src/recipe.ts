@@ -11,6 +11,7 @@ import {
   type Parameter,
   type ProjectModel,
   type RecipeJob,
+  type RecipePart,
   type RecipeStep,
   type RecipeProgress,
   type RecipeVisit,
@@ -18,7 +19,7 @@ import {
 } from "@riloom/contracts";
 import { applyChanges, identity, orient } from "@riloom/core";
 import { evaluateMesh, geometryContext } from "@riloom/evaluation";
-import { prepareGeometry } from "./geometry.js";
+import { planGeometry, prepareGeometry } from "./geometry.js";
 
 export interface RecipeWork {
   model: ProjectModel;
@@ -36,14 +37,14 @@ type KeyStep = Extract<
   { station: "key.swing" | "key.bend" | "key.opacity" }
 >;
 
-function keyEdit(
+export function recipeKeyEdit(
   step: KeyStep,
   mesh: Mesh,
   control: Controller | undefined,
   axis: Parameter,
   gain: number,
   id: string,
-): GeometryEdit {
+): Extract<GeometryEdit, { op: "setKeyform" }> {
   const coordinates = [axis.min, axis.max];
   if (axis.default > axis.min && axis.default < axis.max)
     coordinates.splice(1, 0, axis.default);
@@ -102,7 +103,100 @@ function keyEdit(
   };
 }
 
-function inspect(
+export function recipeSampleValue(
+  axis: Parameter | undefined,
+  samples: number,
+  sample: number,
+) {
+  if (!axis) return 0;
+  const t = samples === 1 ? 0 : sample / (samples - 1);
+  return (1 - t) * axis.min + t * axis.max;
+}
+
+export function recipeMeshBinding(
+  model: ProjectModel,
+  mesh: Mesh,
+  parent: string,
+  preserve: boolean,
+) {
+  if (parent === mesh.parent) return mesh;
+  const change = planGeometry(model, {
+    op: "reparent",
+    id: mesh.id,
+    parent,
+    ...(preserve ? { preserve: { pose: {} } } : {}),
+  });
+  if (change.type !== "replaceMesh" || !change.after)
+    throw new RiloomError("INVALID_INPUT", "无法计算网格的父级绑定", {
+      objectId: mesh.id,
+    });
+  return change.after;
+}
+
+// The incoming mesh coordinates belong to the source drawing. Carry the
+// original (or pose-preserving) transform on the controller's output so a
+// rotation or cage deforms those coordinates before the parent mapping.
+export function recipeControlPair(
+  model: ProjectModel,
+  mesh: Mesh,
+  part: RecipePart,
+  step: Extract<RecipeStep, { station: "control.rotate" | "control.warp" }>,
+  parent: string | undefined,
+  id: string,
+) {
+  const drawing = model.drawItems!.find((d) => d.id === mesh.drawItemId)!;
+  const { width, height } = model.assets!.find(
+    (a) => a.id === drawing.assetId,
+  )!;
+  const placement = parent
+    ? recipeMeshBinding(model, mesh, parent, true)
+    : mesh;
+  const suffix = step.station === "control.rotate" ? " · 旋转" : " · 变形笼";
+  const common = {
+    id,
+    name:
+      Array.from(part.label.trim())
+        .slice(0, 120 - suffix.length)
+        .join("") + suffix,
+    ...(parent ? { parent } : {}),
+    algorithm: deformation as typeof deformation,
+    kernel: geometryMath as typeof geometryMath,
+    binding: placement.binding,
+    ...(placement.attachment && placement.attachment.target === undefined
+      ? { attachment: placement.attachment }
+      : {}),
+    keyforms: [],
+  };
+  const controller: Controller =
+    step.station === "control.rotate"
+      ? {
+          ...common,
+          mode: "rotate",
+          pivot: [
+            drawing.x + width * part.pivot[0],
+            drawing.y + height * part.pivot[1],
+          ],
+          angle: 0,
+          translation: [0, 0],
+        }
+      : {
+          ...common,
+          mode: "warp",
+          origin: [drawing.x, drawing.y],
+          size: [width, height],
+          columns: step.columns,
+          rows: step.rows,
+          nodes: Array.from({ length: step.columns * step.rows }, (): Vec2 => [
+            0, 0,
+          ]),
+        };
+  const child: Mesh = { ...mesh, parent: id, binding: identity() };
+  // A former handle attachment described the old chain.
+  delete child.attachment;
+  return { controller, child };
+}
+
+export function inspectRecipePose(
   model: ProjectModel,
   mesh: Mesh,
   axis: Parameter | undefined,
@@ -119,8 +213,7 @@ function inspect(
     orient(mesh.vertices[i]!, mesh.vertices[j]!, mesh.vertices[k]!),
   );
   for (let sample = 0; sample < samples; sample++) {
-    const t = samples === 1 ? 0 : sample / (samples - 1);
-    const value = axis ? (1 - t) * axis.min + t * axis.max : 0;
+    const value = recipeSampleValue(axis, samples, sample);
     const pose = axis ? { [axis.id]: value } : {};
     const { vertices } = evaluateMesh(geometryContext(model, pose), mesh);
     for (const [x, y] of vertices) {
@@ -252,11 +345,6 @@ export function executeRecipeStep({
         step.station === "control.rotate" ||
         step.station === "control.warp"
       ) {
-        const id = "control." + unique;
-        const pivot: Vec2 = [
-          drawing.x + width * part.pivot[0],
-          drawing.y + height * part.pivot[1],
-        ];
         const inserted = job.steps.some(
           (s) =>
             s.visits.some((v) => v.partId === partId) &&
@@ -270,44 +358,17 @@ export function executeRecipeStep({
         const parent = inserted
           ? existing.parent
           : (binding.parentId ?? existing.parent);
-        const suffix =
-          step.station === "control.rotate" ? " · 旋转" : " · 变形笼";
-        const common = {
-          id,
-          name:
-            Array.from(part.label.trim())
-              .slice(0, 120 - suffix.length)
-              .join("") + suffix,
-          ...(parent ? { parent } : {}),
-          algorithm: deformation as typeof deformation,
-          kernel: geometryMath as typeof geometryMath,
-          binding: identity(),
-          keyforms: [],
-        };
-        const next: Controller =
-          step.station === "control.rotate"
-            ? {
-                ...common,
-                mode: "rotate",
-                pivot,
-                angle: 0,
-                translation: [0, 0],
-              }
-            : {
-                ...common,
-                mode: "warp",
-                origin: [drawing.x, drawing.y],
-                size: [width, height],
-                columns: step.columns,
-                rows: step.rows,
-                nodes: Array.from(
-                  { length: step.columns * step.rows },
-                  (): Vec2 => [0, 0],
-                ),
-              };
+        const pair = recipeControlPair(
+          model,
+          existing,
+          part,
+          step,
+          parent,
+          "control." + unique,
+        );
         edits.push(
-          { op: "replaceController", controller: next },
-          { op: "reparent", id: meshId, parent: id, preserve: { pose: {} } },
+          { op: "replaceController", controller: pair.controller },
+          { op: "replaceMesh", mesh: pair.child },
         );
       } else if (step.station === "control.attach") {
         if (!binding.parentId)
@@ -322,10 +383,10 @@ export function executeRecipeStep({
         else visit.status = "skipped";
       } else if (step.station === "check.pose") {
         visit.status = "checked";
-        visit.check = inspect(model, existing, parameter, step);
+        visit.check = inspectRecipePose(model, existing, parameter, step);
       } else {
         edits.push(
-          keyEdit(
+          recipeKeyEdit(
             step,
             existing,
             controller,

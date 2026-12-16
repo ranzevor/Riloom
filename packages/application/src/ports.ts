@@ -60,6 +60,7 @@ export interface ProjectTransaction {
     part: Uint8Array,
   ): Uint8Array | null;
   recipeRecord(id: string): RecipeRecord | null;
+  recipeForCandidate(candidateId: string): RecipeRecord | null;
   recipeSummaries(): RecipeRunSummary[];
   recipeCount(): number;
   activeRecipes(): Pick<RecipeJob, "jobId" | "status">[];

@@ -1,9 +1,5 @@
 import { JobPool, StepWorker } from "@riloom/jobs";
-import {
-  dispatchRecipeJob,
-  type RecipeWork,
-  type RecipeOutput,
-} from "@riloom/application";
+import { dispatchRecipeJob } from "@riloom/application";
 import {
   RiloomError,
   type CommandRequest,
@@ -11,12 +7,7 @@ import {
 } from "@riloom/contracts";
 import type { SQLiteWorkspace } from "@riloom/storage";
 
-type Reply = {
-  jobId: string;
-  stepId: string;
-  leaseEpoch: number;
-  output: RecipeOutput;
-};
+import type { RecipeReply, RecipeTask } from "./recipe-worker.js";
 
 export class RecipeQueue {
   private closing = false;
@@ -49,20 +40,8 @@ export class RecipeQueue {
         "riloom.job.resume",
       ].includes(request.command)
     ) {
-      const job = receipt.result.job as
-        | {
-            kind?: string;
-            status: string;
-            storageGeneration: string;
-            jobId: string;
-          }
-        | undefined;
+      const job = receipt.result.job as { kind?: string } | undefined;
       if (job?.kind !== "recipe") return;
-      if (job.status === "paused" || job.status === "cancelled") {
-        this.pool.cancel(
-          JSON.stringify([request.projectId, job.storageGeneration, job.jobId]),
-        );
-      }
       this.wake(request.projectId, false);
     }
   }
@@ -74,10 +53,17 @@ export class RecipeQueue {
         generation: tx.state().storageGeneration,
         jobs: tx.activeRecipes(),
       }));
-    this.pool.replaceGeneration(projectId, generation);
+    // A replayed receipt describes the original request, not the current
+    // lease. Only the live project snapshot decides which jobs can run.
+    const keyFor = (jobId: string) =>
+      JSON.stringify([projectId, generation, jobId]);
+    this.pool.reconcile(
+      projectId,
+      new Set(jobs.map((job) => keyFor(job.jobId))),
+    );
     for (const job of jobs) {
       const { jobId, status } = job;
-      const key = JSON.stringify([projectId, generation, jobId]);
+      const key = keyFor(jobId);
       if (status === "pausing" || status === "cancelling")
         this.pool.cancel(key);
       else if (status !== "queued" && !(recover && status === "running"))
@@ -85,10 +71,9 @@ export class RecipeQueue {
       this.pool.enqueue(
         {
           projectId,
-          generation,
           key,
           execute: async (signal) => {
-            const worker = new StepWorker<RecipeWork, Reply>(
+            const worker = new StepWorker<RecipeTask, RecipeReply>(
               new URL("./recipe-worker.js", import.meta.url),
               signal,
             );
@@ -99,25 +84,36 @@ export class RecipeQueue {
                 this.workspace.projectGeneration(projectId) !== generation
               )
                 return;
+              const request = async (task: RecipeTask, ms: number) => {
+                const reply = await worker.run(task, ms);
+                if (
+                  reply.jobId !== jobId ||
+                  reply.leaseEpoch !== task.work.job.leaseEpoch ||
+                  reply.stepId !== task.work.stepId
+                )
+                  throw new RiloomError(
+                    "REVISION_CONFLICT",
+                    "工位执行世代或步骤已变化",
+                  );
+                return reply;
+              };
               await dispatchRecipeJob(
                 this.workspace,
                 projectId,
                 jobId,
                 async (work, ms) => {
-                  const reply = await worker.run(work, ms);
-                  if (
-                    reply.jobId !== jobId ||
-                    reply.leaseEpoch !== work.job.leaseEpoch ||
-                    reply.stepId !== work.stepId
-                  )
-                    throw new RiloomError(
-                      "REVISION_CONFLICT",
-                      "工位执行世代或步骤已变化",
-                    );
+                  const reply = await request({ work }, ms);
+                  if (!("output" in reply))
+                    throw new RiloomError("INVALID_INPUT", "工位缺少执行结果");
                   return reply.output;
                 },
                 recover,
                 () => this.closing,
+                async (work, verify, ms) => {
+                  const reply = await request({ work, verify }, ms);
+                  if (!("verified" in reply) || reply.verified !== true)
+                    throw new RiloomError("INVALID_INPUT", "工位缺少复算结果");
+                },
               );
             } finally {
               await worker.close();

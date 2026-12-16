@@ -13,7 +13,6 @@ import {
   type RecipeJob,
   type RecipeRunArgs,
   type RecipeSource,
-  type RecipeOrigin,
 } from "@riloom/contracts";
 import { canonicalJson, changeBlobs, replayChanges } from "@riloom/core";
 import { planRecipe } from "@riloom/plugin-api";
@@ -28,7 +27,12 @@ import type {
   WorkspacePersistence,
 } from "./ports.js";
 import { hashValue, sameHash } from "./preconditions.js";
-import { recipeVerifier } from "./recipe-results.js";
+import {
+  matchesRecipeCandidate,
+  recipeOrigin,
+  recipeVerifier,
+  verifyRecipeMeasurements,
+} from "./recipe-results.js";
 import { publishCandidate } from "./comparison.js";
 
 export function recipePlan(
@@ -237,43 +241,11 @@ export function controlRecipe(
   return { jobId: job.jobId, jobVersion: job.jobVersion, job };
 }
 
-function origin(job: RecipeJob): RecipeOrigin {
-  const { recipe, recordVersion } = job.source.saved;
-  return {
-    jobId: job.jobId,
-    recipeId: recipe.id,
-    name: recipe.name,
-    recipeVersion: recordVersion,
-    executorVersion: job.executorVersion,
-    inputHash: job.inputHash,
-  };
-}
 function invalid(): never {
   throw new RiloomError(
     "DATA_CORRUPT",
     "批次来源、步骤或候选与已保存的配方不一致",
   );
-}
-export function verifyRecipeCandidate(
-  tx: ProjectTransaction,
-  candidate: Candidate,
-  draft: Draft,
-) {
-  if (!candidate.recipe) return;
-  const record = tx.recipeRecord(candidate.recipe.jobId);
-  const job = record?.job;
-  if (
-    !job ||
-    job.status !== "succeeded" ||
-    !job.result ||
-    !("candidateId" in job.result) ||
-    job.result.candidateId !== candidate.candidateId ||
-    job.result.draftId !== draft.draftId ||
-    job.result.draftVersion !== draft.draftVersion ||
-    canonicalJson(candidate.recipe) !== canonicalJson(origin(job)) ||
-    canonicalJson(draft.changes) !== canonicalJson(candidate.changes)
-  )
-    invalid();
 }
 
 function replay(job: RecipeJob, base: ProjectModel, changes: Change[]) {
@@ -378,16 +350,7 @@ export function checkRecipeRecord(
       invalid();
     if ("candidateId" in job.result) {
       const c = tx.candidate(job.result.candidateId);
-      if (
-        !c ||
-        c.draftId !== job.result.draftId ||
-        c.draftVersion !== job.result.draftVersion ||
-        c.sourceRevision !== source.revision ||
-        !sameHash(c.sourceStateHash, source.stateHash) ||
-        !c.recipe ||
-        canonicalJson(c.recipe) !== canonicalJson(origin(job))
-      )
-        invalid();
+      if (!c || !matchesRecipeCandidate(job, c)) invalid();
       changes = c.changes;
     } else if (job.result.unchanged !== true) invalid();
   } else if (job.result || job.steps.length >= stepIds(job).length) invalid();
@@ -480,10 +443,15 @@ function publish(
     changes,
     inverseChanges: inverse,
     status: "ready",
-    recipe: origin(job),
+    recipe: recipeOrigin(job),
   };
   publishCandidate(tx, job.rootOperationId, candidate);
-  job.result = { draftId, draftVersion, candidateId };
+  job.result = {
+    draftId,
+    draftVersion,
+    candidateId,
+    changesHash: hashValue(changes),
+  };
 }
 
 // Only pure, versioned steps are resumed. A new lease fences all results of
@@ -495,6 +463,11 @@ export async function dispatchRecipeJob(
   run: (work: RecipeWork, remainingMs: number) => Promise<RecipeOutput>,
   recover = false,
   stopping = () => false,
+  verifyMeasurements: (
+    work: RecipeWork,
+    output: RecipeOutput,
+    remainingMs: number,
+  ) => void | Promise<void> = verifyRecipeMeasurements,
 ) {
   const lease = workspace.openProject(projectId).write((tx) => {
     const record = tx.recipeRecord(jobId);
@@ -533,7 +506,15 @@ export async function dispatchRecipeJob(
     const stepId = ids[job.steps.length]!;
     let output: RecipeOutput | undefined, failure: unknown;
     try {
-      output = await run({ model, job, stepId }, remaining(job));
+      const work = { model, job, stepId };
+      const produced = await run(work, remaining(job));
+      if (stopping()) return;
+      remaining(job);
+      verify(job.steps.length, produced);
+      const step = job.source.saved.recipe.steps.find((s) => s.id === stepId)!;
+      if (step.station === "mesh.contour" || step.station === "check.pose")
+        await verifyMeasurements(work, produced, remaining(job));
+      output = produced;
     } catch (error) {
       failure = error;
     }
@@ -568,7 +549,6 @@ export async function dispatchRecipeJob(
             );
           remaining(saved);
           if (!sameHash(saved.inputHash, job.inputHash)) invalid();
-          verify(saved.steps.length, output);
           const result = replay(saved, model, output.changes);
           const changes = [...record.changes, ...output.changes];
           const updated = {

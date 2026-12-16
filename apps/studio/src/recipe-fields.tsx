@@ -91,8 +91,12 @@ export function boundPart(
   if (active) return { ...active, drawingId };
   const source = view.definition.source;
   const original = source?.bindings.find((b) => b.partId === partId);
-  if (!source || source.projectId === projectId)
-    return { ...original, partId, drawingId };
+  if (!original) return { partId, drawingId };
+  if ((original.projectId ?? source?.projectId) === projectId) {
+    const link = { ...original, partId, drawingId };
+    delete link.projectId;
+    return link;
+  }
   // Empty selections are local to the form. Only a deliberate choice can
   // reuse a controller or parameter from another project, even with equal ids.
   return {
@@ -696,29 +700,36 @@ function Available({
   const link = bindings.find((b) => b.partId === part?.id);
   const entries = useMemo(() => {
     if (!open || !part || !link) return [];
-    // Project this one slot through the actual plan rules. Other slots may
-    // still be unbound while a recipe is being adapted to a new project.
-    const copy: StationRecipe = {
-      ...recipe,
-      parts: [part],
-      steps: recipe.steps.map((s) => {
-        const one = {
-          ...s,
-          enabled: s.enabled && (!s.parts || s.parts.includes(part.id)),
+    // Once bindings are complete, include effects of other parts on shared
+    // controls and the common budget when proposing a single-part step.
+    const complete = recipe.parts.every((p) =>
+      bindings.some(
+        (b) => b.partId === p.id && b.parameterId !== "" && b.parentId !== "",
+      ),
+    );
+    const copy: StationRecipe = complete
+      ? { ...recipe }
+      : {
+          ...recipe,
+          parts: [part],
+          steps: recipe.steps.map((s) => {
+            const one = {
+              ...s,
+              enabled: s.enabled && (!s.parts || s.parts.includes(part.id)),
+            };
+            delete one.parts;
+            return one;
+          }),
         };
-        delete one.parts;
-        return one;
-      }),
-    };
     delete copy.source;
     let id = "preview";
     while (copy.steps.some((s) => s.id === id)) id += ".";
     return stations.map((station) => {
-      const step = newStep(station, id);
+      const step = { ...newStep(station, id), parts: [part.id] };
       try {
         const plan = planRecipe(
           { ...copy, steps: [...copy.steps, step] },
-          [link],
+          complete ? bindings : [link],
           model,
         );
         if (plan.operations.some((op) => op.stepId === id)) return { station };
@@ -734,7 +745,7 @@ function Available({
         };
       }
     });
-  }, [open, part, link, recipe, stations, model]);
+  }, [open, part, link, bindings, recipe, stations, model]);
   const available = entries.filter((item) => !item.reason);
   const chosen = showAll ? entries : available;
   return (
