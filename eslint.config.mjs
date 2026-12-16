@@ -4,6 +4,8 @@ import ts from "typescript-eslint";
 const boundaries = {
   "packages/contracts": [],
   "packages/core": ["contracts"],
+  "packages/jobs": ["contracts"],
+  "packages/plugin-api": ["contracts"],
   "packages/image": ["contracts"],
   "packages/evaluation": ["contracts", "core"],
   "packages/authoring": ["contracts", "core", "evaluation"],
@@ -11,6 +13,7 @@ const boundaries = {
   "adapters/psd": ["application", "contracts"],
   "packages/renderer": ["contracts", "core", "evaluation"],
   "packages/application": [
+    "plugin-api",
     "contracts",
     "core",
     "image",
@@ -20,8 +23,16 @@ const boundaries = {
   "packages/platform": ["contracts"],
   "packages/storage": ["application", "contracts", "core", "platform"],
   "packages/sdk": ["contracts", "platform"],
-  "apps/studio": ["contracts", "core", "renderer", "authoring", "evaluation"],
+  "apps/studio": [
+    "plugin-api",
+    "contracts",
+    "core",
+    "renderer",
+    "authoring",
+    "evaluation",
+  ],
   "apps/service": [
+    "jobs",
     "application",
     "contracts",
     "image-provider",

@@ -33,6 +33,7 @@ import {
   type ProjectState,
   type Receipt,
   type RegisteredProject,
+  type StationRecipe,
 } from "@riloom/contracts";
 import {
   applyChanges,
@@ -54,6 +55,8 @@ import {
   type ProjectTransaction,
   type WorkspacePersistence,
   type WorkspaceOperation,
+  type RecipeRecord,
+  checkRecipeRecord,
 } from "@riloom/application";
 import {
   OwnerLock,
@@ -79,6 +82,19 @@ import {
   checkStoredJobs,
 } from "./paint.js";
 
+import {
+  readRecord,
+  readBatches,
+  countBatches,
+  activeBatches,
+  storeRecord,
+  readRecipe,
+  recipeList,
+  storeRecipe,
+  hasRecipeJobs,
+} from "./recipe.js";
+
+const projectDbVersion = 4;
 const applicationId = 0x52494c4d;
 function parse<T>(value: string): T {
   try {
@@ -90,7 +106,7 @@ function parse<T>(value: string): T {
 function database(
   filename: string,
   initialize: boolean,
-  maxVersion = 3,
+  maxVersion = projectDbVersion,
   readOnly = false,
 ): DatabaseSync {
   if (!initialize && !existsSync(filename))
@@ -225,6 +241,27 @@ class ProjectTransactionImpl
   ) {
     super(db);
   }
+  recipeRecord(id: string) {
+    return readRecord(this.db, id);
+  }
+  recipeForCandidate(candidateId: string) {
+    return readRecord(this.db, candidateId, "candidate");
+  }
+  recipeForDraft(draftId: string) {
+    return readRecord(this.db, draftId, "draft");
+  }
+  recipeSummaries() {
+    return readBatches(this.db);
+  }
+  recipeCount() {
+    return countBatches(this.db);
+  }
+  activeRecipes() {
+    return activeBatches(this.db);
+  }
+  saveRecipeRecord(record: RecipeRecord) {
+    storeRecord(this.db, record);
+  }
   blobs(): BlobRef[] {
     if (
       !this.db
@@ -277,6 +314,17 @@ class ProjectTransactionImpl
       .prepare("UPDATE meta SET value=? WHERE key=?")
       .run(canonicalJson(value), key);
   }
+  // A response file can span many frames. Checking its generation should
+  // never deserialize the project and the last undo group for every part.
+  storageGeneration(): string {
+    const generation = this.get<string>("storageGeneration");
+    if (
+      typeof generation !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(generation)
+    )
+      throw new RiloomError("DATA_CORRUPT", "工程修订或存储世代记录无效");
+    return generation;
+  }
   state(): ProjectState {
     const model = this.get<ProjectModel>("model");
     if (!model || typeof model !== "object")
@@ -295,7 +343,7 @@ class ProjectTransactionImpl
     if (!sameHash(hashValue(model), stateHash))
       throw new RiloomError("DATA_CORRUPT", "工程状态与记录不一致");
     const revision = this.get<number>("revision"),
-      storageGeneration = this.get<string>("storageGeneration");
+      storageGeneration = this.storageGeneration();
     for (const key of [
       "revision",
       "historyVersion",
@@ -307,18 +355,16 @@ class ProjectTransactionImpl
         throw new RiloomError("DATA_CORRUPT", "工程版本记录无效");
     }
     if (
-      typeof storageGeneration !== "string" ||
-      !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(storageGeneration) ||
       revision !==
-        Number(
-          (
-            this.db
-              .prepare(
-                "SELECT COALESCE(MAX(revision),0) AS revision FROM revisions",
-              )
-              .get() as { revision: number }
-          ).revision,
-        )
+      Number(
+        (
+          this.db
+            .prepare(
+              "SELECT COALESCE(MAX(revision),0) AS revision FROM revisions",
+            )
+            .get() as { revision: number }
+        ).revision,
+      )
     ) {
       throw new RiloomError("DATA_CORRUPT", "工程修订或存储世代记录无效");
     }
@@ -335,8 +381,8 @@ class ProjectTransactionImpl
         ).seq,
       ),
       historyVersion: this.get("historyVersion"),
-      undoGroupId: this.historyGroup("undo")?.id ?? null,
-      redoGroupId: this.historyGroup("redo")?.id ?? null,
+      undoGroupId: this.historyId("undo"),
+      redoGroupId: this.historyId("redo"),
     };
   }
   requiresStorageGeneration(): boolean {
@@ -420,14 +466,18 @@ class ProjectTransactionImpl
     const row = this.db
       .prepare("SELECT data FROM candidates WHERE id=?")
       .get(id) as { data: string } | undefined;
-    return row ? parse(row.data) : null;
+    if (!row) return null;
+    const candidate = parse<Candidate>(row.data);
+    if (candidate?.candidateId !== id)
+      throw new RiloomError("DATA_CORRUPT", "候选标识与工程记录不一致");
+    return candidate;
   }
   candidateSummaries(includeDrafts: boolean) {
     // Keep large ChangeSets out of the list response, including for superseded versions.
-    const items = this.db
+    const rows = this.db
       .prepare(
         `
-      SELECT c.id AS candidateId, d.id AS draftId,
+      SELECT c.id AS candidateId, d.id AS draftId, json_extract(c.data, '$.recipe') AS recipeJson,
         json_extract(c.data, '$.draftVersion') AS draftVersion,
         json_extract(d.data, '$.draftVersion') AS currentDraftVersion,
         json_extract(d.data, '$.draftStatus') AS draftStatus,
@@ -439,7 +489,15 @@ class ProjectTransactionImpl
       FROM candidates c JOIN drafts d ON d.id = json_extract(c.data, '$.draftId')
     `,
       )
-      .all() as unknown as CandidateSummary[];
+      .all() as unknown as (CandidateSummary & { recipeJson: string | null })[];
+    const items: CandidateSummary[] = rows.map(({ recipeJson, ...row }) =>
+      recipeJson
+        ? {
+            ...row,
+            recipe: parse<NonNullable<CandidateSummary["recipe"]>>(recipeJson),
+          }
+        : row,
+    );
     // The store retains candidate and draft rows. A candidate can leave the
     // active set only once. Count those transitions separately from changes
     // to a draft's display fields and unrelated project or job events.
@@ -511,25 +569,29 @@ class ProjectTransactionImpl
       );
     return Number(result.lastInsertRowid);
   }
-  historyGroup(direction: "undo" | "redo"): HistoryGroup | null {
+  private historyId(direction: "undo" | "redo"): string | null {
     const cursor = this.get<number>("historyCursor");
     const row = this.db
       .prepare(
         direction === "undo"
-          ? "SELECT * FROM history_groups WHERE active=1 AND ordinal=?"
-          : "SELECT * FROM history_groups WHERE active=1 AND ordinal>? ORDER BY ordinal LIMIT 1",
+          ? "SELECT id FROM history_groups WHERE active=1 AND ordinal=?"
+          : "SELECT id FROM history_groups WHERE active=1 AND ordinal>? ORDER BY ordinal LIMIT 1",
       )
-      .get(cursor) as
-      | { id: string; ordinal: number; changes: string; inverse: string }
-      | undefined;
-    return row
-      ? {
-          id: row.id,
-          ordinal: row.ordinal,
-          changes: parse(row.changes),
-          inverse: parse(row.inverse),
-        }
-      : null;
+      .get(cursor) as { id: string } | undefined;
+    return row?.id ?? null;
+  }
+  historyGroup(direction: "undo" | "redo"): HistoryGroup | null {
+    const id = this.historyId(direction);
+    if (id === null) return null;
+    const row = this.db
+      .prepare("SELECT ordinal,changes,inverse FROM history_groups WHERE id=?")
+      .get(id) as { ordinal: number; changes: string; inverse: string };
+    return {
+      id,
+      ordinal: row.ordinal,
+      changes: parse(row.changes),
+      inverse: parse(row.inverse),
+    };
   }
   apply(
     model: ProjectModel,
@@ -549,14 +611,11 @@ class ProjectTransactionImpl
     this.set("model", { ...model, parameters: [] });
     this.set("revision", revision);
     this.set("stateHash", hashValue(model));
+    const forwardJson = canonicalJson(changes);
+    const inverseJson = canonicalJson(inverse);
     this.db
       .prepare("INSERT INTO revisions VALUES (?,?,?,?)")
-      .run(
-        revision,
-        operationId,
-        canonicalJson(changes),
-        canonicalJson(inverse),
-      );
+      .run(revision, operationId, forwardJson, inverseJson);
     if (navigation) {
       const cursor =
         navigation.direction === "redo"
@@ -586,12 +645,7 @@ class ProjectTransactionImpl
       );
       this.db
         .prepare("INSERT INTO history_groups VALUES (?,?,1,?,?)")
-        .run(
-          randomUUID(),
-          ordinal,
-          canonicalJson(changes),
-          canonicalJson(inverse),
-        );
+        .run(randomUUID(), ordinal, forwardJson, inverseJson);
       this.set("historyCursor", ordinal);
     }
     this.set("historyVersion", this.get<number>("historyVersion") + 1);
@@ -635,11 +689,22 @@ function validateStoredProject(
     )
       expectedTables.push("blobs");
     if (hasPaintTables(db)) expectedTables.push(...paintTables);
+    const recipes = hasRecipeJobs(db);
+    if (recipes) expectedTables.push("recipe_jobs");
     const definitions = db
       .prepare(
-        "SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+        "SELECT type,name,tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
       )
-      .all() as { type: string; name: string }[];
+      .all()
+      .filter(
+        (row) =>
+          !(
+            recipes &&
+            row.type === "index" &&
+            row.tbl_name === "recipe_jobs" &&
+            row.name === "recipe_candidate"
+          ),
+      ) as { type: string; name: string }[];
     if (
       definitions.some(
         (item) => item.type !== "table" || !expectedTables.includes(item.name),
@@ -758,6 +823,16 @@ function validateStoredProject(
         !["ready", "applied"].includes(candidate.status)
       )
         throw new RiloomError("DATA_CORRUPT", "候选状态无效");
+      if (candidate.recipe) {
+        const job = tx.recipeRecord(candidate.recipe.jobId)?.job;
+        if (
+          !job ||
+          !job.result ||
+          !("candidateId" in job.result) ||
+          job.result.candidateId !== candidate.candidateId
+        )
+          throw new RiloomError("DATA_CORRUPT", "配方候选缺少对应批次");
+      }
       if (draft.kind === "opening")
         validateOpeningCandidate(
           tx,
@@ -791,9 +866,12 @@ function validateStoredProject(
         (!["succeeded", "failed"].includes(receipt.status) &&
           !(
             receipt.status === "accepted" &&
-            receipt.command === "riloom.authoring.paint.run" &&
-            tx.paintJob(receipt.result.jobId as string)?.rootOperationId ===
-              receipt.operationId
+            ((receipt.command === "riloom.authoring.paint.run" &&
+              tx.paintJob(receipt.result.jobId as string)?.rootOperationId ===
+                receipt.operationId) ||
+              (receipt.command === "riloom.authoring.recipe.run" &&
+                tx.recipeRecord(receipt.result.jobId as string)?.job
+                  .rootOperationId === receipt.operationId))
           )) ||
         !sameHash(receipt.inputHash, receipt.inputHash) ||
         !/^[a-f0-9]{64}$/.test(receipt.inputHash.digest)
@@ -802,6 +880,12 @@ function validateStoredProject(
       tx.requireBlobs(receipt.artifactRefs ?? []);
     }
     checkStoredJobs(tx, state.model.projectId);
+    for (const job of tx.recipeSummaries())
+      checkRecipeRecord(
+        tx,
+        tx.recipeRecord(job.jobId)!,
+        models.get(job.sourceRevision),
+      );
     for (const row of db
       .prepare("SELECT changes,inverse FROM history_groups")
       .all() as { changes: string; inverse: string }[]) {
@@ -945,7 +1029,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
       ? privateDirectory(options.lockDirectory)
       : identityLockDirectory();
     const filename = path.join(this.root, "workspace.sqlite");
-    this.db = database(filename, true, 2);
+    this.db = database(filename, true, 3);
     try {
       if (!this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
         this.options.checkpoint?.("workspace-db-created");
@@ -1033,6 +1117,30 @@ export class SQLiteWorkspace implements WorkspacePersistence {
       .prepare("SELECT data FROM operations WHERE request_id=?")
       .get(requestId) as { data: string } | undefined;
     return row ? parse(row.data) : null;
+  }
+  recipe(id: string) {
+    return readRecipe(this.db, id);
+  }
+  recipes() {
+    return transaction(this.db, false, () => recipeList(this.db));
+  }
+  changeRecipe(
+    input: WorkspaceOperation,
+    recipe: StationRecipe | null,
+    error?: RiloomError,
+  ): Receipt {
+    return transaction(this.db, true, () => {
+      const previous = this.receipt(input.request.requestId);
+      if (previous) {
+        if (!sameHash(previous.inputHash, input.inputHash))
+          throw new RiloomError(
+            "REQUEST_ID_REUSED",
+            "请求标识已用于另一组输入",
+          );
+        return previous;
+      }
+      return storeRecipe(this.db, this.workspaceId, input, recipe, error);
+    });
   }
   private target(directory: string): string {
     if (
@@ -1292,7 +1400,12 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     state: ProjectState;
   } {
     const manifest = readBackup(directory),
-      db = database(path.join(directory, "project.sqlite"), false, 3, true);
+      db = database(
+        path.join(directory, "project.sqlite"),
+        false,
+        projectDbVersion,
+        true,
+      );
     try {
       const state = transaction(db, false, () =>
         validateStoredProject(db, directory),
@@ -1336,7 +1449,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
       db = database(
         path.join(this.target(row.directory), "project.sqlite"),
         false,
-        3,
+        projectDbVersion,
         true,
       );
       const state = transaction(db, false, () =>
@@ -1606,7 +1719,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
                 "工程已变化，请重新创建备份",
               );
             project.db.prepare("VACUUM main INTO ?").run(partial);
-            const copy = database(partial, false, 3, true);
+            const copy = database(partial, false, projectDbVersion, true);
             let captured: ProjectState;
             let references: BlobRef[];
             try {
@@ -1804,6 +1917,12 @@ export class SQLiteWorkspace implements WorkspacePersistence {
   }
 
   projectsWithPaintJobs(): string[] {
+    return this.projectsWithJobs("paint");
+  }
+  projectsWithRecipeJobs(): string[] {
+    return this.projectsWithJobs("recipe");
+  }
+  private projectsWithJobs(kind: "paint" | "recipe"): string[] {
     const pending: string[] = [];
     for (const { projectId, directory } of this.listProjects().items) {
       let db: DatabaseSync | undefined;
@@ -1811,18 +1930,15 @@ export class SQLiteWorkspace implements WorkspacePersistence {
         db = database(
           path.join(this.target(directory), "project.sqlite"),
           false,
-          3,
+          projectDbVersion,
           true,
         );
-        if (
-          hasPaintTables(db) &&
-          db
-            .prepare(
-              "SELECT 1 FROM paint_jobs WHERE json_extract(data,'$.status') IN ('queued','running','cancelling') LIMIT 1",
-            )
-            .get()
-        )
-          pending.push(projectId);
+        const table = kind === "paint" ? hasPaintTables(db) : hasRecipeJobs(db);
+        const sql =
+          kind === "paint"
+            ? "SELECT 1 FROM paint_jobs WHERE json_extract(data,'$.status') IN ('queued','running','cancelling') LIMIT 1"
+            : "SELECT 1 FROM recipe_jobs WHERE json_extract(job,'$.status') IN ('queued','running','pausing','cancelling') LIMIT 1";
+        if (table && db.prepare(sql).get()) pending.push(projectId);
       } catch {
         // Opening the affected project reports its own read/ownership error.
         // Other projects can still recover their independent queues.
@@ -1849,9 +1965,7 @@ export class SQLiteWorkspace implements WorkspacePersistence {
     return database;
   }
   projectGeneration(projectId: string): string {
-    return this.openProject(projectId).read(
-      (tx) => tx.state().storageGeneration,
-    );
+    return this.openProject(projectId).read((tx) => tx.storageGeneration());
   }
   close(): void {
     for (const project of this.opened.values()) project.close();

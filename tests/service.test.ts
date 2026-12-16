@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { once, EventEmitter } from "node:events";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,14 +11,19 @@ import {
   type RunningService,
 } from "../apps/service/dist/index.js";
 import { RiloomClient } from "../packages/sdk/dist/index.js";
+import { Application } from "../packages/application/dist/index.js";
+import { RiloomError } from "../packages/contracts/dist/index.js";
 import {
   connectPipe,
   FramedConnection,
   maxFrameBytes,
+  ResponseFiles,
+  readResponseFile,
   OwnerLock,
   type Wire,
 } from "../packages/platform/dist/index.js";
 import {
+  fixture,
   temporaryDirectory,
   removeDirectory,
   request,
@@ -641,6 +646,172 @@ describe("workspace service transports", () => {
 });
 
 describe("internal framing", () => {
+  it("reassembles an apply, its replay and the stored receipt through the SDK without advancing twice", async () => {
+    const f = fixture();
+    try {
+      const { projectId } = f.create();
+      const draft = success(
+        f.save(projectId, [{ type: "addParameter", after: parameter() }]),
+      ).result.draft as Draft;
+      const submit = f.applyRequest(
+        projectId,
+        draft,
+        f.prepare(projectId, draft),
+      );
+      f.close();
+      const running = await startService({
+        workspace: f.directory,
+        storage: { lockDirectory: f.lockDirectory },
+      });
+      try {
+        const client = await RiloomClient.connect(f.directory);
+        const original = FramedConnection.prototype.send;
+        let references = 0;
+        // Exercise negotiation and retrieval with the real service. Only the
+        // inline/file boundary is forced here; the size test uses a 24 MiB frame.
+        const transport = vi
+          .spyOn(FramedConnection.prototype, "send")
+          .mockImplementation(function (
+            this: FramedConnection,
+            message,
+            oversized,
+          ) {
+            if (oversized) {
+              references++;
+              return oversized(Buffer.from(JSON.stringify(message)));
+            }
+            return original.call(this, message);
+          });
+        try {
+          const applied = success(await client.execute(submit));
+          expect(applied.afterRevision).toBe(1);
+          expect(await client.execute(submit)).toEqual(applied);
+          const saved = success(
+            await client.execute(
+              request(
+                "riloom.project.getOperation",
+                { requestId: submit.requestId },
+                { projectId },
+              ),
+            ),
+          );
+          expect(saved.result.operation).toEqual(applied);
+          expect(references).toBe(3);
+          expect(
+            success(
+              await client.execute(
+                request("riloom.project.get", {}, { projectId }),
+              ),
+            ).result.project,
+          ).toMatchObject({ revision: 1 });
+        } finally {
+          transport.mockRestore();
+          client.close();
+        }
+      } finally {
+        await running.close();
+      }
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it("delivers an oversized response by reference and checks identity, order and UTF-8 across parts", async () => {
+    const wire = new EventEmitter() as Wire;
+    const connection = new FramedConnection(wire);
+    const files = new ResponseFiles();
+    const other = new ResponseFiles();
+    const head = { kind: "response", id: "large-apply", ok: true };
+    const prefix = JSON.stringify({ ...head, value: "" }).indexOf('""') + 1;
+    const text =
+      "a".repeat(1024 * 1024 - 1 - prefix) +
+      "纸舟" +
+      "b".repeat(maxFrameBytes - 1024 * 1024);
+    const message = { ...head, value: text };
+    let checks = 0;
+    try {
+      await expect(connection.send(message)).rejects.toThrow(
+        "Frame exceeds limit",
+      );
+      let recovered: unknown;
+      await connection.send(message, async (bytes) => {
+        const ref = files.register(bytes, () => {
+          checks++;
+        });
+        expect(ref.bytes).toBeGreaterThan(maxFrameBytes);
+        const first = { fileId: ref.fileId, offset: 0 };
+        await expect(other.read(first)).rejects.toMatchObject({
+          code: "NOT_FOUND",
+        });
+        await expect(files.read({ ...first, offset: 1 })).rejects.toMatchObject(
+          { code: "INVALID_INPUT" },
+        );
+        recovered = await readResponseFile(ref, head.id, (part) =>
+          files.read(part),
+        );
+        await expect(files.read(first)).rejects.toMatchObject({
+          code: "NOT_FOUND",
+        });
+      });
+      expect(recovered === text).toBe(true);
+      expect(checks).toBeGreaterThan(1);
+      const small = Buffer.from(JSON.stringify({ ...head, value: "原操作" }));
+      const register = () => files.register(small, () => {});
+      await expect(
+        readResponseFile(register(), "another", (part) => files.read(part)),
+      ).rejects.toMatchObject({ code: "EFFECT_UNRESOLVED" });
+      await expect(
+        readResponseFile(
+          { ...register(), sha256: "0".repeat(64) },
+          head.id,
+          (part) => files.read(part),
+        ),
+      ).rejects.toMatchObject({ code: "EFFECT_UNRESOLVED" });
+      const left = register();
+      files.close();
+      await expect(
+        files.read({ fileId: left.fileId, offset: 0 }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    } finally {
+      files.close();
+      other.close();
+    }
+  });
+
+  it("rolls back an apply that cannot return a receipt to an inline-only client", async () => {
+    const f = fixture();
+    try {
+      const { projectId } = f.create();
+      const app = new Application(f.store, "service", "test-cursor");
+      const draft = success(
+        f.save(projectId, [{ type: "addParameter", after: parameter() }]),
+      ).result.draft as Draft;
+      const candidate = f.prepare(projectId, draft);
+      const input = f.applyRequest(projectId, draft, candidate);
+      const before = f.project(projectId);
+      const failed = await app.executeWithWorker(
+        input,
+        async () => {
+          throw new Error("unexpected worker");
+        },
+        () => {},
+        (receipt) => {
+          expect(receipt.afterRevision).toBe(before.revision + 1);
+          throw new RiloomError("RESOURCE_LIMIT", "回执超出可用帧");
+        },
+      );
+      expect(failed.error?.code).toBe("RESOURCE_LIMIT");
+      expect(f.execute(input)).toEqual(failed);
+      expect(f.project(projectId)).toEqual(before);
+      const accepted = success(
+        f.execute(f.applyRequest(projectId, draft, candidate)),
+      );
+      expect(accepted.afterRevision).toBe(before.revision + 1);
+    } finally {
+      f.dispose();
+    }
+  });
+
   it("accepts fragmented frames and rejects oversized or invalid UTF-8 input", async () => {
     class TestWire extends EventEmitter {
       peerPid = process.pid;

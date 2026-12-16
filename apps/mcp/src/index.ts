@@ -41,6 +41,7 @@ export async function runMcp(client: RiloomClient): Promise<Server> {
             command.kind === "apply" ||
             name === "riloom.project.restore" ||
             name === "riloom.project.discardDraft" ||
+            name === "riloom.authoring.recipe.delete" ||
             name === "riloom.job.cancel",
           idempotentHint: true,
           openWorldHint: false,

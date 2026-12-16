@@ -14,15 +14,20 @@ import { fileURLToPath } from "node:url";
 import { Application } from "@riloom/application";
 import { ArtworkWorkers } from "./artwork-workers.js";
 import { PaintQueue } from "./paint-queue.js";
+import { RecipeQueue } from "./recipe-queue.js";
 import { decodePsd } from "@riloom/psd";
 import {
   commands,
   RiloomError,
   validateRequest,
   type Session,
+  type Receipt,
 } from "@riloom/contracts";
 import {
   FramedConnection,
+  ResponseFiles,
+  responseFileProtocol,
+  maxFrameBytes,
   listenPipe,
   OwnerLock,
   privateDirectory,
@@ -55,6 +60,17 @@ const equal = (a: string, b: string) => {
     y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
 };
+function responseProjectId(receipt: Receipt) {
+  // A workspace operation lookup wraps the original restoration receipt.
+  const operation =
+    receipt.command === "riloom.workspace.getOperation"
+      ? (receipt.result.operation as Receipt)
+      : receipt;
+  const project = operation.result.project as
+    { model: { projectId: string } } | undefined;
+  return operation.scope.projectId ?? project?.model?.projectId;
+}
+
 function failure(error: unknown) {
   return error instanceof RiloomError
     ? { code: error.code, message: error.message, details: error.details }
@@ -162,7 +178,12 @@ export async function startService(
   };
   const workers = new ArtworkWorkers();
   const paintQueue = new PaintQueue(workspace, workers);
-  const execute = async (grant: Grant, value: unknown) => {
+  const recipeQueue = new RecipeQueue(workspace);
+  const execute = async (
+    grant: Grant,
+    value: unknown,
+    checkDelivery?: (receipt: Receipt) => void,
+  ) => {
     validGrant(grant.token);
     const request = validateRequest(value);
     if (!grant.allowedCommands.includes(request.command))
@@ -177,6 +198,7 @@ export async function startService(
         validGrant(grant.token);
         checkProject(grant, request.projectId!);
       },
+      checkDelivery,
     );
     if (
       request.command === "riloom.project.open" &&
@@ -188,6 +210,7 @@ export async function startService(
         project.storageGeneration;
     }
     paintQueue.observe(request, receipt);
+    recipeQueue.observe(request, receipt);
     return receipt;
   };
   const browserLink = () => {
@@ -206,11 +229,14 @@ export async function startService(
         return;
       }
       const framed = new FramedConnection(wire);
+      const files = new ResponseFiles();
+      let supportsFiles = false;
       wires.add(framed);
       let challenge: string | undefined, grant: Grant | undefined;
       const handshakeTimer = setTimeout(() => framed.close(), 10000);
       framed.on("close", () => {
         clearTimeout(handshakeTimer);
+        files.close();
         wires.delete(framed);
         if (grant) grants.delete(grant.token);
       });
@@ -233,6 +259,7 @@ export async function startService(
               framed.close();
               return;
             }
+            supportsFiles = input.responseFiles === responseFileProtocol;
             challenge = secret();
             await framed.send({ kind: "challenge", nonce: challenge });
             return;
@@ -247,6 +274,7 @@ export async function startService(
             clearTimeout(handshakeTimer);
             await framed.send({
               kind: "ready",
+              ...(supportsFiles ? { responseFiles: responseFileProtocol } : {}),
               session: grant.token,
               workspaceId: workspace.workspaceId,
               generation,
@@ -265,14 +293,58 @@ export async function startService(
           }
           try {
             validGrant(grant.token);
-            if (input.method === "command")
+            if (input.method === "command") {
+              const session = grant;
+              const header = { kind: "response", id: input.id, ok: true };
+              const value = await execute(
+                session,
+                input.body,
+                supportsFiles
+                  ? undefined
+                  : (receipt) => {
+                      if (
+                        Buffer.byteLength(
+                          JSON.stringify({ ...header, value: receipt }),
+                        ) > maxFrameBytes
+                      )
+                        throw new RiloomError(
+                          "RESOURCE_LIMIT",
+                          "当前客户端只能接收单帧回执，请使用支持响应文件的客户端",
+                        );
+                    },
+              );
+              await framed.send({ ...header, value }, async (bytes) => {
+                if (!supportsFiles)
+                  throw new RiloomError(
+                    "EFFECT_UNRESOLVED",
+                    "结果超过单帧上限，请用支持响应文件的客户端核对原请求",
+                    { requestId: value.requestId },
+                  );
+                const projectId = responseProjectId(value);
+                const storage = projectId
+                  ? workspace.projectGeneration(projectId)
+                  : undefined;
+                const file = files.register(bytes, () => {
+                  validGrant(session.token);
+                  if (
+                    projectId &&
+                    workspace.projectGeneration(projectId) !== storage
+                  )
+                    throw new RiloomError(
+                      "PERMISSION_DENIED",
+                      "响应所属工程已恢复，请重新读取",
+                    );
+                });
+                await framed.send({ ...header, file });
+              });
+            } else if (input.method === "response.read" && supportsFiles) {
               await framed.send({
                 kind: "response",
                 id: input.id,
                 ok: true,
-                value: await execute(grant, input.body),
+                value: await files.read(input.body),
               });
-            else if (input.method === "browser")
+            } else if (input.method === "browser")
               await framed.send({
                 kind: "response",
                 id: input.id,
@@ -574,6 +646,7 @@ export async function startService(
   }
   origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
   paintQueue.start();
+  recipeQueue.start();
   markReady();
   let closePromise: Promise<void> | undefined;
   function close(): Promise<void> {
@@ -582,7 +655,7 @@ export async function startService(
   async function closeActual(): Promise<void> {
     stopping = true;
     grants.clear();
-    await paintQueue.close();
+    await Promise.all([paintQueue.close(), recipeQueue.close()]);
     await workers.close();
     tickets.clear();
     for (const timer of eventTimers) clearInterval(timer);

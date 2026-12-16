@@ -19,14 +19,17 @@ import { BackupPanel } from "./backup-panel.js";
 import { PaintButton, PaintDialog } from "./paint-panel.js";
 import type { PaintSession } from "./paint-session.js";
 import type { CandidateSession } from "./candidate-session.js";
+import type { RecipeSession } from "./recipe-session.js";
 import "./style.css";
 
+const RecipePanel = lazy(() => import("./recipe-panel.js"));
 const CandidatePanel = lazy(() => import("./candidate-panel.js"));
 const OpeningPanel = lazy(() => import("./opening-panel.js"));
 const GeometryPanel = lazy(() => import("./geometry-panel.js"));
 function Workbench({ editor }: { editor: Editor }) {
   const state = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
   const [geometry, setGeometry] = useState(false);
+  const [recipe, setRecipe] = useState<RecipeSession | null>(null);
   const [opening, setOpening] = useState<boolean | string>(false);
   const [paintReview, setPaintReview] = useState<{
     session: PaintSession;
@@ -86,6 +89,7 @@ function Workbench({ editor }: { editor: Editor }) {
       }
     };
     const keys = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         void editor.save();
@@ -243,8 +247,41 @@ function Workbench({ editor }: { editor: Editor }) {
           </button>
         </div>
       </header>
+      {recipe && state.project && (
+        <Suspense
+          fallback={
+            <span className="panel-loading" role="status">
+              加载工位配方…
+            </span>
+          }
+        >
+          <RecipePanel
+            session={recipe}
+            editor={editor}
+            project={state.project}
+            close={() => setRecipe(null)}
+            compare={(id) => {
+              setRecipe(null);
+              setComparison({
+                session: editor.candidateSession(id),
+                local: false,
+              });
+            }}
+            edit={() => {
+              setRecipe(null);
+              setGeometry(true);
+            }}
+          />
+        </Suspense>
+      )}
       {comparison && state.project && (
-        <Suspense fallback={<span role="status">加载候选对比…</span>}>
+        <Suspense
+          fallback={
+            <span className="panel-loading" role="status">
+              加载候选对比…
+            </span>
+          }
+        >
           <CandidatePanel
             editor={editor}
             state={state}
@@ -273,7 +310,13 @@ function Workbench({ editor }: { editor: Editor }) {
         />
       )}
       {opening && state.project && (
-        <Suspense fallback={<span role="status">加载衣口分层…</span>}>
+        <Suspense
+          fallback={
+            <span className="panel-loading" role="status">
+              加载衣口分层…
+            </span>
+          }
+        >
           <OpeningPanel
             key={
               state.project.model.projectId +
@@ -288,7 +331,13 @@ function Workbench({ editor }: { editor: Editor }) {
         </Suspense>
       )}
       {geometry && state.project && (
-        <Suspense fallback={<span role="status">加载几何编辑器…</span>}>
+        <Suspense
+          fallback={
+            <span className="panel-loading" role="status">
+              加载几何编辑器…
+            </span>
+          }
+        >
           <GeometryPanel
             key={state.project.model.projectId}
             {...{ editor, state, busy, status }}
@@ -419,6 +468,15 @@ function Workbench({ editor }: { editor: Editor }) {
           )}
         <div className="canvas-toolbar">
           <span>{state.project ? "模型制作" : "工作区"}</span>
+          {state.project && (
+            <button
+              className="recipe-trigger"
+              disabled={busy}
+              onClick={() => setRecipe(editor.recipeSession())}
+            >
+              工位配方
+            </button>
+          )}
           {state.project && (
             <button
               className="geometry-trigger"

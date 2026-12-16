@@ -3,27 +3,42 @@ import type { Wire } from "./pipes.js";
 
 export const maxFrameBytes = 24 * 1024 * 1024;
 export class FramedConnection extends EventEmitter {
-  private pending = Buffer.alloc(0);
+  private readonly header = Buffer.alloc(4);
+  private body: Buffer | undefined;
+  private filled = 0;
   constructor(readonly wire: Wire) {
     super();
     wire.on("data", (chunk: Buffer) => this.receive(chunk));
     wire.on("close", () => this.emit("close"));
   }
   private receive(chunk: Buffer): void {
-    this.pending = Buffer.concat([this.pending, chunk]);
-    while (this.pending.length >= 4) {
-      const length = this.pending.readUInt32LE(0);
-      if (!length || length > maxFrameBytes) {
-        this.close();
-        return;
+    let offset = 0;
+    while (offset < chunk.length) {
+      const target = this.body ?? this.header;
+      const count = Math.min(
+        target.length - this.filled,
+        chunk.length - offset,
+      );
+      chunk.copy(target, this.filled, offset, offset + count);
+      this.filled += count;
+      offset += count;
+      if (this.filled < target.length) return;
+      this.filled = 0;
+      if (!this.body) {
+        const length = this.header.readUInt32LE(0);
+        if (!length || length > maxFrameBytes) {
+          this.close();
+          return;
+        }
+        // Copy each fragment once, including on 64 KiB Windows pipes.
+        this.body = Buffer.allocUnsafe(length);
+        continue;
       }
-      if (this.pending.length < length + 4) return;
-      const body = this.pending.subarray(4, length + 4);
-      this.pending = this.pending.subarray(length + 4);
+      this.body = undefined;
       try {
         this.emit(
           "message",
-          JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)),
+          JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(target)),
         );
       } catch {
         this.close();
@@ -31,8 +46,12 @@ export class FramedConnection extends EventEmitter {
       }
     }
   }
-  send(value: unknown): Promise<void> {
+  send(
+    value: unknown,
+    oversized?: (body: Buffer<ArrayBuffer>) => Promise<void>,
+  ): Promise<void> {
     const body = Buffer.from(JSON.stringify(value));
+    if (body.length > maxFrameBytes && oversized) return oversized(body);
     if (!body.length || body.length > maxFrameBytes)
       return Promise.reject(new Error("Frame exceeds limit"));
     const prefix = Buffer.alloc(4);

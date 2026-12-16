@@ -1,11 +1,32 @@
 import { describe, expect, it } from "vitest";
-import { applyChanges } from "../packages/core/dist/index.js";
+import { applyChanges, canonicalJson } from "../packages/core/dist/index.js";
 import {
   validateRequest,
   type Change,
   type ProjectModel,
 } from "../packages/contracts/dist/index.js";
 import { parameter, request } from "./helpers.js";
+
+it("preserves canonical mesh bytes and rejects non-finite coordinates", () => {
+  const points = [
+    [0, -0],
+    [1 / 127, 0.5],
+    [1e-8, 1e21],
+  ];
+  expect(canonicalJson({ vertices: points, faces: [[0, 1, 2]] })).toBe(
+    '{"faces":[[0,1,2]],"vertices":[[0,0],[0.007874015748031496,0.5],[1e-8,1e+21]]}',
+  );
+  expect(canonicalJson([[1, 2], [{ z: 1, a: 2 }]])).toBe(
+    '[[1,2],[{"a":2,"z":1}]]',
+  );
+  for (const value of [NaN, Infinity, -Infinity])
+    expect(() =>
+      canonicalJson([
+        [0, 1],
+        [2, value],
+      ]),
+    ).toThrow();
+});
 
 const model = (): ProjectModel => ({
   projectId: "sample",

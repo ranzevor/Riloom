@@ -151,9 +151,13 @@ it("runs the Studio entry point and saves form input through the HTTP service", 
     document.querySelectorAll<HTMLInputElement>(".create-form input");
   enter(inputs[0]!, "页面工程");
   enter(inputs[1]!, "page.riloom");
-  document
-    .querySelector("form")!
-    .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  // Opening the new project finishes by loading its recoverable drafts.
+  await clickCommand(
+    document.querySelector<HTMLButtonElement>(
+      '.create-form button[type="submit"]',
+    )!,
+    "riloom.project.listDrafts",
+  );
   await vi.waitFor(() =>
     expect(document.querySelector(".project-name")?.textContent).toBe(
       "页面工程",
@@ -173,13 +177,13 @@ it("runs the Studio entry point and saves form input through the HTTP service", 
     [
       ...document.querySelectorAll<HTMLButtonElement>(".header-actions button"),
     ].find((item) => item.textContent === label)!;
-  button("保存草稿").click();
+  await clickCommand(button("保存草稿"), "riloom.project.saveDraft");
   await vi.waitFor(() =>
     expect(document.querySelector(".save-state")?.textContent).toBe(
       "草稿已保存，待应用",
     ),
   );
-  button("应用草稿").click();
+  await clickCommand(button("应用草稿"), "riloom.project.apply");
   await vi.waitFor(() =>
     expect(document.querySelector(".save-state")?.textContent).toBe(
       "工程已保存",
@@ -232,7 +236,7 @@ it("runs the Studio entry point and saves form input through the HTTP service", 
     document.querySelectorAll<HTMLInputElement>(".properties input")[5]!,
     "0.75",
   );
-  button("应用草稿").click();
+  await clickCommand(button("应用草稿"), "riloom.project.apply");
   await vi.waitFor(() =>
     expect(document.querySelector(".save-state")?.textContent).toBe(
       "工程已保存",

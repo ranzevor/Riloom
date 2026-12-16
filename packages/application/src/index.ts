@@ -1,9 +1,26 @@
 import {
   compareCandidate,
+  editingDraft,
   reprepareCandidate,
   publishCandidate,
+  verifyRecipeCandidate,
 } from "./comparison.js";
 import { geometryDraft, queryPose } from "./geometry.js";
+import { orderSteps, stationCatalog } from "@riloom/plugin-api";
+import {
+  acceptRecipe,
+  recipeRunItems,
+  recipePreview,
+  recipePlan,
+  controlRecipe,
+} from "./recipe-jobs.js";
+export { verifyRecipeMeasurements } from "./recipe-results.js";
+export { dispatchRecipeJob, checkRecipeRecord } from "./recipe-jobs.js";
+export {
+  executeRecipeStep,
+  type RecipeWork,
+  type RecipeOutput,
+} from "@riloom/authoring";
 import { verifyGeometryChanges } from "@riloom/authoring";
 export { verifyGeometryChanges };
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
@@ -20,6 +37,7 @@ import {
   type Receipt,
   type StateHash,
   type BlobRef,
+  type StationRecipe,
 } from "@riloom/contracts";
 import { applyChanges, asJson, validateModel } from "@riloom/core";
 import type {
@@ -105,6 +123,14 @@ interface ImportResult extends ImportBase {
   source: Buffer;
   result: PreparedArtwork;
 }
+
+type Publication =
+  | ImportResult
+  | VerifiedDraft
+  | PaintPublication
+  | OpeningPublication
+  | RiloomError;
+type CheckDelivery = (receipt: Receipt) => void;
 
 function rejectReuse(receipt: Receipt, inputHash: StateHash): Receipt {
   if (!sameHash(receipt.inputHash, inputHash))
@@ -239,8 +265,9 @@ export class Application {
     value: unknown,
     run: (input: ArtworkJob) => Promise<ArtworkResult>,
     reauthorize: () => void,
+    checkDelivery?: CheckDelivery,
   ): Promise<Receipt> {
-    const plan = this.plan(value);
+    const plan = this.plan(value, checkDelivery);
     if (!("jobs" in plan)) return plan;
     // Share only the pure computation. Each caller needs its own live grant
     // and rechecks the transaction ledger before publishing or replaying.
@@ -268,7 +295,10 @@ export class Application {
         this.activeArtwork.delete(plan.key);
     }
   }
-  private plan(value: unknown): Receipt | ArtworkPlan {
+  private plan(
+    value: unknown,
+    checkDelivery?: CheckDelivery,
+  ): Receipt | ArtworkPlan {
     const input = validateRequest(value);
     const request =
       input.command === "riloom.project.saveDraft" ||
@@ -289,6 +319,59 @@ export class Application {
         if (previous) return rejectReuse(previous, inputHash);
       }
       this.requireVersion(request);
+      if (request.command === "riloom.authoring.recipe.stations")
+        return this.receipt(
+          request,
+          inputHash,
+          stationCatalog(
+            request.arguments.protocolVersion as string | undefined,
+          ),
+          0,
+        );
+      if (request.command === "riloom.authoring.recipe.list") {
+        const book = this.workspace.recipes();
+        return this.receipt(
+          request,
+          inputHash,
+          this.page(
+            book.items,
+            book.version,
+            request,
+            "recipes",
+            (item) => item.recipeId,
+          ),
+          0,
+        );
+      }
+      if (request.command === "riloom.authoring.recipe.get") {
+        const entry = this.workspace.recipe(
+          request.arguments.recipeId as string,
+        );
+        if (!entry) throw new RiloomError("NOT_FOUND", "配方不存在");
+        return this.receipt(request, inputHash, { ...entry }, 0);
+      }
+      if (
+        request.command === "riloom.authoring.recipe.save" ||
+        request.command === "riloom.authoring.recipe.delete"
+      ) {
+        const recipe =
+          request.command === "riloom.authoring.recipe.save"
+            ? (request.arguments.recipe as StationRecipe)
+            : null;
+        let failure: RiloomError | undefined;
+        if (recipe)
+          try {
+            orderSteps(recipe);
+          } catch (e) {
+            if (!(e instanceof RiloomError)) throw e;
+            failure = e;
+          }
+        return this.workspace.changeRecipe(
+          { request, inputHash, operationId: randomUUID() },
+          recipe,
+          failure,
+        );
+      }
       if (request.command === "riloom.project.create") {
         const args = request.arguments as {
           name: string;
@@ -382,11 +465,33 @@ export class Application {
       return store.read((tx) => {
         let result: Record<string, unknown>;
         switch (request.command) {
+          case "riloom.authoring.recipe.plan":
+            result = recipePlan(this.workspace, tx.state(), request);
+            break;
+          case "riloom.authoring.recipe.preview":
+            result = recipePreview(tx, request);
+            break;
+          case "riloom.authoring.recipe.runs": {
+            const runs = recipeRunItems(tx);
+            result = this.page(
+              runs.items,
+              runs.version,
+              request,
+              "recipeRuns",
+              (item) => item.jobId,
+              tx.state().storageGeneration,
+            );
+            break;
+          }
           case "riloom.evaluate.pose":
             result = queryPose(tx, request);
             break;
           case "riloom.job.get":
-            result = { job: readJob(tx, request.arguments.jobId as string) };
+            result = {
+              job:
+                tx.recipeRecord(request.arguments.jobId as string)?.job ??
+                readJob(tx, request.arguments.jobId as string),
+            };
             break;
           case "riloom.asset.read": {
             const data = tx.readBlob(request.arguments.blob as BlobRef);
@@ -454,7 +559,7 @@ export class Application {
             if (!draft) throw new RiloomError("NOT_FOUND", "草稿不存在");
             const base = tx.modelAt(draft.baseRevision);
             result = {
-              draft,
+              draft: editingDraft(tx, draft),
               base,
               ...paintInfo(tx, draft, base),
               ...openingInfo(tx, draft, base),
@@ -479,6 +584,8 @@ export class Application {
         return this.receipt(request, inputHash, result, tx.state().eventCursor);
       });
     }
+    const write = (prepared?: Publication) =>
+      this.writeProject(request, inputHash, prepared, checkDelivery);
     const key = JSON.stringify([request.projectId, request.requestId]);
     const active = this.activeArtwork.get(key);
     if (active && !sameHash(active.inputHash, inputHash))
@@ -513,16 +620,15 @@ export class Application {
             }),
         ],
         finish: (result) => {
-          if (result instanceof RiloomError)
-            return this.writeProject(request, inputHash, result);
+          if (result instanceof RiloomError) return write(result);
           if (!("kind" in result))
             throw new RiloomError("INTERNAL_ERROR", "缺少制作结果");
           if (result.kind === "opening-result")
-            return this.writeProject(request, inputHash, {
+            return write({
               storageGeneration: initial,
               opening: result,
             });
-          return this.writeProject(request, inputHash, {
+          return write({
             storageGeneration: initial,
             paint: result,
           });
@@ -561,12 +667,10 @@ export class Application {
         }
         return pinned;
       });
-      if (initial instanceof RiloomError)
-        return this.writeProject(request, inputHash, initial);
+      if (initial instanceof RiloomError) return write(initial);
       if ("requestId" in initial) return rejectReuse(initial, inputHash);
       if ("batches" in initial) {
-        if (!initial.batches.length)
-          return this.writeProject(request, inputHash);
+        if (!initial.batches.length) return write();
         const { storageGeneration, batches } = initial;
         const batchHash = hashValue(batches);
         return {
@@ -586,11 +690,10 @@ export class Application {
               }),
           ),
           finish: (result) => {
-            if (result instanceof RiloomError)
-              return this.writeProject(request, inputHash, result);
+            if (result instanceof RiloomError) return write(result);
             if (!("legacyKeys" in result))
               throw new RiloomError("INTERNAL_ERROR", "缺少素材校验结果");
-            return this.writeProject(request, inputHash, {
+            return write({
               storageGeneration,
               batchHash,
               legacyKeys: result.legacyKeys,
@@ -605,9 +708,7 @@ export class Application {
       const finish = (result: ArtworkResult | RiloomError) => {
         if ("legacyKeys" in result || "kind" in result)
           throw new RiloomError("INTERNAL_ERROR", "缺少素材导入结果");
-        return this.writeProject(
-          request,
-          inputHash,
+        return write(
           result instanceof RiloomError
             ? result
             : { ...initial, source, result },
@@ -635,17 +736,13 @@ export class Application {
         finish,
       };
     }
-    return this.writeProject(request, inputHash);
+    return write();
   }
   private writeProject(
     request: CommandRequest,
     inputHash: StateHash,
-    artwork?:
-      | ImportResult
-      | VerifiedDraft
-      | PaintPublication
-      | OpeningPublication
-      | RiloomError,
+    artwork?: Publication,
+    checkDelivery?: CheckDelivery,
   ): Receipt {
     const spec = commands[request.command as keyof typeof commands];
     const store = this.workspace.openProject(request.projectId!);
@@ -679,7 +776,10 @@ export class Application {
             output.afterRevision = after.revision;
             output.stateHash = after.stateHash;
           }
-          if (request.command === "riloom.authoring.paint.run")
+          if (
+            request.command === "riloom.authoring.paint.run" ||
+            request.command === "riloom.authoring.recipe.run"
+          )
             output.status = "accepted";
           if (request.command === "riloom.authoring.opening.prepare") {
             output.artifactRefs.push(
@@ -699,6 +799,9 @@ export class Application {
                 output.artifactRefs.push(result[field] as BlobRef);
             }
           }
+          // If the caller requires an inline receipt, fail inside the
+          // savepoint while both the model and its events can still roll back.
+          checkDelivery?.(output);
           return output;
         });
       } catch (error) {
@@ -713,7 +816,8 @@ export class Application {
         receipt.status = "failed";
         if (
           request.command === "riloom.authoring.geometry.prepare" ||
-          request.command.startsWith("riloom.authoring.opening.")
+          request.command.startsWith("riloom.authoring.opening.") ||
+          request.command === "riloom.authoring.recipe.run"
         )
           receipt.result = { changes: [] };
         receipt.error = {
@@ -750,6 +854,8 @@ export class Application {
     const paint =
       preparation && "paint" in preparation ? preparation.paint : undefined;
     switch (request.command) {
+      case "riloom.authoring.recipe.run":
+        return acceptRecipe(this.workspace, tx, request, operationId);
       case "riloom.authoring.opening.prepare":
         return publishOpening(
           tx,
@@ -795,9 +901,15 @@ export class Application {
         return receivePaint(tx, request, operationId, paint);
       case "riloom.authoring.paint.run":
         return acceptPaintJob(tx, request, operationId, hashValue(request));
+      case "riloom.job.pause":
       case "riloom.job.cancel":
-      case "riloom.job.resume":
+      case "riloom.job.resume": {
+        const record = tx.recipeRecord(request.arguments.jobId as string);
+        if (record) return controlRecipe(tx, record, request, operationId);
+        if (request.command === "riloom.job.pause")
+          throw new RiloomError("UNSUPPORTED_FEATURE", "暂停仅适用于配方批次");
         return controlPaintJob(tx, request, operationId);
+      }
     }
     if (
       request.command === "riloom.asset.import" ||
@@ -883,13 +995,14 @@ export class Application {
         ? applyChanges(base, fields.changes)
         : { model: base, inverse: [] };
       verifyGeometryChanges(base, fields.changes, calculated.model);
-      const draft: Draft = {
+      // Direct saves, geometry edits and artwork imports share this boundary.
+      const draft = editingDraft(tx, {
         projectId: request.projectId!,
         ...fields,
         draftVersion: (old?.draftVersion ?? 0) + 1,
         draftStatus: "editing",
         inverseChanges: calculated.inverse,
-      };
+      });
       tx.saveDraft(draft);
       tx.addEvent("draft.saved", operationId, {
         draftId: draft.draftId,
@@ -912,10 +1025,9 @@ export class Application {
       return { draft };
     }
     if (request.command === "riloom.project.prepareDraft") {
-      const draft = requireDraft(
+      const draft = editingDraft(
         tx,
-        args.draftId as string,
-        request.expectedDraftVersion,
+        requireDraft(tx, args.draftId as string, request.expectedDraftVersion),
       );
       if (draft.kind === "opening")
         return { candidate: openingCandidate(tx, draft) };
@@ -1010,6 +1122,7 @@ export class Application {
       }
       if (draft.kind === "opening")
         validateOpeningCandidate(tx, draft, candidate, state.model);
+      verifyRecipeCandidate(tx, candidate, draft);
       const calculated = applyChanges(state.model, candidate.changes);
       verifyGeometryChanges(state.model, candidate.changes, calculated.model);
       const project = tx.apply(

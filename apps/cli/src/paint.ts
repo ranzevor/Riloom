@@ -90,6 +90,15 @@ export async function paintCommand(
   operation: string,
   values: Values,
 ): Promise<Receipt> {
+  const jobs = ["job get", "job pause", "job cancel", "job resume"];
+  if (
+    (operation === "job" || operation.startsWith("job ")) &&
+    !jobs.includes(operation)
+  )
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "请选择 job get、pause、cancel 或 resume",
+    );
   const projectId = value(values, "project");
   const requestId =
     typeof values["request-id"] === "string"
@@ -179,7 +188,7 @@ export async function paintCommand(
       }),
     );
   }
-  if (["job get", "job cancel", "job resume"].includes(operation)) {
+  if (jobs.includes(operation)) {
     return client.execute(
       cmd(
         operation.replace(" ", "."),
@@ -310,7 +319,7 @@ export async function paintCommand(
     default:
       throw new RiloomError(
         "INVALID_INPUT",
-        "请选择 paint prepare、export、register、receive、run、apply、discard 或 job get、cancel、resume",
+        "请选择 paint prepare、export、register、receive、run、apply 或 discard",
       );
   }
 }

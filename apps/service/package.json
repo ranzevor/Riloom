@@ -17,6 +17,7 @@
   "dependencies": {
     "@riloom/image-provider": "workspace:*",
     "@riloom/contracts": "workspace:*",
+    "@riloom/jobs": "workspace:*",
     "@riloom/application": "workspace:*",
     "@riloom/storage": "workspace:*",
     "@riloom/psd": "workspace:*",

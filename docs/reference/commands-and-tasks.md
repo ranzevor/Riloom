@@ -19,7 +19,7 @@ CommandSpec.version 与请求 commandVersion 均使用完整 SemVer 字符串，
 | riloom.authoring | 注册工位、运行配方、准备候选 |
 | riloom.evaluate | 姿态、轨迹、动作和物理求值 |
 | riloom.review | 缺陷、评审、返修及复验关联 |
-| riloom.job | 开始、查询、取消、恢复 |
+| riloom.job | 开始、查询、暂停、取消、恢复 |
 | riloom.target | 连接、绑定、检查、模型安装和获授权控制 |
 | riloom.delivery | 准备、转换、核验和组装 |
 | riloom.resource | 盘点、重建、回收计划及执行 |
@@ -264,9 +264,13 @@ pnpm start -- candidate compare --workspace ./.local/workspace --project <projec
 
 本地 IPC 使用 riloom.ipc/1 握手和长度前缀 UTF-8 JSON 帧（32 位无符号小端长度，单帧最多 24 MiB）；大对象通过登记的文件引用获取。消息区分 request/response/event，响应关联 requestId，通知不伪装为请求。协议版本不相容时在接收命令前拒绝。MCP stdio 遵循协商后的 MCP 协议，不使用这套内部帧格式。
 
+SDK 在 hello 中声明 `responseFiles: "riloom.response-file/1"`，服务在 ready 中确认。单帧能容纳的结果直接返回。较大的响应按原消息编码成 UTF-8 JSON 内存文件，服务只向发起请求的连接返回 fileId、bytes 和 sha256。SDK 通过 `response.read` 按 fileId 和原始字节 offset 顺序读取，每段原始数据最多 1 MiB，分别用原始 DEFLATE 压缩并以 Base64 传送。长度和 SHA-256 均按解压后的原文计算。每段都要核对会话及相关工程的存储世代。读完、连接关闭或空闲 30 秒后释放文件。引用不写入工程或命令回执。SDK 核对长度、摘要和原消息标识后返回完整结果，CLI 与 MCP 共用该读取流程。
+
+协商响应文件后，SDK 为工程应用、撤销、重做与候选重新准备留出 120 秒等待首响应。其他请求和每段读取各自的等待时间为 30 秒。查询恢复操作的工作区回执时，响应文件同样绑定恢复所涉及的工程。传输中断后按原 requestId 重投相同写请求，或用 `riloom.project.getOperation` 查询已提交的回执。旧客户端未协商分段时，如果新的工程写操作无法在单帧返回结果，服务在提交前回滚该操作，返回 RESOURCE_LIMIT。已提交的大回执需由支持分段的客户端读取。
+
 Worker 使用独立 riloom.worker/1 协议：hello、start、progress、checkpoint、artifact、result、cancel 和 stopped。每条消息绑定 jobId、stepId 与 leaseEpoch；单帧最多 1 MiB。宿主收到 cancel 的受理响应后继续等待实际停止及资源回收。诊断写 stderr，不污染协议输出。
 
-CLI 的 --json 仅向 stdout 输出契约结果，诊断写 stderr；提交异步任务返回 jobId 和 accepted，--wait 等待实际终态。退出码为 0（已完成查询/同步操作或已受理异步提交）、2（输入错误）、3（冲突）、4（运行条件缺失）、5（执行失败）、130（取消）。机器消费者同时读取结果状态，异步提交的 0 不被记录为任务已完成。
+CLI 的 --json 仅向 stdout 输出契约结果，诊断写 stderr；提交异步任务返回 jobId 和 accepted，--wait 等待实际终态或批次进入已暂停状态。退出码为 0（已完成查询/同步操作或已受理异步提交）、2（输入错误）、3（冲突）、4（运行条件缺失）、5（执行失败）、130（取消）。机器消费者同时读取结果状态，异步提交的 0 不被记录为任务已完成。
 
 <a id="paint-and-draft-commands"></a>
 
@@ -428,6 +432,91 @@ check.samples 按后沿、中间绘画、前沿的顺序给出 orders、sequence
 
 重新准备使用当前来源修订和状态身份，以 `reuse: {draftId, draftVersion}` 代替 recipe。依赖变化时返回 REVISION_CONFLICT 和 sourceChanges。当前轨迹参数和必须保留的原分层轨迹参数分别检查，check.replayAxes 列出复验所需参数。调整已应用的配对分层时，复制原 recipe 并加 `repair: {draftId, backId}`，保留原 fabricId 和 bodyId。服务复用两侧当前对象，重新切分完整衣料，沿 check.ranges 中保留的原轨迹复验当前关键形与原有姿态。在新增检查之外重放的样本带 replay 标记。以上两条路径均创建独立候选，视觉评审从 unreviewed 开始。
 
+<a id="recipe-commands"></a>
+
+### 工位配方与多部件批次
+
+Studio、MCP、CLI 和 SDK 使用同一组 1.0.0 命令。下表中的动作名加在 `riloom.authoring.recipe.` 后。CLI 采用 `recipe <动作>`，指定 --workspace，工程级动作另传 --project。个人配方可供工作区内的其他工程复用。
+
+| 动作 | SDK 构造函数 | 作用域及输入 | 结果 |
+| --- | --- | --- | --- |
+| stations | recipeStationsRequest | 工作区，可传 protocolVersion 为 `riloom.station/1` | 插件身份、许可、协议、资源上限、工位版本、输入输出 Schema 和所需对象 |
+| list | recipeListRequest | 工作区，可传 limit、cursor | 个人配方摘要与各自的 recordVersion |
+| get | recipeGetRequest | 工作区，recipeId | recipe、recordVersion |
+| save | recipeSaveRequest | 工作区，recipe、expectedVersion | 保存后的定义和版本。新建传 0，更新传所读版本 |
+| delete | recipeDeleteRequest | 工作区，recipeId、expectedVersion | 删除后的记录版本与集合版本 |
+| plan | recipePlanRequest | 工程，指定配方版本、实际绑定和工程前提 | source、plan，含部件操作顺序、disabled、skipped、minimumVertices、samples 和 sharedControls |
+| run | recipeRunRequest | 工程，与 plan 相同，使用新 requestId | accepted 回执含 jobId、jobVersion 和初始 job |
+| preview | recipePreviewRequest | 工程，jobId、stepId | 成功批次执行到指定步骤后的 model、progress 和 sourceRevision，供试调与检查 |
+| runs | recipeRunsRequest | 工程，可传 limit、cursor | 批次状态、配方版本、基线修订、完成步数、总步数和结果引用 |
+
+[配方](../../packages/contracts/src/recipe.ts)使用 `riloom.recipe/1`，步骤声明工位名、精确版本、唯一 id、enabled 和 dependsOn。parts 省略时处理所有部件，提供时仅处理指定部件。前置关系决定顺序，独立步骤按配方顺序处理。条件 when 只允许 always、with-mesh、without-mesh，按执行到该步时的网格状态判定。停用和条件跳过只影响该步，后续步骤仍要满足各自的对象前提。没有可执行操作时返回 INVALID_INPUT。版本不兼容时返回 UNSUPPORTED_VERSION。每个工位的参数见[内建工位](authoring-and-evaluation.md#recipe-stations)。
+
+plan 和 run 需要 recipeId、recipeVersion、editorId、bindings，以及封套中的 expectedStorageGeneration、expectedRevision 和 expectedStateHash。每个绑定指定 partId、drawingId，可选 parameterId 和 parentId。配方的 source.projectId 指定默认来源工程。分批重绑时，source.bindings 中尚未重绑的条目可带单独的 projectId，标明该条目仍属于哪个工程。同一工程内的绘画只能绑定一个部件，跨工程同名或同标识均不视为已确认。plan 和 run 的 bindings 只接受当前工程的完整绑定，不传单条 projectId，重名对象由制作者消歧。保存配方和创建批次分别校验版本。若预检后工程或配方变化，重新读取并核对来源。
+
+以下 SDK 示例假定 client 已连接，project 是已应用两幅绘画的 ProjectState，drawingIds 是这两幅绘画的标识。已有配方可从 get 读取并直接复用返回的 recordVersion。
+
+~~~ts
+import {
+  defaultRecipeBudget, recipeProtocol, stationVersion, recipeSaveRequest,
+  recipePlanRequest, recipeRunRequest, waitForRecipeJob, type StationRecipe,
+} from "@riloom/sdk";
+
+const parts = drawingIds.map((drawingId, i) => ({
+  id: "part" + i,
+  label: project.model.drawItems!.find(d => d.id === drawingId)!.name,
+  pivot: [0.5, 1] as [number, number],
+  gain: i === 0 ? 1 : 0.5,
+}));
+const step = (id: string, ...dependsOn: string[]) =>
+  ({ id, version: stationVersion, enabled: true, dependsOn });
+const recipe: StationRecipe = {
+  protocolVersion: recipeProtocol, id: crypto.randomUUID(),
+  name: "部件摆动", driverName: "风", parts, budget: defaultRecipeBudget,
+  steps: [
+    { ...step("grid"), station: "mesh.grid", columns: 3, rows: 3, when: "without-mesh" },
+    { ...step("pivot", "grid"), station: "control.rotate" },
+    { ...step("swing", "pivot"), station: "key.swing", degrees: 12 },
+    { ...step("inspect", "swing"), station: "check.pose", samples: 9, rejectFold: true },
+  ],
+};
+const saved = await client.execute(recipeSaveRequest({
+  workspaceId: client.workspaceId, requestId: crypto.randomUUID(), recipe, expectedVersion: 0,
+}));
+if (saved.error) throw new Error(saved.error.message);
+const input = {
+  projectId: project.model.projectId, expectedRevision: project.revision,
+  expectedStorageGeneration: project.storageGeneration, expectedStateHash: project.stateHash,
+  editorId: "maker", recipeId: recipe.id, recipeVersion: Number(saved.result.recordVersion),
+  bindings: parts.map((p, i) => ({ partId: p.id, drawingId: drawingIds[i]! })),
+};
+const plan = await client.execute(recipePlanRequest({ ...input, requestId: crypto.randomUUID() }));
+if (plan.error) throw new Error(plan.error.message);
+const run = recipeRunRequest({ ...input, requestId: crypto.randomUUID() });
+const receipt = await client.execute(run);
+if (receipt.error) throw new Error(receipt.error.message);
+const batch = await waitForRecipeJob(client, input.projectId, String(receipt.result.jobId));
+~~~
+
+CLI 的 --input 接收与 [SDK 构造函数](../../packages/sdk/src/recipe.ts)相同的扁平 JSON，支持文件或标准输入 `-`。工作区和工程标识来自对应选项。get、delete、plan 和 run 可用 --recipe 传入 recipeId，save 使用 recipe.id。--request-id 用于指定请求身份。请求结果不明时用原 requestId 及完全相同的输入核对。下例的标准输入分别提供保存参数与运行参数。
+
+~~~sh
+pnpm start -- recipe stations --workspace ./.local/workspace --json
+pnpm start -- recipe save --workspace ./.local/workspace --input - --json
+pnpm start -- recipe run --workspace ./.local/workspace --project <project-id> --input - --wait --json
+pnpm start -- recipe runs --workspace ./.local/workspace --project <project-id> --json
+pnpm start -- recipe preview --workspace ./.local/workspace --project <project-id> --job <job-id> --step <step-id> --json
+pnpm start -- job get --workspace ./.local/workspace --project <project-id> --job <job-id> --json
+~~~
+
+每份配方最多 32 个部件和 32 个步骤。默认预算为 256 项部件操作、65,536 个网格顶点、1,024 次采样、120,000 毫秒。可分别用 maxOperations、maxVertices、maxSamples 和 timeoutMs 调整，上限为 256、131,072、4,096 和 600,000。计划先按已有网格、规则网格和轮廓最少顶点数核对下界，执行时核对实际顶点数。最终变更仍受单份草稿 256 项限制。超出预算返回 RESOURCE_LIMIT。
+
+通过 `riloom.job.get`、jobGetRequest 或 CLI 的 job get 取得 jobVersion。暂停、取消和恢复分别使用 `riloom.job.pause`、`riloom.job.cancel`、`riloom.job.resume`，传入 jobId，封套携带当前存储世代和 expectedJobVersion。SDK 使用 jobControlRequest，CLI 使用 job pause、job cancel、job resume 和 --job-version。暂停只适用于配方。过期版本返回 REVISION_CONFLICT，先查询再决定操作。waitForRecipeJob 与 --wait 在成功、失败、取消或暂停后返回，通过 job.status 区分。关闭客户端不取消批次。
+
+批次使用 `riloom.batch/1`，原期限从受理起算，排队、暂停和重启期间继续计算。最多领取三次执行租约，最后一次运行不能再暂停。每次恢复保留完整步骤和使用过的预算，当前未完成步骤从头计算。已取消任务保持终态。重投原请求会取得当时的回执，调度以当前存储世代和实际任务状态为准。先前的暂停回执不能终止已经恢复的工作线程。控制请求确认后，Studio 重新读取当前批次及其结果，列表和详情按任务版本更新。失败记录指明步骤，部件或字段可定位时随诊断返回。调整设置后可新建批次。
+
+成功制作后 job.result 给出 draftId、draftVersion、candidateId 和完整操作的 changesHash，沿用[候选对比与应用](#candidate-commands)。仅检查或全部绑定保持原状时返回 `{ unchanged: true }`。job.steps 保存逐部件结果，检查器以 CheckResult 提供范围和异常信息。应用服务按计划核对工位的 Candidate 变更及来源。布网不会附加其他父级，插入和改绑不得改变原网格表面，新增关键形不得改写其他属性。检查器不能提交模型修改。服务根据部件原图、轮廓与间距核对网格、UV 和固定点，按全部计划样本复验姿态范围、翻转和压平次数、首次异常以及遇错停止的判据。[存储与恢复](project-format.md#recipe-storage)说明个人配方、批次和备份的边界。
+
 ### 编辑操作族
 
 ChangeSet 包含 add/remove/update 对象、replaceMesh、setKeyform、setCurve、setPhysics、setVariantGroup 和 reparent 等有类型操作。每个操作给对象 ID、字段前提和完整新值；重布网把顶点、UV、索引及关键形映射作为一个不可拆的变更组。删除先计算引用闭包；需要级联时在候选差异中列清。逆操作保存原值和前提，应用后验证全部引用与层级不变量。
@@ -470,6 +559,12 @@ stateDiagram-v2
   running --> failed
   running --> reconciling
   running --> cancelling
+  queued --> paused: 配方暂停
+  running --> pausing: 配方暂停
+  pausing --> paused
+  pausing --> cancelling
+  paused --> queued: 显式恢复
+  paused --> cancelled
   queued --> cancelled
   cancelling --> cancelled
   cancelling --> reconciling

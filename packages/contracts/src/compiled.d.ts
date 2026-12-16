@@ -6,3 +6,6 @@ export declare const requestValidators: Record<string, ValidateFunction>;
 export declare const meshValidator: ValidateFunction;
 export declare const controllerValidator: ValidateFunction;
 export declare const geometryEditValidator: ValidateFunction;
+export declare const recipeValidator: ValidateFunction;
+export declare const stationCandidateValidator: ValidateFunction;
+export declare const stationCheckValidator: ValidateFunction;

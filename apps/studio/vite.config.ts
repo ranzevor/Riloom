@@ -10,6 +10,7 @@ export default defineConfig({
           groups: [
             {
               name: "model-validators",
+              includeDependenciesRecursively: false,
               test: /[\\/]contracts[\\/]dist[\\/]compiled\.js$/,
             },
           ],

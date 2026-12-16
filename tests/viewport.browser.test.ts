@@ -17,7 +17,14 @@ import {
   startService,
   type RunningService,
 } from "../apps/service/dist/index.js";
-import { RiloomClient, readArtifact } from "../packages/sdk/dist/index.js";
+import {
+  RiloomClient,
+  readArtifact,
+  recipeSaveRequest,
+  recipeProtocol,
+  stationVersion,
+  defaultRecipeBudget,
+} from "../packages/sdk/dist/index.js";
 import type {
   Asset,
   Candidate,
@@ -2404,4 +2411,210 @@ it("S2 compares an old MCP candidate in Studio, preserves the manual edit and ap
     },
   });
   expect(failures).toEqual([]);
+});
+
+it("T14 binds two PSD parts, saves a reusable recipe, previews the result and undoes a single batch", async () => {
+  const { page, projectId, client } = await setup();
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  await openProject(page);
+  await page
+    .getByLabel("PSD 或 PNG 文件", { exact: true })
+    .setInputFiles(path.resolve("tests/fixtures/paper-boat.psd"));
+  await button("船帆").waitFor();
+  await button("应用草稿").click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  const before = await read();
+  await button("船帆").click();
+  await button("工位配方").click();
+  const recipe = page.getByRole("dialog", { name: "工位配方" });
+  await recipe.getByLabel("配方名称").fill("随风摆动");
+  await recipe.getByLabel("共享参数名称").fill("风");
+  await recipe
+    .getByLabel("添加绘画")
+    .selectOption(before.model.drawItems!.find((d) => d.name === "灯芯")!.id);
+  await recipe.getByLabel("摆动与变形幅度倍数").fill("0.5");
+  await button("保存配方").click();
+  await button("检查计划").click();
+  await recipe.getByText("8 项操作 · 18 个计划采样").waitFor();
+  const requests: string[] = [];
+  await page.route("**/api/v1/commands", async (route) => {
+    const command = route.request().postDataJSON() as CommandRequest;
+    if (command.command !== "riloom.authoring.recipe.run")
+      return route.continue();
+    requests.push(command.requestId);
+    if (requests.length === 1) {
+      await route.fetch();
+      await route.abort();
+      return;
+    }
+    return route.continue();
+  });
+  await button("运行配方").click();
+  await button("核对上次操作").click();
+  await button("比较与应用").waitFor();
+  expect(requests).toEqual([requests[0], requests[0]]);
+  await page.setViewportSize({ width: 720, height: 450 });
+  await button("结果").press("Enter");
+  expect(await recipe.locator("progress").getAttribute("value")).toBe("4");
+  await button("查看第 1 步").press("Enter");
+  await recipe
+    .locator('canvas[aria-label="步骤预览画布"][data-ready="true"]')
+    .waitFor();
+  expect(await recipe.getByLabel("试调 风").count()).toBe(0);
+  await button("返回完整候选").press("Enter");
+  await recipe.getByLabel("试调 风").fill("1");
+  await recipe
+    .locator('canvas[aria-label="批次候选画布"][data-ready="true"]')
+    .waitFor();
+  expect((await read()).model).toEqual(before.model);
+  await button("比较与应用").click();
+  await button("应用此候选").click();
+  await page
+    .getByRole("dialog", { name: "候选对比" })
+    .waitFor({ state: "detached" });
+  const applied = await read();
+  expect(applied.revision).toBe(before.revision + 1);
+  expect(applied.model.parameters[0]).toMatchObject({ name: "风", value: 0 });
+  expect(applied.model.meshes).toHaveLength(2);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.reload();
+  await button("船帆").waitFor();
+  await button("撤销").click();
+  await expect
+    .poll(async () => (await read()).model, { timeout: 10000 })
+    .toEqual(before.model);
+  await button("重做").click();
+  await expect
+    .poll(async () => (await read()).model, { timeout: 10000 })
+    .toEqual(applied.model);
+  await button("工位配方").click();
+  await button("制作批次 1").click();
+  await button("查看原候选").waitFor();
+  await button("复制批次设置").click();
+  expect(await recipe.getByLabel("配方名称").inputValue()).toBe(
+    "随风摆动 副本",
+  );
+});
+
+it("T14 retains foreign driver and parent choices across JSON, partial save, copy and reopen", async () => {
+  const { page, projectId, client } = await setup();
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await openProject(page);
+  await page
+    .getByLabel("PSD 或 PNG 文件", { exact: true })
+    .setInputFiles(path.resolve("tests/fixtures/paper-boat.psd"));
+  await button("船帆").waitFor();
+  await button("应用草稿").click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  const state = success(
+    await client.execute(request("riloom.project.get", {}, { projectId })),
+  ).result.project as ProjectState;
+  const wick = state.model.drawItems!.find((d) => d.name === "灯芯")!.id;
+  const original = "wind-rebind";
+  const source = success(
+    await client.execute(
+      recipeSaveRequest({
+        workspaceId: client.workspaceId,
+        requestId: crypto.randomUUID(),
+        expectedVersion: 0,
+        recipe: {
+          id: original,
+          name: "跨工程摆动",
+          protocolVersion: recipeProtocol,
+          driverName: "风",
+          budget: defaultRecipeBudget,
+          parts: ["船帆", "灯芯"].map((label, i) => ({
+            id: "p" + i,
+            label,
+            gain: 1,
+            pivot: [0, 0],
+          })),
+          steps: [
+            {
+              id: "grid",
+              version: stationVersion,
+              station: "mesh.grid",
+              columns: 2,
+              rows: 2,
+              enabled: true,
+              dependsOn: [],
+            },
+          ],
+          source: {
+            projectId: "other",
+            bindings: [
+              {
+                partId: "p0",
+                drawingId: wick,
+                parameterId: "pitch",
+                parentId: "spin",
+              },
+              { partId: "p1", drawingId: "old-wick" },
+            ],
+          },
+        },
+      }),
+    ),
+  );
+  expect(source.result.recordVersion).toBe(1);
+  const dialog = page.getByRole("dialog", { name: "工位配方" });
+  const library = dialog.getByLabel("个人配方");
+  const choose = (name: string) =>
+    dialog.getByRole("combobox", { name, exact: true });
+  const structured = async (edit: boolean) => {
+    await dialog.getByText("更多", { exact: true }).click();
+    await button("结构化编辑").click();
+    const json = dialog.getByLabel("配方 JSON");
+    if (edit) {
+      const content = JSON.parse(await json.inputValue());
+      content.steps[0].columns = 3;
+      await json.fill(JSON.stringify(content));
+    }
+    await button("使用这些设置").click();
+  };
+  await button("工位配方").click();
+  await library.selectOption(original);
+  await dialog.getByText("按名称匹配 2 个部件").waitFor();
+  await structured(false);
+  await dialog
+    .locator(".recipe-part-list")
+    .getByRole("button", { name: /灯芯/ })
+    .click();
+  await choose("对应绘画").selectOption(wick);
+  await structured(true);
+  await button("保存配方").click();
+  await dialog.getByText("配方已保存 · 版本 2").waitFor();
+  await button("另存副本").click();
+  await dialog.getByText("配方已保存 · 版本 1").waitFor();
+  const copy = await library.inputValue();
+  expect(copy).not.toBe(original);
+  await button("关闭工位配方").click();
+  await button("工位配方").click();
+  await library.selectOption(copy);
+  await button("按名称匹配 1 个部件").click();
+  await button("检查计划").click();
+  await dialog
+    .getByRole("alert")
+    .filter({ hasText: "重新选择驱动参数" })
+    .waitFor();
+  await choose("驱动参数").selectOption("");
+  await button("检查计划").click();
+  await dialog
+    .getByRole("alert")
+    .filter({ hasText: "重新选择已有父控制" })
+    .waitFor();
+  await choose("已有父控制").selectOption("");
+  await button("检查计划").click();
+  await dialog.getByText("2 项操作 · 0 个计划采样").waitFor();
+  await dialog.getByText(/网格至少 12 个顶点/).waitFor();
 });

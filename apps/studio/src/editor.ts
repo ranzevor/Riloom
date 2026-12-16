@@ -44,6 +44,7 @@ import {
   type GeometryStep,
 } from "@riloom/authoring";
 import { CandidateSession } from "./candidate-session.js";
+import { RecipeSession } from "./recipe-session.js";
 import { PaintSession } from "./paint-session.js";
 import { OpeningSession } from "./opening-session.js";
 
@@ -804,13 +805,23 @@ export class Editor {
     );
     return result.total as number;
   }
-  candidateSession() {
+  recipeSession() {
+    if (!this.state.project) throw new RiloomError("NOT_FOUND", "请打开工程");
+    return new RecipeSession(
+      this,
+      this.execute,
+      this.editorId,
+      this.state.project,
+    );
+  }
+  candidateSession(initialCandidateId?: string) {
     if (!this.state.project) throw new RiloomError("NOT_FOUND", "请打开工程");
     return new CandidateSession(
       this,
       this.execute,
       this.editorId,
       this.state.project,
+      initialCandidateId,
     );
   }
   async acceptCandidate(

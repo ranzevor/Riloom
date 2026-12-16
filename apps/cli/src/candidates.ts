@@ -8,7 +8,7 @@ import {
   candidateApplyRequest,
 } from "@riloom/sdk";
 
-function readInput(path: string) {
+export function readInput(path: string) {
   try {
     if (path !== "-" && !lstatSync(path).isFile()) throw new Error();
     const data: unknown = JSON.parse(

@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { FramedConnection, OwnerLock, connectPipe } from "@riloom/platform";
+import {
+  FramedConnection,
+  OwnerLock,
+  connectPipe,
+  readResponseFile,
+  responseFileProtocol,
+} from "@riloom/platform";
 import {
   RiloomError,
   assetImportVersion,
@@ -15,6 +21,8 @@ import {
 
 export type { GamutPolicy, GamutRange, WorkingImage } from "@riloom/contracts";
 export * from "./paint.js";
+export * from "./jobs.js";
+export * from "./recipe.js";
 export * from "./geometry.js";
 export * from "./opening.js";
 export * from "./candidates.js";
@@ -59,6 +67,7 @@ export function artworkImportRequest(input: {
 
 export class RiloomClient {
   private session = "";
+  private responseFiles = false;
   workspaceId = "";
   private readonly pending = new Map<
     string,
@@ -66,6 +75,7 @@ export class RiloomClient {
       resolve: (value: unknown) => void;
       reject: (error: Error) => void;
       timer: ReturnType<typeof setTimeout>;
+      method: string;
     }
   >();
   private constructor(private readonly connection: FramedConnection) {
@@ -85,6 +95,7 @@ export class RiloomClient {
         id?: string;
         ok?: boolean;
         value?: unknown;
+        file?: unknown;
         error?: {
           code: ErrorCode;
           message: string;
@@ -96,7 +107,20 @@ export class RiloomClient {
       if (!pending) return;
       clearTimeout(pending.timer);
       this.pending.delete(message.id);
-      if (message.ok) pending.resolve(message.value);
+      if (message.ok && message.file !== undefined) {
+        if (!this.responseFiles || pending.method !== "command") {
+          pending.reject(
+            new RiloomError(
+              "EFFECT_UNRESOLVED",
+              "工作区返回了未协商的响应文件",
+            ),
+          );
+          return;
+        }
+        void readResponseFile(message.file, message.id, (part) =>
+          this.request("response.read", part),
+        ).then(pending.resolve, pending.reject);
+      } else if (message.ok) pending.resolve(message.value);
       else
         pending.reject(
           new RiloomError(
@@ -135,6 +159,7 @@ export class RiloomClient {
           session?: string;
           workspaceId?: string;
           generation?: string;
+          responseFiles?: string;
         }) => {
           if (value.kind === "challenge" && typeof value.nonce === "string")
             void connection
@@ -148,6 +173,7 @@ export class RiloomClient {
           ) {
             client.session = value.session;
             client.workspaceId = value.workspaceId;
+            client.responseFiles = value.responseFiles === responseFileProtocol;
             clearTimeout(timer);
             connection.off("close", close);
             connection.off("message", message);
@@ -159,6 +185,7 @@ export class RiloomClient {
           .send({
             kind: "hello",
             protocol: "riloom.ipc/1",
+            responseFiles: responseFileProtocol,
             workspace: root,
             generation: owner.generation,
             clientId: randomUUID(),
@@ -172,7 +199,21 @@ export class RiloomClient {
     }
   }
   async execute(request: CommandRequest): Promise<Receipt> {
-    return this.request("command", request) as Promise<Receipt>;
+    // Materializing a complete geometry revision and its inverse can take
+    // longer than reading an individual part. The budget ends at the header.
+    const buildsRevision =
+      this.responseFiles &&
+      [
+        "riloom.project.apply",
+        "riloom.project.undo",
+        "riloom.project.redo",
+        "riloom.project.reprepareCandidate",
+      ].includes(request.command);
+    return this.request(
+      "command",
+      request,
+      buildsRevision ? 120_000 : 30_000,
+    ) as Promise<Receipt>;
   }
   async browserLink(): Promise<string> {
     const result = (await this.request("browser")) as { url: string };
@@ -184,7 +225,11 @@ export class RiloomClient {
   close(): void {
     this.connection.close();
   }
-  private async request(method: string, body?: unknown): Promise<unknown> {
+  private async request(
+    method: string,
+    body?: unknown,
+    timeoutMs = 30_000,
+  ): Promise<unknown> {
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -192,8 +237,8 @@ export class RiloomClient {
         reject(
           new RiloomError("EFFECT_UNRESOLVED", "请求超时，请查询原请求回执"),
         );
-      }, 30000);
-      this.pending.set(id, { resolve, reject, timer });
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer, method });
       void this.connection
         .send({
           kind: "request",
