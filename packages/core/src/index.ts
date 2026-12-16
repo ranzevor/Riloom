@@ -64,7 +64,8 @@ export function validateParameter(parameter: Parameter): void {
   )
     throw new RiloomError(
       "INVALID_INPUT",
-      "参数默认值和当前值必须位于取值范围内",
+      "参数“" + parameter.name + "”的默认值和当前值必须位于取值范围内",
+      { objectId: parameter.id, min: parameter.min, max: parameter.max },
     );
 }
 function validateMask(mask: PixelMask | undefined, model: ProjectModel) {
@@ -242,7 +243,11 @@ export function validateModel(model: ProjectModel): void {
       (group.document?.profile && model.formatVersion < "1.4.0") ||
       (group.compositeMode === "pass-through" && group.opacity !== 1)
     )
-      throw new RiloomError("INVALID_INPUT", "分组名称、层序或合成边界无效");
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "分组“" + group.name + "”的名称、层序或合成边界无效",
+        { objectId: group.id },
+      );
     groups.set(group.id, group);
     tokens.add(group.orderToken);
   }
@@ -254,7 +259,8 @@ export function validateModel(model: ProjectModel): void {
       if (!parent || ancestors.has(parentId) || ancestors.size >= maxGroupDepth)
         throw new RiloomError(
           "INVALID_INPUT",
-          `分组父级缺失、循环或嵌套超过 ${maxGroupDepth} 层`,
+          `分组“${group.name}”的父级缺失、循环或嵌套超过 ${maxGroupDepth} 层`,
+          { objectId: group.id, parentId },
         );
       ancestors.add(parentId);
       parentId = parent.parentId;
@@ -263,15 +269,29 @@ export function validateModel(model: ProjectModel): void {
   for (const item of model.drawItems ?? []) {
     validateDrawItemShape(item);
     validateMask(item.mask, model);
+    if (!assetIds.has(item.assetId))
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "绘画“" + item.name + "”缺少来源素材，请同时保留该素材或移除绘画。",
+        { objectId: item.id, assetId: item.assetId },
+      );
+    if (item.parentId !== undefined && !groups.has(item.parentId))
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "绘画“" + item.name + "”缺少所属分组，请检查分组和父级选择。",
+        { objectId: item.id, parentId: item.parentId },
+      );
     if (
       !item.name.trim() ||
-      !assetIds.has(item.assetId) ||
-      (item.parentId !== undefined && !groups.has(item.parentId)) ||
       groups.has(item.id) ||
       drawingIds.has(item.id) ||
       tokens.has(item.orderToken)
     )
-      throw new RiloomError("INVALID_INPUT", "绘画引用、名称或排序标识无效");
+      throw new RiloomError(
+        "INVALID_INPUT",
+        "绘画“" + item.name + "”的名称或排序标识无效",
+        { objectId: item.id },
+      );
     drawingIds.add(item.id);
     tokens.add(item.orderToken);
   }
@@ -325,10 +345,14 @@ export function applyChanges(source: ProjectModel, changes: Change[]) {
 export function replayChanges(
   source: ProjectModel,
   changes: Change[],
+  // A gesture can depend on an intermediate pose. Observe its prefix in
+  // the same replay without committing or validating a partial batch.
+  beforeStep?: (prefix: Readonly<ProjectModel>, step: Change) => void,
 ): { model: ProjectModel; inverse: Change[] } {
   const model = structuredClone(source);
   const inverse: Change[] = [];
   for (const change of changes) {
+    beforeStep?.(model, change);
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");

@@ -1,0 +1,430 @@
+.comparison {
+  width: min(1240px, 96vw);
+  height: min(820px, 92dvh);
+  max-width: 96vw;
+  max-height: 94dvh;
+  color: #edf0f8;
+  background: #191d29;
+  border: 1px solid #42485d;
+  border-radius: 16px;
+  padding: 0;
+  box-shadow: 0 24px 100px #05061199;
+  font-size: 14px;
+}
+.comparison::backdrop {
+  background: #060812b5;
+}
+.comparison-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 370px;
+}
+.comparison-head,
+.comparison-picker,
+.comparison-actions,
+.diff-toolbar,
+.comparison-alert {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.comparison-head,
+.comparison-actions,
+.diff-toolbar {
+  justify-content: space-between;
+}
+.comparison-head {
+  padding: 18px 24px 12px;
+}
+.comparison-head h2 {
+  display: inline;
+  font-size: 20px;
+  margin: 0 14px 0 0;
+}
+.comparison-head span,
+.comparison-note,
+.diff-empty,
+.diff-toolbar span,
+.comparison-ids summary {
+  color: #aab3ca;
+}
+.comparison-picker {
+  padding: 4px 24px 18px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid #34394a;
+}
+.comparison-picker select {
+  max-width: 100%;
+  min-width: 0;
+  flex: 1;
+  min-height: 38px;
+  background: #111622;
+  border: 1px solid #454c64;
+  color: #edf0f8;
+  border-radius: 7px;
+  padding: 7px;
+  font: inherit;
+}
+.comparison-ids {
+  position: relative;
+  font-size: 13px;
+}
+.comparison-ids > div {
+  position: absolute;
+  z-index: 4;
+  right: 0;
+  top: calc(100% + 10px);
+  width: min(480px, 80vw);
+  line-height: 1.9;
+  padding: 14px 18px;
+  background: #252a39;
+  border: 1px solid #454c64;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.comparison-alert {
+  color: #ffdcac;
+  background: #392e26;
+  padding: 10px 24px;
+  justify-content: space-between;
+}
+.comparison-empty {
+  flex: 1;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  padding: 24px;
+}
+.comparison-empty h3 {
+  margin: 0;
+}
+.comparison-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.comparison-body.with-scene {
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 34%);
+}
+.diff-container,
+.comparison-scene {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.comparison-scene {
+  padding: 14px;
+  gap: 12px;
+  border-left: 1px solid #34394a;
+}
+.comparison-tabs {
+  display: flex;
+  gap: 2px;
+  background: #111520;
+  border-radius: 8px;
+  padding: 3px;
+}
+.comparison-tabs button {
+  padding: 8px 4px;
+  font-size: 13px;
+  flex: 1;
+  border-color: transparent;
+  background: transparent;
+  white-space: nowrap;
+}
+.comparison-stage {
+  flex: 1;
+  position: relative;
+  min-height: 0;
+  background: #10131c;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.comparison-stage .viewport-area {
+  position: absolute;
+  inset: 0;
+}
+.comparison-note {
+  font-size: 12px;
+  line-height: 1.5;
+}
+.comparison-actions {
+  padding: 16px 24px;
+  border-top: 1px solid #34394a;
+  background: #1e2330;
+  flex-wrap: wrap;
+}
+.comparison-actions > div {
+  line-height: 1.6;
+  flex: 1;
+  min-width: 200px;
+  color: #ccd4e6;
+}
+.diff-toolbar {
+  padding: 16px 24px;
+  flex-wrap: wrap;
+}
+.diff-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+.diff-toolbar input {
+  width: auto;
+  padding: 0;
+  margin: 0;
+  accent-color: #b5a8ff;
+}
+.diff-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 16px 14px;
+}
+.diff-scroll table {
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  min-width: 595px;
+  width: 100%;
+  font-size: 13px;
+  text-align: left;
+}
+.diff-scroll th,
+.diff-scroll td {
+  padding: 14px 10px;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid #31384a;
+  vertical-align: top;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+.diff-scroll th:first-child {
+  width: 23%;
+}
+.diff-scroll th:nth-child(2) {
+  width: 15%;
+  color: #aab3ca;
+}
+.diff-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 10px;
+  background: #242a3a;
+  color: #c7d0e3;
+  font-weight: 500;
+}
+.diff-scroll tbody th {
+  font-weight: 550;
+}
+.diff-scroll td:nth-child(2) {
+  color: #aab3ca;
+}
+.diff-scroll small,
+.diff-scroll code {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  color: #aab3ca;
+}
+.diff-scroll code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  margin-top: 3px;
+}
+.diff-scroll small {
+  margin: 0 0 4px;
+}
+.diff-scroll td small {
+  margin: 5px 0 0;
+  color: #a9dcd0;
+}
+.diff-scroll pre {
+  background: #10131c;
+  max-height: 200px;
+  overflow: auto;
+  font-size: 11px;
+  padding: 6px;
+}
+.diff-scroll button {
+  display: block;
+  padding: 6px 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.diff-scroll tr[data-unresolved="true"] > * {
+  background: #302b29;
+}
+.diff-scroll tr[data-highlight="true"] th {
+  box-shadow: inset 3px 0 #c3b5ff;
+}
+.diff-scroll td[data-selected="true"] {
+  background: #2c2b43;
+}
+.diff-scroll button[aria-pressed="true"],
+.comparison-tabs button[aria-pressed="true"] {
+  background: #433c69;
+  border-color: #9987eb;
+  color: #efeaff;
+}
+.diff-scroll .diff-skip {
+  font-size: 11px;
+  padding: 2px 6px;
+  color: #bec6d9;
+}
+.diff-warn {
+  color: #ffcc8c;
+}
+@media (max-width: 1000px) {
+  .comparison-body.with-scene {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(210px, 1fr) minmax(180px, 42%);
+    overflow: auto;
+  }
+  .comparison-scene {
+    border-left: none;
+    border-top: 1px solid #34394a;
+    padding: 8px 14px;
+    gap: 6px;
+  }
+}
+@media (max-width: 650px) {
+  .comparison-head,
+  .comparison-picker,
+  .comparison-actions,
+  .diff-toolbar,
+  .comparison-alert {
+    padding: 10px 12px;
+  }
+  .comparison-picker select {
+    flex-basis: 100%;
+  }
+  .comparison-ids {
+    margin-left: auto;
+  }
+  .comparison-actions > div {
+    flex-basis: 100%;
+    font-size: 12px;
+  }
+  .diff-scroll {
+    padding: 0 6px 8px;
+  }
+}
+
+.comparison-toggle {
+  display: none;
+}
+.comparison-head > div {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.comparison-head > button {
+  flex: none;
+}
+.diff-scroll tr {
+  scroll-margin-top: 48px;
+}
+@media (max-width: 1000px) and (max-height: 705px), (max-width: 575px) {
+  .comparison {
+    width: 98vw;
+    max-width: 98vw;
+    height: 96dvh;
+    max-height: 96dvh;
+  }
+  .comparison-shell {
+    min-height: 340px;
+  }
+  .comparison-toggle {
+    display: block;
+  }
+  .comparison-head,
+  .comparison-picker,
+  .comparison-actions,
+  .comparison-alert,
+  .diff-toolbar {
+    padding: 7px 12px;
+  }
+  .comparison-head h2 {
+    font-size: 17px;
+  }
+  .comparison-head span {
+    font-size: 12px;
+  }
+  .comparison button {
+    padding: 5px 8px;
+  }
+  .comparison-picker select {
+    min-height: 30px;
+    flex-basis: 0;
+  }
+  .comparison-body.with-scene {
+    display: block;
+    overflow: visible;
+  }
+  .comparison-body.with-scene .diff-container,
+  .comparison-scene {
+    height: 100%;
+  }
+  .comparison-body.with-scene[data-picture="false"] .comparison-scene,
+  .comparison-body.with-scene[data-picture="true"] .diff-container {
+    display: none;
+  }
+  .diff-scroll {
+    padding: 0 6px 6px;
+  }
+  .diff-scroll th,
+  .diff-scroll td {
+    padding: 7px;
+  }
+  .diff-scroll table {
+    min-width: 525px;
+  }
+  .comparison-actions {
+    font-size: 12px;
+  }
+  .comparison-ids > div {
+    max-height: 42dvh;
+    overflow: auto;
+  }
+  .comparison-scene {
+    padding: 5px 12px;
+  }
+}
+@media (max-width: 500px) {
+  .comparison-head span,
+  .comparison-note {
+    display: none;
+  }
+  .comparison-tabs button {
+    padding: 5px 2px;
+    font-size: 12px;
+  }
+  .comparison-picker {
+    gap: 6px;
+  }
+  .comparison-ids > div {
+    width: 85vw;
+  }
+  .diff-scroll {
+    scroll-padding-inline: 10px;
+  }
+  .diff-scroll thead th:first-child,
+  .diff-scroll tbody th {
+    position: sticky;
+    left: 0;
+    background: #242a3a;
+  }
+  .diff-scroll thead th:first-child {
+    z-index: 2;
+  }
+}

@@ -93,12 +93,14 @@ export function PaintButton({
   );
 }
 
-function PaintDialog({
+export function PaintDialog({
+  draftId,
   session,
   editor,
   state,
   close,
 }: {
+  draftId?: string;
   session: PaintSession;
   editor: Editor;
   state: EditorState;
@@ -116,7 +118,8 @@ function PaintDialog({
   useEffect(() => {
     const node = dialog.current!;
     node.showModal();
-    void session.open();
+    if (draftId) void session.choose(draftId);
+    else void session.open();
     return () => {
       node.close();
       session.dispose();

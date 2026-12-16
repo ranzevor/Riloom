@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useMemo,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -15,19 +16,49 @@ import { Editor } from "./editor.js";
 import { Viewport } from "./viewport.js";
 import { DrawingPanel, DrawingProperties } from "./drawing-panel.js";
 import { BackupPanel } from "./backup-panel.js";
-import { PaintButton } from "./paint-panel.js";
+import { PaintButton, PaintDialog } from "./paint-panel.js";
+import type { PaintSession } from "./paint-session.js";
+import type { CandidateSession } from "./candidate-session.js";
 import "./style.css";
 
+const CandidatePanel = lazy(() => import("./candidate-panel.js"));
 const OpeningPanel = lazy(() => import("./opening-panel.js"));
 const GeometryPanel = lazy(() => import("./geometry-panel.js"));
 function Workbench({ editor }: { editor: Editor }) {
   const state = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
   const [geometry, setGeometry] = useState(false);
-  const [opening, setOpening] = useState(false);
+  const [opening, setOpening] = useState<boolean | string>(false);
+  const [paintReview, setPaintReview] = useState<{
+    session: PaintSession;
+    draftId: string;
+  } | null>(null);
+  const [comparison, setComparison] = useState<{
+    session: CandidateSession;
+    local: boolean;
+  } | null>(null);
+  const [count, setCount] = useState(0);
+  const compare = (local = false) =>
+    setComparison({ session: editor.candidateSession(), local });
   const [showBackups, setShowBackups] = useState(false);
   const [creating, setCreating] = useState(false),
     [name, setName] = useState("新工程"),
     [directory, setDirectory] = useState("新工程.riloom");
+  // Candidate notifications and save indicators must not trigger another
+  // texture upload or clear a viewport error for an unchanged drawing.
+  const model = useMemo(
+    () => editor.originalModel && editor.viewModel(),
+    [
+      editor,
+      editor.originalModel,
+      state.formatVersion,
+      state.parameters,
+      state.assets,
+      state.drawItems,
+      state.groups,
+      state.meshes,
+      state.controllers,
+    ],
+  );
   const parameter = state.parameters.find((item) => item.id === state.selected);
   const changes = editor.changes(),
     busy =
@@ -45,6 +76,7 @@ function Workbench({ editor }: { editor: Editor }) {
       const current = editor.getSnapshot();
       if (
         current.generation > current.savedGeneration ||
+        editor.canSaveCopy ||
         editor.importPending ||
         current.applying ||
         current.recovering
@@ -71,16 +103,42 @@ function Workbench({ editor }: { editor: Editor }) {
   }, [editor]);
   useEffect(() => {
     if (!state.project) return;
+    const projectId = state.project.model.projectId;
+    let closed = false,
+      sequence = 0;
+    const refreshCount = () => {
+      const current = ++sequence;
+      void editor
+        .candidateCount(projectId)
+        .then((n) => {
+          if (!closed && current === sequence) setCount(n);
+        })
+        .catch(() => {
+          if (!closed && current === sequence) setCount(0);
+        });
+    };
+    setCount(0);
+    refreshCount();
     const source = new EventSource(
       "/api/v1/events?projectId=" +
         encodeURIComponent(state.project.model.projectId) +
         "&after=" +
         state.project.eventCursor,
     );
+    let update: ReturnType<typeof setTimeout> | undefined;
     source.onmessage = () => {
-      void editor.refreshCurrent();
+      if (update !== undefined) return;
+      update = setTimeout(() => {
+        update = undefined;
+        void editor.refreshCurrent();
+        refreshCount();
+      }, 40);
     };
-    return () => source.close();
+    return () => {
+      clearTimeout(update);
+      closed = true;
+      source.close();
+    };
   }, [
     editor,
     state.project?.model.projectId,
@@ -130,6 +188,16 @@ function Workbench({ editor }: { editor: Editor }) {
               ))}
             </select>
           )}
+          {state.project && (
+            <button
+              className="comparison-trigger"
+              aria-label="候选对比"
+              disabled={busy}
+              onClick={() => compare()}
+            >
+              候选对比{count > 0 && <span>{count}</span>}
+            </button>
+          )}
           <button
             onClick={() => {
               setShowBackups(true);
@@ -175,6 +243,35 @@ function Workbench({ editor }: { editor: Editor }) {
           </button>
         </div>
       </header>
+      {comparison && state.project && (
+        <Suspense fallback={<span role="status">加载候选对比…</span>}>
+          <CandidatePanel
+            editor={editor}
+            state={state}
+            session={comparison.session}
+            local={comparison.local}
+            close={() => setComparison(null)}
+            special={(source) => {
+              setComparison(null);
+              if (source.kind === "opening") setOpening(source.draftId);
+              if (source.kind === "paint")
+                setPaintReview({
+                  session: editor.paintSession(),
+                  draftId: source.draftId,
+                });
+            }}
+          />
+        </Suspense>
+      )}
+      {paintReview && state.project && (
+        <PaintDialog
+          editor={editor}
+          state={state}
+          session={paintReview.session}
+          draftId={paintReview.draftId}
+          close={() => setPaintReview(null)}
+        />
+      )}
       {opening && state.project && (
         <Suspense fallback={<span role="status">加载衣口分层…</span>}>
           <OpeningPanel
@@ -185,6 +282,7 @@ function Workbench({ editor }: { editor: Editor }) {
             }
             editor={editor}
             state={state}
+            {...(typeof opening === "string" ? { draftId: opening } : {})}
             close={() => setOpening(false)}
           />
         </Suspense>
@@ -293,16 +391,32 @@ function Workbench({ editor }: { editor: Editor }) {
         </nav>
       </aside>
       <main>
-        {state.error && !showBackups && (
-          <div className="error" role="alert">
-            <span>{state.error}</span>
-            {state.project && (
-              <button onClick={() => void editor.rebase()} disabled={busy}>
-                保留编辑并重新准备
-              </button>
-            )}
-          </div>
-        )}
+        {(state.error || (editor.hasNewRevision && !!changes.length)) &&
+          !showBackups && (
+            <div className="error" role="alert">
+              <span>
+                {state.error ?? "草稿基于旧修订，应用前请与当前工程比较。"}
+              </span>
+              {editor.canSaveCopy && (
+                <button
+                  onClick={() => void editor.saveCopy()}
+                  disabled={busy || state.saving}
+                >
+                  另存本地编辑
+                </button>
+              )}
+              {state.project && !!changes.length && !editor.canSaveCopy && (
+                <button onClick={() => compare(true)} disabled={busy}>
+                  比较当前草稿
+                </button>
+              )}
+              {state.project && (
+                <button onClick={() => void editor.rebase()} disabled={busy}>
+                  保留编辑并重新准备
+                </button>
+              )}
+            </div>
+          )}
         <div className="canvas-toolbar">
           <span>{state.project ? "模型制作" : "工作区"}</span>
           {state.project && (
@@ -344,10 +458,12 @@ function Workbench({ editor }: { editor: Editor }) {
           </span>
         </div>
         <section className="canvas" aria-label="工程工作区">
-          {state.project && (state.assets.length || state.groups.length) ? (
+          {state.project &&
+          model &&
+          (state.assets.length || state.groups.length) ? (
             <Viewport
               key={state.project.model.projectId}
-              model={editor.viewModel()}
+              model={model}
               selected={state.selectedDrawing}
               editor={editor}
             />
@@ -407,6 +523,11 @@ function Workbench({ editor }: { editor: Editor }) {
             <summary>
               查看更改{changes.length ? " · " + changes.length : ""}
             </summary>
+            {state.project && (
+              <button disabled={busy} onClick={() => compare(true)}>
+                查看三方差异
+              </button>
+            )}
             <ul>
               {changes.map((change, index) => (
                 <li key={index}>

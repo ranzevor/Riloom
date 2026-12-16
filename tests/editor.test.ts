@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { Editor, type Execute } from "../apps/studio/src/editor.js";
-import { rebaseGeometry } from "../apps/studio/src/geometry-history.js";
+import { compareChanges } from "../packages/authoring/dist/index.js";
 import {
   dispatchPaintJob,
   prepareArtwork,
@@ -15,6 +15,7 @@ import {
   type Parameter,
 } from "../packages/contracts/dist/index.js";
 import { applyChanges } from "../packages/core/dist/index.js";
+import { evaluatePose } from "../packages/evaluation/dist/index.js";
 import { fixture, parameter, request, success } from "./helpers.js";
 import { colorPng, colorPsd, chunk } from "./color-fixtures.js";
 
@@ -53,6 +54,21 @@ function setup(execute?: (base: Execute) => Execute) {
   editors.push(editor);
   return { f, editor, storage, base };
 }
+function spine(angle: number, x = 0) {
+  return {
+    id: "spine",
+    name: "躯干",
+    algorithm: "riloom.deformation/1",
+    kernel: "riloom.binary64/1",
+    binding: [1, 0, 0, 1, 0, 0],
+    mode: "rotate",
+    angle,
+    translation: [x, 0],
+    pivot: [0, 0],
+    keyforms: [],
+  } satisfies import("../packages/contracts/dist/index.js").Rotate;
+}
+
 async function openPaperBoat() {
   const { f, editor } = setup();
   const { projectId } = f.create();
@@ -1316,7 +1332,7 @@ describe("geometry drafting in Studio", () => {
     if (tampered.type !== "replaceMesh") throw new Error("missing mesh");
     tampered.after!.remesh!.errors[0]!.position = 0.001;
     expect(() =>
-      rebaseGeometry(base, f.project(projectId).model, original),
+      compareChanges(base, f.project(projectId).model, original).resolve(),
     ).toThrow(/复验/);
     for (const pose of [{ unused: 5 }, {}]) {
       if (!("unused" in pose))
@@ -1423,18 +1439,7 @@ describe("geometry drafting in Studio", () => {
   it("replays additions over unrelated revisions, but keeps the previous draft when a control changes", async () => {
     const { f, editor, projectId, base } = await openPaperBoat();
     const drawing = base.drawItems![0]!;
-    const parent = {
-      id: "spine",
-      name: "躯干",
-      algorithm: "riloom.deformation/1",
-      kernel: "riloom.binary64/1",
-      binding: [1, 0, 0, 1, 0, 0],
-      mode: "rotate",
-      angle: 10,
-      translation: [0, 0],
-      pivot: [0, 0],
-      keyforms: [],
-    } satisfies import("../packages/contracts/dist/index.js").Rotate;
+    const parent = spine(10);
     expect(
       editor.editGeometry([
         {
@@ -1486,4 +1491,559 @@ describe("geometry drafting in Studio", () => {
     await editor.open(projectId);
     expect(editor.viewModel()).toEqual(local);
   });
+});
+
+describe("S2 Studio collaboration", () => {
+  it("keeps an unrelated local draft through a lost external apply response, then compares both edits after reopening", async () => {
+    let interrupt = true;
+    const { f, editor, storage } = setup((base) => async (request) => {
+      const reply = await base(request);
+      if (interrupt && request.command === "riloom.project.apply") {
+        interrupt = false;
+        throw new RiloomError("EFFECT_UNRESOLVED", "响应中断");
+      }
+      return reply;
+    });
+    const { projectId } = f.create(),
+      p = parameter();
+    f.apply(projectId, [{ type: "addParameter", after: p }]);
+    await editor.open(projectId);
+    editor.updateParameter(p.id, { name: "手调", value: 12 });
+    const draft = success(
+      f.save(projectId, [
+        {
+          type: "updateParameter",
+          before: p,
+          after: { ...p, unit: "deg", value: 5 },
+        },
+      ]),
+    ).result.draft as Draft;
+    f.prepare(projectId, draft);
+    const review = editor.candidateSession();
+    await review.load();
+    const local = editor.activeDraftId;
+    expect(local).toBeTruthy();
+    expect(review.getSnapshot().detail?.source.draftId).toBe(draft.draftId);
+    await review.apply();
+    expect(review.getSnapshot().retry).toBe(true);
+    await review.retry();
+    review.dispose();
+    expect(storage.getItem("riloom.draft." + projectId)).toBe(local);
+    expect(editor.getSnapshot().parameters[0]).toMatchObject({
+      name: "手调",
+      value: 12,
+    });
+    const current = f.project(projectId);
+    expect(current.model.parameters[0]).toMatchObject({
+      value: 5,
+      unit: "deg",
+    });
+    await editor.open(projectId);
+    await editor.rebase();
+    expect(editor.getSnapshot().error).toContain("同一字段");
+    expect(editor.activeDraftId).toBe(local);
+    const manual = editor.candidateSession();
+    await manual.load(true);
+    await manual.choose({
+      kind: "parameter",
+      objectId: p.id,
+      field: "value",
+      choice: "candidate",
+    });
+    await manual.prepare();
+    expect(f.project(projectId).revision).toBe(current.revision);
+    await manual.apply();
+    manual.dispose();
+    expect(f.project(projectId).model.parameters[0]).toMatchObject({
+      name: "手调",
+      unit: "deg",
+      value: 12,
+    });
+    expect(
+      editor.getSnapshot().recoverableDrafts.some((d) => d.draftId === local),
+    ).toBe(true);
+    expect(editor.changes()).toEqual([]);
+  });
+
+  it("rebases selected fields at a geometry boundary and keeps concurrent changes to the source drawing", async () => {
+    const { f, editor, projectId, base } = await openPaperBoat();
+    const drawing = base.drawItems![0]!;
+    editor.updateDrawing(drawing.id, { x: Number.NaN });
+    expect(editor.changes()).toHaveLength(1);
+    editor.updateDrawing(drawing.id, {
+      x: drawing.x,
+      name: "自动命名",
+      opacity: 0.5,
+    });
+    expect(
+      editor.editGeometry({
+        op: "grid",
+        drawItemId: drawing.id,
+        meshId: "sail",
+        columns: 2,
+        rows: 2,
+      }),
+    ).toBe(true);
+    await editor.save();
+    const manual = { ...drawing, name: "保留船帆" };
+    f.apply(projectId, [
+      { type: "updateDrawItem", before: drawing, after: manual },
+    ]);
+    await editor.refreshCurrent();
+    const review = editor.candidateSession();
+    await review.load(true);
+    await review.choose({
+      kind: "drawing",
+      objectId: drawing.id,
+      field: "name",
+      choice: "current",
+    });
+    await review.prepare();
+    expect(review.getSnapshot().prepared?.candidate.changes).toContainEqual({
+      type: "updateDrawItem",
+      before: manual,
+      after: { ...manual, opacity: 0.5 },
+    });
+    await review.apply();
+    review.dispose();
+    expect(editor.viewModel().drawItems![0]).toEqual({
+      ...manual,
+      opacity: 0.5,
+    });
+    expect(editor.viewModel().meshes?.[0]?.id).toBe("sail");
+  });
+});
+
+it("S2 continues from the reviewed candidate when the project advances again before apply", async () => {
+  const { editor, f } = setup();
+  const { projectId } = f.create(),
+    p = parameter("pose");
+  f.apply(projectId, [{ type: "addParameter", after: p }]);
+  await editor.open(projectId);
+  editor.updateParameter(p.id, { value: 10, name: "姿态" });
+  await editor.save();
+  const old = editor.activeDraftId!;
+  f.apply(projectId, [
+    { type: "updateParameter", before: p, after: { ...p, value: 20 } },
+  ]);
+  const session = editor.candidateSession();
+  await session.load(true);
+  await session.choose({
+    kind: "parameter",
+    objectId: p.id,
+    field: "value",
+    choice: "current",
+  });
+  await session.prepare();
+  const prepared = session.getSnapshot().prepared!;
+  const unrelated = parameter("independent");
+  f.apply(projectId, [{ type: "addParameter", after: unrelated }]);
+  await session.apply();
+  expect(session.getSnapshot().stale).toBe(true);
+  await session.load();
+  expect(session.getSnapshot().detail?.source.candidateId).toBe(
+    prepared.candidate.candidateId,
+  );
+  expect(session.getSnapshot().detail?.issue).toBeUndefined();
+  await session.prepare();
+  await session.apply();
+  expect(session.getSnapshot().finished).toBe(true);
+  expect(editor.changes()).toEqual([]);
+  expect(f.project(projectId).model.parameters).toEqual([
+    { ...p, name: "姿态", value: 20 },
+    unrelated,
+  ]);
+  expect(editor.getSnapshot().recoverableDrafts.map((d) => d.draftId)).toEqual(
+    expect.arrayContaining([old, prepared.draft.draftId]),
+  );
+  session.dispose();
+});
+
+it("S2 offers an independent copy when another session replaced the same draft during editing", async () => {
+  const { editor, f, base } = setup();
+  const { projectId } = f.create();
+  await editor.open(projectId);
+  editor.addParameter();
+  const id = editor.getSnapshot().selected!;
+  editor.updateParameter(id, { name: "本地版本" });
+  await editor.save();
+  const old = editor.activeDraftId!;
+  const second = new Editor(base, f.store.workspaceId, memoryStorage());
+  editors.push(second);
+  await second.open(projectId, old);
+  second.updateParameter(id, { name: "其他会话" });
+  await second.save();
+  const session = editor.candidateSession();
+  await session.load(true);
+  expect(editor.canSaveCopy).toBe(true);
+  await session.load(true, true);
+  expect(editor.activeDraftId).not.toBe(old);
+  expect(
+    session.getSnapshot().detail?.models?.candidate.parameters[0]?.name,
+  ).toBe("本地版本");
+  await session.select("draft/" + old);
+  expect(
+    session.getSnapshot().detail?.models?.candidate.parameters[0]?.name,
+  ).toBe("其他会话");
+  expect(editor.getSnapshot().parameters[0]?.name).toBe("本地版本");
+  expect(f.project(projectId).revision).toBe(0);
+  session.dispose();
+});
+
+it("S2 retains a mesh reorder when another client adds a parameter", async () => {
+  const { f, editor, projectId, base } = await openPaperBoat();
+  editor.editGeometry(
+    base.drawItems!.slice(0, 2).map((d, i) => ({
+      op: "grid" as const,
+      drawItemId: d.id,
+      meshId: "layer" + i,
+      columns: 2,
+      rows: 2,
+    })),
+  );
+  const protectedMesh = editor.viewModel().meshes![1]!;
+  expect(
+    editor.editGeometry({
+      op: "remesh",
+      meshId: protectedMesh.id,
+      preservationMode: "exact",
+      sources: protectedMesh.vertices.map((_, vertex) => ({ vertex })),
+      triangles: protectedMesh.triangles,
+    }),
+  ).toBe(true);
+  await editor.apply();
+  const proof = f.project(projectId).model.meshes![1]!.remesh;
+  expect(proof).toBeDefined();
+  const original = f.project(projectId).model.meshes![0]!;
+  const draft = success(
+    f.save(projectId, [
+      { type: "replaceMesh", before: original, after: null },
+      { type: "replaceMesh", before: null, after: original, index: 1 },
+    ]),
+  ).result.draft as Draft;
+  f.apply(projectId, [{ type: "addParameter", after: parameter() }]);
+  await editor.open(projectId, draft.draftId);
+  await editor.rebase();
+  expect(editor.getSnapshot().error).toBeNull();
+  await editor.apply();
+  expect(f.project(projectId).model.meshes!.map((m) => m.id)).toEqual([
+    "layer1",
+    "layer0",
+  ]);
+  expect(f.project(projectId).model.meshes![0]!.remesh).toEqual(proof);
+  await editor.navigate("undo");
+  expect(f.project(projectId).model.meshes![0]).toEqual(original);
+});
+
+it.each(["open", "apply", "keep"] as const)(
+  "S2 retains the active local version when a second session saves during review before %s",
+  async (action) => {
+    const { f, editor, base } = setup();
+    const { projectId } = f.create(),
+      p = parameter();
+    f.apply(projectId, [{ type: "addParameter", after: p }]);
+    await editor.open(projectId);
+    editor.updateParameter(p.id, { name: "手调", value: 12 });
+    await editor.save();
+    const original = editor.activeDraftId!;
+    const other = new Editor(base, f.store.workspaceId, memoryStorage());
+    editors.push(other);
+    await other.open(projectId, original);
+    if (action === "open") {
+      const incoming = success(
+        f.save(projectId, [
+          { type: "addParameter", after: parameter("external") },
+        ]),
+      ).result.draft as Draft;
+      f.prepare(projectId, incoming);
+    }
+    const session = editor.candidateSession();
+    await session.load(action !== "open");
+    const skip = (field: string) =>
+      session.choose({
+        kind: "parameter",
+        objectId: p.id,
+        field,
+        choice: "current",
+      });
+    if (action !== "open") await skip("value");
+    if (action === "keep") await skip("name");
+    else await session.prepare();
+    other.updateParameter(p.id, { name: "另一会话", value: 4 });
+    await other.save();
+    if (action === "open") await session.openPrepared();
+    else if (action === "apply") await session.apply();
+    else await session.keepCurrent();
+    expect(editor.activeDraftId).toBe(original);
+    expect(editor.canSaveCopy).toBe(true);
+    expect(editor.viewModel().parameters[0]).toMatchObject({
+      name: "手调",
+      value: 12,
+    });
+    expect(f.project(projectId).model.parameters[0]).toEqual(
+      action === "apply" ? { ...p, name: "手调" } : p,
+    );
+    if (action === "open") await session.load(true, true);
+    else await editor.saveCopy();
+    session.dispose();
+    const copy = editor.activeDraftId!;
+    expect(copy).not.toBe(original);
+    await editor.open(projectId, original);
+    expect(editor.viewModel().parameters[0]).toMatchObject({
+      name: "另一会话",
+      value: 4,
+    });
+    await editor.open(projectId, copy);
+    expect(editor.viewModel().parameters[0]).toMatchObject({
+      name: "手调",
+      value: 12,
+    });
+  },
+);
+
+it("S2 preserves the remaining gesture boundary after skipping the first mesh in a batch", async () => {
+  const { editor, base, f, projectId } = await openPaperBoat();
+  const grid = (i: number) => ({
+    op: "grid" as const,
+    meshId: "grid" + i,
+    drawItemId: base.drawItems![i]!.id,
+    columns: 2,
+    rows: 2,
+  });
+  expect(editor.editGeometry(grid(0))).toBe(true);
+  expect(editor.editGeometry([grid(1), grid(2)])).toBe(true);
+  await editor.save();
+  f.apply(projectId, [{ type: "addParameter", after: parameter() }]);
+  const session = editor.candidateSession();
+  await session.load(true);
+  await session.choose({
+    kind: "mesh",
+    objectId: "grid1",
+    field: "object",
+    choice: "current",
+  });
+  await session.prepare();
+  await session.openPrepared();
+  expect(session.getSnapshot().finished).toBe(true);
+  session.dispose();
+  const ids = () => editor.viewModel().meshes?.map((m) => m.id) ?? [];
+  expect(ids()).toEqual(["grid0", "grid2"]);
+  editor.navigateGeometry("undo");
+  expect(ids()).toEqual(["grid0"]);
+  editor.navigateGeometry("undo");
+  expect(ids()).toEqual([]);
+  editor.navigateGeometry("redo");
+  editor.navigateGeometry("redo");
+  expect(ids()).toEqual(["grid0", "grid2"]);
+});
+
+it.each(["same", "chosen", "late"] as const)(
+  "S2 checks the drawing and driving parameter at the geometry gesture (%s)",
+  async (mode) => {
+    const { editor, base, f, projectId } = await openPaperBoat();
+    const drawing = base.drawItems![0]!,
+      axis = parameter("bend");
+    f.apply(projectId, [{ type: "addParameter", after: axis }]);
+    await editor.open(projectId);
+    const x = drawing.x + 10;
+    const edit = () => {
+      editor.updateParameter(axis.id, { value: 10 });
+      editor.updateDrawing(drawing.id, { x });
+    };
+    if (mode !== "late") edit();
+    expect(
+      editor.editGeometry({
+        op: "grid",
+        meshId: "net",
+        drawItemId: drawing.id,
+        columns: 2,
+        rows: 2,
+      }),
+    ).toBe(true);
+    expect(
+      editor.editGeometry({
+        op: "setKeyform",
+        id: "net",
+        target: "vertices",
+        keyform: {
+          id: "tail",
+          algorithm: "riloom.deformation/1",
+          target: "vertices",
+          mode: "grid-linear",
+          outside: "reject",
+          axes: [axis.id],
+          coordinates: [[-30, 30]],
+          values: [Array(8).fill(0), [0, 0, 2, 0, 0, 0, 0, 0]],
+        },
+      }),
+    ).toBe(true);
+    if (mode === "late") edit();
+    await editor.save();
+    const manual = {
+      ...drawing,
+      name: "手动改名",
+      x: mode === "chosen" ? x - 3 : x,
+    };
+    f.apply(projectId, [
+      { type: "updateDrawItem", before: drawing, after: manual },
+      { type: "updateParameter", before: axis, after: { ...axis, value: 10 } },
+    ]);
+    const session = editor.candidateSession();
+    await session.load(true);
+    if (mode === "chosen") {
+      await session.choose({
+        kind: "drawing",
+        objectId: drawing.id,
+        field: "x",
+        choice: "current",
+      });
+      expect(session.getSnapshot().detail?.issue?.code).toBe(
+        "REVISION_CONFLICT",
+      );
+      await session.choose({
+        kind: "drawing",
+        objectId: drawing.id,
+        field: "x",
+        choice: "candidate",
+      });
+    }
+    if (mode === "late") {
+      expect(session.getSnapshot().detail).toMatchObject({
+        preview: null,
+        issue: { code: "REVISION_CONFLICT" },
+      });
+    } else {
+      expect(session.getSnapshot().detail?.issue).toBeUndefined();
+      await session.prepare();
+      await session.apply();
+      const model = f.project(projectId).model;
+      expect(model.meshes?.[0]?.keyforms[0]?.id).toBe("tail");
+      expect(model.drawItems![0]).toEqual({ ...manual, x });
+    }
+    session.dispose();
+  },
+);
+
+it.each(["before", "after"] as const)(
+  "S2 checks the actual parent when a controller changes %s a pose-preserving rebind",
+  async (order) => {
+    const { editor, base, f, projectId } = await openPaperBoat();
+    const controller = spine(0);
+    expect(
+      editor.editGeometry([
+        {
+          op: "grid",
+          meshId: "net",
+          drawItemId: base.drawItems![0]!.id,
+          columns: 2,
+          rows: 2,
+        },
+        { op: "replaceController", controller },
+      ]),
+    ).toBe(true);
+    await editor.apply();
+    const position = () =>
+      evaluatePose(editor.viewModel()).meshes[0]!.vertices[0];
+    const initial = position();
+    const move = () =>
+      editor.editGeometry({ op: "replaceController", controller: spine(0, 2) });
+    if (order === "before") expect(move()).toBe(true);
+    expect(
+      editor.editGeometry({
+        op: "reparent",
+        id: "net",
+        parent: controller.id,
+        preserve: { pose: {} },
+      }),
+    ).toBe(true);
+    expect(position()).toEqual(initial);
+    if (order === "after") expect(move()).toBe(true);
+    await editor.save();
+    const original = editor.activeDraftId;
+    f.apply(projectId, [
+      { type: "replaceController", before: controller, after: spine(0, 10) },
+    ]);
+    const session = editor.candidateSession();
+    await session.load(true);
+    await session.choose({
+      kind: "controller",
+      objectId: controller.id,
+      field: "object",
+      choice: "candidate",
+    });
+    await session.prepare();
+    if (order === "after") {
+      expect(session.getSnapshot().detail).toMatchObject({
+        preview: null,
+        issue: { code: "REVISION_CONFLICT" },
+      });
+      expect(session.getSnapshot().prepared).toBeNull();
+      expect(editor.activeDraftId).toBe(original);
+      expect(f.project(projectId).model.controllers![0]).toEqual(spine(0, 10));
+    } else {
+      await session.openPrepared();
+      expect(session.getSnapshot().finished).toBe(true);
+      expect(position()).toEqual(initial);
+      editor.navigateGeometry("undo");
+      expect(position()).toEqual(initial);
+      expect(editor.viewModel().controllers![0]).toEqual(spine(0, 2));
+      editor.navigateGeometry("undo");
+      expect(position()).toEqual(initial);
+      expect(editor.viewModel().controllers![0]).toEqual(spine(0, 10));
+    }
+    session.dispose();
+  },
+);
+
+it("S2 projects sampled poses before a later controller edit when an unused new parameter is skipped", async () => {
+  const { editor, base } = await openPaperBoat();
+  editor.addParameter();
+  const axis = editor.getSnapshot().parameters[0]!.id;
+  expect(
+    editor.editGeometry([
+      {
+        op: "grid",
+        meshId: "net",
+        drawItemId: base.drawItems![0]!.id,
+        columns: 2,
+        rows: 2,
+      },
+      { op: "replaceController", controller: spine(0) },
+      { op: "reparent", id: "net", parent: "spine", preserve: { pose: {} } },
+    ]),
+  ).toBe(true);
+  const mesh = editor.viewModel().meshes![0]!;
+  expect(
+    editor.editGeometry({
+      op: "remesh",
+      meshId: mesh.id,
+      preservationMode: "sampled",
+      sampling: { poses: [{}, {}], steps: 2 },
+      sources: mesh.vertices.map((_, vertex) => ({ vertex })),
+      triangles: mesh.triangles,
+    }),
+  ).toBe(true);
+  expect(
+    editor.editGeometry({ op: "replaceController", controller: spine(0, 2) }),
+  ).toBe(true);
+  await editor.save();
+  const session = editor.candidateSession();
+  await session.load(true);
+  await session.choose({
+    kind: "parameter",
+    objectId: axis,
+    field: "object",
+    choice: "current",
+  });
+  expect(session.getSnapshot().detail?.issue).toBeUndefined();
+  await session.prepare();
+  await session.openPrepared();
+  expect(session.getSnapshot().finished).toBe(true);
+  session.dispose();
+  expect(editor.viewModel().parameters).toEqual([]);
+  editor.navigateGeometry("undo");
+  const result = editor.viewModel().meshes![0]!;
+  expect(result.remesh?.sampling?.poses).toEqual([{}, {}]);
+  expect(result.remesh?.errors.map((e) => e.pose)).toEqual([{}, {}, {}]);
+  expect(editor.viewModel().controllers![0]).toEqual(spine(0));
 });

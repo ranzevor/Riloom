@@ -3,6 +3,7 @@ import type {
   BlobRef,
   RestorePlan,
   Candidate,
+  CandidateSummary,
   Change,
   CommandRequest,
   Draft,
@@ -51,6 +52,10 @@ export interface ProjectTransaction {
   paintJob(id: string): PaintJob | null;
   savePaintJob(job: PaintJob): void;
   candidate(id: string): Candidate | null;
+  candidateSummaries(includeDrafts: boolean): {
+    items: CandidateSummary[];
+    version: number;
+  };
   saveCandidate(candidate: Candidate): void;
   receipt(requestId: string): Receipt | null;
   saveReceipt(receipt: Receipt): void;

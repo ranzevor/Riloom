@@ -6,6 +6,8 @@ import {
   type Page,
 } from "playwright";
 import { PNG } from "pngjs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { prepareGeometry } from "../packages/authoring/dist/index.js";
 import type { Change } from "../packages/contracts/dist/index.js";
 import { iccp, withChunks, colorPsd } from "./color-fixtures.js";
@@ -22,6 +24,7 @@ import type {
   CommandRequest,
   Draft,
   ProjectState,
+  Receipt,
 } from "../packages/contracts/dist/index.js";
 import {
   temporaryDirectory,
@@ -2233,3 +2236,172 @@ it("retains the opening cut and protected texels when another editor removes the
   await dialog.waitFor({ state: "hidden" });
   expect((await read()).model.parameters).toEqual([]);
 }, 60000);
+
+it("S2 compares an old MCP candidate in Studio, preserves the manual edit and applies a new candidate in one undo group", async () => {
+  const { page, client, projectId } = await setup();
+  const failures: string[] = [];
+  page.on("pageerror", (error) => failures.push(error.message));
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  const saved = () =>
+    page.waitForFunction(
+      () => document.querySelector(".save-state")?.textContent === "工程已保存",
+    );
+  await openProject(page);
+  await importImage(page, "灯片", image(255, 0, 0, 255));
+  await button("应用草稿").click();
+  await saved();
+  const baseline = await read(),
+    drawing = baseline.model.drawItems![0]!;
+  await button("灯片").click();
+  await page.getByLabel("水平位置", { exact: true }).fill("24");
+  await page.getByLabel("名称", { exact: true }).fill("手调灯片");
+  await button("应用草稿").click();
+  await saved();
+  const manual = await read();
+  const draftId = crypto.randomUUID(),
+    scope = {
+      projectId,
+      expectedStorageGeneration: baseline.storageGeneration,
+    };
+  const mcp = new Client({ name: "studio-collaboration", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      path.resolve("apps/cli/dist/index.js"),
+      "mcp",
+      "--workspace",
+      path.join(directory!, "workspace"),
+    ],
+    stderr: "pipe",
+  });
+  const viaMcp = async ({ command, ...body }: CommandRequest) =>
+    (await mcp.callTool({ name: command, arguments: body }))
+      .structuredContent as unknown as Receipt;
+  let original: Candidate;
+  try {
+    await mcp.connect(transport);
+    success(
+      await viaMcp(
+        request(
+          "riloom.project.saveDraft",
+          {
+            draftId,
+            editorId: "mcp-light",
+            baseRevision: baseline.revision,
+            baseStateHash: baseline.stateHash,
+            editGeneration: 1,
+            changes: [
+              {
+                type: "updateDrawItem",
+                before: drawing,
+                after: { ...drawing, x: 160, y: 24 },
+              },
+            ],
+          },
+          { ...scope, expectedDraftVersion: 0 },
+        ),
+      ),
+    );
+    original = success(
+      await viaMcp(
+        request(
+          "riloom.project.prepareDraft",
+          { draftId },
+          { ...scope, expectedDraftVersion: 1 },
+        ),
+      ),
+    ).result.candidate as Candidate;
+    expect(
+      (
+        await viaMcp(
+          request(
+            "riloom.project.apply",
+            { draftId, candidateId: original.candidateId },
+            {
+              ...scope,
+              expectedDraftVersion: 1,
+              expectedRevision: baseline.revision,
+              expectedStateHash: baseline.stateHash,
+            },
+          ),
+        )
+      ).error?.code,
+    ).toBe("REVISION_CONFLICT");
+  } finally {
+    await transport.close();
+  }
+  await page.locator(".comparison-trigger span", { hasText: "1" }).waitFor();
+  await button("候选对比").click();
+  const dialog = page.getByRole("dialog", { name: "候选对比" });
+  const pixel = async (name: string, x: number, y: number) => {
+    await dialog
+      .locator('canvas[aria-label="' + name + '画布"][data-ready="true"]')
+      .waitFor();
+    await expect
+      .poll(async () => (await samplePixel(page, x, y, 1, name + "画布"))[0], {
+        timeout: 10000,
+      })
+      .toBeCloseTo(1);
+  };
+  const keep = button("保留当前 · 手调灯片 · 横坐标");
+  await keep.waitFor();
+  expect(await button("重新准备候选").isDisabled()).toBe(true);
+  await pixel("原候选", 175, 45);
+  await button("当前工程").click();
+  await pixel("当前工程", 40, drawing.y + 16);
+  await keep.click();
+  await pixel("合并结果", 40, 45);
+  const requests: string[] = [];
+  await page.route("**/api/v1/commands", async (route) => {
+    const q = route.request().postDataJSON() as CommandRequest;
+    if (q.command !== "riloom.project.reprepareCandidate")
+      return route.continue();
+    requests.push(q.requestId);
+    if (requests.length === 1) {
+      await route.fetch();
+      await route.abort();
+      return;
+    }
+    await route.continue();
+  });
+  await button("重新准备候选").click();
+  await button("核对上次操作").click();
+  await button("应用新候选").waitFor();
+  expect(requests).toEqual([requests[0], requests[0]]);
+  expect((await read()).model).toEqual(manual.model);
+  await button("应用新候选").click();
+  await dialog.waitFor({ state: "detached" });
+  const merged = await read();
+  expect(merged.model.drawItems).toEqual([
+    { ...drawing, x: 24, y: 24, name: "手调灯片" },
+  ]);
+  expect(merged.revision).toBe(manual.revision + 1);
+  await page.reload();
+  await button("手调灯片").waitFor();
+  await button("撤销").click();
+  await expect.poll(async () => (await read()).model).toEqual(manual.model);
+  await button("重做").click();
+  await expect.poll(async () => (await read()).model).toEqual(merged.model);
+  const old = success(
+    await client.execute(
+      request(
+        "riloom.project.compareCandidate",
+        { draftId, candidateId: original.candidateId },
+        scope,
+      ),
+    ),
+  );
+  expect(old.result.comparison).toMatchObject({
+    source: {
+      draftStatus: "editing",
+      draftVersion: 1,
+      candidateId: original.candidateId,
+    },
+  });
+  expect(failures).toEqual([]);
+});

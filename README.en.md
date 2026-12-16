@@ -19,7 +19,7 @@ The design connects two ways of working. Riloom Studio provides a canvas-centere
 <a id="status"></a>
 ## Project status
 
-The project is developing **M2 artwork and free-form authoring**. Project creation, PNG and layered 8-bit RGB PSD import, ICC color management, raster masks on layers and nested groups, group rendering, full-frame PNG paint round trips, mesh and UV editing, remeshing, rotation and warp controls, multi-axis keyforms, garment opening splits and dynamic occlusion checks, draft saving, candidate application, shared undo and redo, reopening, and project backup and recovery are implemented. Studio, MCP, CLI, and SDK clients share one local workspace service.
+The project is developing **M2 artwork and free-form authoring**. Project creation, PNG and layered 8-bit RGB PSD import, ICC color management, raster masks on layers and nested groups, group rendering, full-frame PNG paint round trips, mesh and UV editing, remeshing, rotation and warp controls, multi-axis keyforms, garment opening splits and dynamic occlusion checks, draft saving, candidate comparison and conflict resolution, candidate application, shared undo and redo, reopening, and project backup and recovery are implemented. Studio, MCP, CLI, and SDK clients share one local workspace service.
 
 The first version progresses through the project foundation, free-form authoring, expression and repair workflows, and native integration with standalone delivery. See the [roadmap](docs/project/roadmap.md) for each stage and its completion criteria.
 
@@ -57,11 +57,14 @@ Select an applied drawing and open “补画” above the canvas. Mark the edita
 
 To try a garment opening with the [masked window](tests/fixtures/masked-window.psd), apply the import, select 蓝光 as the fabric and open “衣口分层”. Choose 底色 as the middle drawing. Adjust the cut and protected areas, then use “分层预演” to inspect the overlap. Choose “检查并准备分层” to compare the candidate with the original. Apply it or keep the draft for later. [Opening workflow](docs/design/studio.md#opening-workflow) · [Commands and SDK](docs/reference/commands-and-tasks.md#opening-commands)
 
+Open “候选对比” in the top bar to review work from another client. Compare the base revision, current project and incoming candidate, then choose how to resolve each conflict. Check the merged preview, select “重新准备候选” and apply it with “应用新候选”. The original draft stays available. [Collaboration workflow](docs/design/studio.md#candidate-comparison) · [Commands and SDK](docs/reference/commands-and-tasks.md#candidate-commands)
+
 Use “备份与恢复” in the top bar to create, import, and restore project backups. Restoration publishes a new project directory and reopens it. Other clients reopen the project to use the restored storage generation.
 
 ```sh
 pnpm start -- asset import --workspace ./.local/workspace --project <project-id> --source ./artwork.png
 pnpm start -- project list --workspace ./.local/workspace --json
+pnpm start -- candidate list --workspace ./.local/workspace --project <project-id> --json
 pnpm start -- mcp --workspace ./.local/workspace
 pnpm start -- stop --workspace ./.local/workspace
 ```

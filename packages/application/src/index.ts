@@ -1,3 +1,8 @@
+import {
+  compareCandidate,
+  reprepareCandidate,
+  publishCandidate,
+} from "./comparison.js";
 import { geometryDraft, queryPose } from "./geometry.js";
 import { verifyGeometryChanges } from "@riloom/authoring";
 export { verifyGeometryChanges };
@@ -409,6 +414,40 @@ export class Application {
                 tx.receipt(request.arguments.requestId as string),
               ),
             };
+            break;
+          case "riloom.project.listCandidates": {
+            const includeDrafts = !!request.arguments.includeDrafts,
+              activeOnly = !!request.arguments.activeOnly;
+            const collection = tx.candidateSummaries(includeDrafts);
+            const sources = collection.items.filter(
+              (s) =>
+                !activeOnly ||
+                (s.draftStatus === "editing" &&
+                  s.draftVersion === s.currentDraftVersion &&
+                  s.status !== "applied"),
+            );
+            result = {
+              ...this.page(
+                sources.map((source) => ({
+                  ...source,
+                  recordVersion: source.currentDraftVersion,
+                })),
+                collection.version,
+                request,
+                "candidates",
+                (source) => source.candidateId ?? "draft/" + source.draftId,
+                JSON.stringify([
+                  tx.state().storageGeneration,
+                  includeDrafts,
+                  activeOnly,
+                ]),
+              ),
+              total: sources.length,
+            };
+            break;
+          }
+          case "riloom.project.compareCandidate":
+            result = { comparison: compareCandidate(tx, request) };
             break;
           case "riloom.project.getDraft": {
             const draft = tx.draft(request.arguments.draftId as string);
@@ -897,10 +936,7 @@ export class Application {
         inverseChanges: draft.inverseChanges,
         status: "ready",
       };
-      tx.saveCandidate(candidate);
-      tx.addEvent("candidate.prepared", operationId, {
-        candidateId: candidate.candidateId,
-      });
+      publishCandidate(tx, operationId, candidate);
       return { candidate };
     }
     const state = tx.state();
@@ -913,6 +949,39 @@ export class Application {
         revision: state.revision,
         stateHash: asJson(state.stateHash),
       });
+    if (request.command === "riloom.project.reprepareCandidate") {
+      const plan = reprepareCandidate(tx, request, state);
+      if (!plan.fields)
+        return {
+          source: plan.source,
+          unchanged: true,
+          draft: null,
+          candidate: null,
+        };
+      const saved = this.edit(
+        tx,
+        validateRequest({
+          ...request,
+          command: "riloom.project.saveDraft",
+          expectedDraftVersion: 0,
+          arguments: plan.fields,
+        }),
+        operationId,
+        plan.confirmed,
+      );
+      const draft = saved.draft as Draft;
+      const prepared = this.edit(
+        tx,
+        {
+          ...request,
+          command: "riloom.project.prepareDraft",
+          expectedDraftVersion: draft.draftVersion,
+          arguments: { draftId: draft.draftId },
+        },
+        operationId,
+      );
+      return { source: plan.source, unchanged: false, draft, ...prepared };
+    }
     if (request.command === "riloom.project.apply") {
       const draft = requireDraft(
         tx,
@@ -1041,6 +1110,7 @@ export class Application {
     request: CommandRequest,
     collection: string,
     idOf: (item: T) => string,
+    filters?: string,
   ): Record<string, unknown> {
     const limit = (request.arguments.limit as number | undefined) ?? 50;
     const scope = request.projectId ?? this.workspace.workspaceId;
@@ -1065,6 +1135,7 @@ export class Application {
         generation: string;
         scope: string;
         collection: string;
+        filters?: string;
         version: number;
         limit: number;
         after: string;
@@ -1078,10 +1149,15 @@ export class Application {
         cursor.generation !== this.generation ||
         cursor.scope !== scope ||
         cursor.collection !== collection ||
+        cursor.filters !== filters ||
         cursor.version !== collectionVersion ||
         cursor.limit !== limit
       )
-        throw new RiloomError("CURSOR_INVALIDATED", "列表已经变化，请重新读取");
+        throw new RiloomError(
+          "CURSOR_INVALIDATED",
+          "列表已经变化，请重新读取",
+          { collectionVersion },
+        );
       after = cursor.after;
     }
     const ordered = [...items].sort((a, b) =>
@@ -1096,6 +1172,7 @@ export class Application {
           generation: this.generation,
           scope,
           collection,
+          filters,
           version: collectionVersion,
           limit,
           after: idOf(page.at(-1)!),

@@ -19,7 +19,7 @@ Riloom 面向角色美术、模型制作者和自动化工具开发者，将分�
 <a id="status"></a>
 ## 当前阶段
 
-当前推进 **M2 素材与自由制作**。已实现工程创建、PNG 与 8 位 RGB 分层 PSD 导入、ICC 色彩管理、像素与嵌套分组遮罩、分组视口、全画框 PNG 补画往返、网格和 UV 编辑、重布网、旋转与变形笼、多轴关键形、衣口分层与动态遮挡检查、草稿保存、候选应用、共享撤销重做、保存重开及工程备份恢复。Studio、MCP、CLI 和 SDK 共用本地工作区服务。
+当前推进 **M2 素材与自由制作**。已实现工程创建、PNG 与 8 位 RGB 分层 PSD 导入、ICC 色彩管理、像素与嵌套分组遮罩、分组视口、全画框 PNG 补画往返、网格和 UV 编辑、重布网、旋转与变形笼、多轴关键形、衣口分层与动态遮挡检查、草稿保存、候选对比与冲突处理、候选应用、共享撤销重做、保存重开及工程备份恢复。Studio、MCP、CLI 和 SDK 共用本地工作区服务。
 
 首版按“工程底座 → 自由制作 → 表现与返修 → 原生适配与独立交付”推进。各阶段的范围和完成条件见[实施路线图](docs/project/roadmap.md)。
 
@@ -57,11 +57,14 @@ pnpm start -- studio --workspace ./.local/workspace
 
 试做衣口分层时，可用已应用的[双层窗](tests/fixtures/masked-window.psd)代替角色素材。选中“蓝光”，打开“衣口分层”，以“底色”为中间绘画。调整切线和保护区，切换“分层预演”查看遮挡。选择“检查并准备分层”，对照原稿与合成候选，再应用或保留草稿。[分层操作](docs/design/studio.md#opening-workflow) · [命令和 SDK](docs/reference/commands-and-tasks.md#opening-commands)
 
+与其他入口协作时，在顶栏打开“候选对比”。查看基线、当前工程和候选，逐项选择冲突值。切换画面核对合并结果，选择“重新准备候选”，再选择“应用新候选”。原草稿可继续查看。[协作步骤](docs/design/studio.md#candidate-comparison) · [命令和 SDK](docs/reference/commands-and-tasks.md#candidate-commands)
+
 顶栏“备份与恢复”可创建、导入和恢复工程备份。恢复使用新工程目录，并自动重新打开工程。其他客户端通过重新打开工程接入新的存储世代。
 
 ```sh
 pnpm start -- asset import --workspace ./.local/workspace --project <project-id> --source ./artwork.png
 pnpm start -- project list --workspace ./.local/workspace --json
+pnpm start -- candidate list --workspace ./.local/workspace --project <project-id> --json
 pnpm start -- mcp --workspace ./.local/workspace
 pnpm start -- stop --workspace ./.local/workspace
 ```

@@ -26,6 +26,7 @@ import {
   type RestoreExpectation,
   type RestorePlan,
   type Candidate,
+  type CandidateSummary,
   type Change,
   type Draft,
   type ProjectModel,
@@ -420,6 +421,60 @@ class ProjectTransactionImpl
       .prepare("SELECT data FROM candidates WHERE id=?")
       .get(id) as { data: string } | undefined;
     return row ? parse(row.data) : null;
+  }
+  candidateSummaries(includeDrafts: boolean) {
+    // Keep large ChangeSets out of the list response, including for superseded versions.
+    const items = this.db
+      .prepare(
+        `
+      SELECT c.id AS candidateId, d.id AS draftId,
+        json_extract(c.data, '$.draftVersion') AS draftVersion,
+        json_extract(d.data, '$.draftVersion') AS currentDraftVersion,
+        json_extract(d.data, '$.draftStatus') AS draftStatus,
+        coalesce(json_extract(d.data, '$.kind'), 'editing') AS kind,
+        json_extract(d.data, '$.editorId') AS editorId,
+        json_extract(c.data, '$.sourceRevision') AS sourceRevision,
+        json_array_length(c.data, '$.changes') AS changeCount,
+        json_extract(c.data, '$.status') AS status
+      FROM candidates c JOIN drafts d ON d.id = json_extract(c.data, '$.draftId')
+    `,
+      )
+      .all() as unknown as CandidateSummary[];
+    // The store retains candidate and draft rows. A candidate can leave the
+    // active set only once. Count those transitions separately from changes
+    // to a draft's display fields and unrelated project or job events.
+    let version = items.length;
+    for (const item of items)
+      if (
+        item.draftVersion !== item.currentDraftVersion ||
+        item.draftStatus !== "editing"
+      )
+        version++;
+    if (includeDrafts) {
+      const prepared = new Set(
+        items
+          .filter((item) => item.draftVersion === item.currentDraftVersion)
+          .map((item) => item.draftId),
+      );
+      const drafts = this.db
+        .prepare(
+          `
+        SELECT id AS draftId, json_extract(data,'$.draftVersion') AS draftVersion,
+          json_extract(data,'$.draftVersion') AS currentDraftVersion,
+          json_extract(data,'$.draftStatus') AS draftStatus, coalesce(json_extract(data,'$.kind'),'editing') AS kind,
+          json_extract(data,'$.editorId') AS editorId, json_extract(data,'$.baseRevision') AS sourceRevision,
+          json_array_length(data,'$.changes') AS changeCount, 'draft' AS status
+        FROM drafts
+      `,
+        )
+        .all() as unknown as CandidateSummary[];
+      for (const draft of drafts) {
+        version += draft.draftStatus === "editing" ? 1 : 2;
+        if (draft.draftStatus === "editing" && !prepared.has(draft.draftId))
+          items.push(draft);
+      }
+    }
+    return { items, version };
   }
   saveCandidate(candidate: Candidate): void {
     this.db

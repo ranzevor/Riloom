@@ -11,6 +11,7 @@ import {
   RiloomClient,
   waitForPaintJob,
 } from "@riloom/sdk";
+import { candidateCommand } from "./candidates.js";
 import { openingCommand } from "./opening.js";
 import { paintCommand, paintOptions, exitCode } from "./paint.js";
 import { serviceEntryPoint } from "@riloom/service";
@@ -160,6 +161,8 @@ async function main(): Promise<void> {
       request = JSON.parse(
         readFileSync(values.input, "utf8"),
       ) as CommandRequest;
+    else if (positionals[0] === "candidate")
+      request = candidateCommand(positionals, values);
     else if (positionals[0] === "opening" || positionals[0] === "geometry") {
       const action = positionals[1],
         opening = positionals[0] === "opening";
@@ -368,7 +371,7 @@ async function main(): Promise<void> {
       if (!command)
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 studio、mcp、project create/list/get、asset import、geometry、opening、paint、job、backup、call 或 stop",
+          "请选择 studio、mcp、project create/list/get、asset import、candidate、geometry、opening、paint、job、backup、call 或 stop",
         );
       request = {
         requestId: randomUUID(),

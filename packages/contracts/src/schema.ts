@@ -352,6 +352,63 @@ export interface Candidate {
   inverseChanges: Change[];
   status: "ready" | "applied";
 }
+export interface CandidateSummary {
+  candidateId?: string;
+  draftId: string;
+  draftVersion: number;
+  currentDraftVersion: number;
+  draftStatus: Draft["draftStatus"];
+  kind: "editing" | "paint" | "opening";
+  editorId: string;
+  sourceRevision: number;
+  changeCount: number;
+  status: Candidate["status"] | "draft";
+}
+const comparisonKinds = [
+  "parameter",
+  "drawing",
+  "group",
+  "asset",
+  "mesh",
+  "controller",
+  "project",
+] as const;
+export interface ComparisonKey {
+  kind: (typeof comparisonKinds)[number];
+  objectId: string;
+  field: string;
+}
+export interface ConflictChoice extends ComparisonKey {
+  choice: "current" | "candidate";
+}
+export interface ComparisonPositions {
+  base: number | null;
+  current: number | null;
+  candidate: number | null;
+}
+export interface CandidateDifference extends ComparisonKey {
+  positions?: ComparisonPositions;
+  name: string;
+  base: Json;
+  current: Json;
+  candidate: Json;
+  status: "current" | "candidate" | "same" | "conflict";
+}
+export interface CandidateComparison {
+  source: CandidateSummary;
+  revision: number;
+  stateHash: StateHash;
+  storageGeneration: string;
+  differences: CandidateDifference[];
+  // null means the selection is incomplete or invalid, [] means it already matches.
+  preview: Change[] | null;
+  issue?: { code: ErrorCode; message: string; details: Record<string, Json> };
+  models?: {
+    base: ProjectModel;
+    current: ProjectModel;
+    candidate: ProjectModel;
+  };
+}
 export type ErrorCode =
   | "INVALID_INPUT"
   | "PERMISSION_DENIED"
@@ -480,6 +537,28 @@ const changes = {
   minItems: 0,
   maxItems: maxDraftChanges,
   items: changeSchema,
+};
+// An update may expose every editable property and the mask's independent
+// placement and appearance controls in the same operation.
+const maxComparisonFields =
+  Math.max(
+    Object.keys(parameterSchema.properties).length,
+    Object.keys(drawItemSchema.properties).length,
+    Object.keys(groupSchema.properties).length,
+  ) + Object.keys(pixelMaskSchema.properties).length;
+const comparisonArguments = {
+  draftId: id,
+  candidateId: id,
+  choices: {
+    type: "array",
+    maxItems: maxDraftChanges * maxComparisonFields,
+    items: object({
+      kind: { enum: comparisonKinds },
+      objectId: id,
+      field: id,
+      choice: { enum: ["current", "candidate"] },
+    }),
+  },
 };
 export const commands = {
   ...paintCommands,
@@ -671,6 +750,38 @@ export const commands = {
     description: "丢弃指定版本的草稿",
     schema: object({ draftId: id }),
   },
+  "riloom.project.listCandidates": {
+    scope: "project",
+    kind: "query",
+    description: "分页读取候选的来源、草稿版本与应用状态",
+    schema: object(
+      {
+        ...listArguments.properties,
+        includeDrafts: { type: "boolean" },
+        activeOnly: { type: "boolean" },
+      },
+      [],
+    ),
+  },
+  "riloom.project.compareCandidate": {
+    scope: "project",
+    kind: "query",
+    description: "对照基线、当前工程与候选或草稿，预览冲突选择的结果",
+    schema: object(
+      { ...comparisonArguments, includeModels: { type: "boolean" } },
+      ["draftId"],
+    ),
+  },
+  "riloom.project.reprepareCandidate": {
+    scope: "project",
+    kind: "prepare",
+    description: "核对逐项选择，在当前修订另存草稿和候选，保留原版本",
+    schema: object({ ...comparisonArguments, editorId: id }, [
+      "draftId",
+      "editorId",
+      "choices",
+    ]),
+  },
   "riloom.project.prepareDraft": {
     scope: "project",
     kind: "prepare",
@@ -713,6 +824,7 @@ export const requestSchema = (command: CommandName) => {
       "riloom.asset.importPsd",
       "riloom.project.discardDraft",
       "riloom.project.prepareDraft",
+      "riloom.project.reprepareCandidate",
       "riloom.project.apply",
       "riloom.authoring.geometry.prepare",
       "riloom.authoring.opening.review",
@@ -722,6 +834,12 @@ export const requestSchema = (command: CommandName) => {
     ].includes(command)
   )
     required.push("expectedDraftVersion");
+  if (command === "riloom.project.reprepareCandidate")
+    required.push(
+      "expectedRevision",
+      "expectedStateHash",
+      "expectedStorageGeneration",
+    );
   if (spec.kind === "apply")
     required.push("expectedRevision", "expectedStateHash");
   if (command === "riloom.job.cancel" || command === "riloom.job.resume")

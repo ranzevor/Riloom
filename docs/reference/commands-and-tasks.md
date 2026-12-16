@@ -42,6 +42,9 @@ MCP 通过 stdio 公开同名工具、类型化结果、分页资源和进度。
 | `riloom.project.getDraft` | draftId，result.draft 和 result.base 返回草稿与对应基线模型 |
 | `riloom.project.listDrafts` | limit 和 cursor，返回保存的草稿列表 |
 | `riloom.project.prepareDraft` | draftId 和 expectedDraftVersion，result.candidate 返回固定版本候选 |
+| `riloom.project.listCandidates` | 分页读取[候选来源](#candidate-commands)和对应草稿状态 |
+| `riloom.project.compareCandidate` | 对照基线、工程和提案，返回差异、选择诊断和可应用的预览 |
+| `riloom.project.reprepareCandidate` | 核对来源、逐项选择和当前工程前提，另存独立草稿和候选 |
 | `riloom.project.apply` | candidateId、draftId、草稿与工程前提，原子提交模型、草稿终结和回执 |
 | `riloom.project.discardDraft` | draftId 和 expectedDraftVersion，终结草稿 |
 | `riloom.project.undo`、`riloom.project.redo` | undoGroupId、工程前提和 expectedHistoryVersion，导航共享历史 |
@@ -53,7 +56,7 @@ Parameter 字段为 id、name、unit、min、default、max、value。id 稳定�
 
 创建目录为工作区内单级 `.riloom` 目录名。已有非空目录返回 RESOURCE_BUSY。创建意图持久化后，完整初始化结果由重启接续登记；初始化完成前中断的请求保存失败回执，可用新请求重新创建。每次模型应用形成一个完整撤销组。
 
-Studio 自动保存最多保留一个在途请求，后续输入在前次保存确认后提交。应用结果未知时保留原请求进行核对，确认前暂停该草稿的编辑。其他入口修改模型时保留当前草稿；选择“保留编辑并重新准备”会将本次修改的字段应用到当前模型，再保存为新草稿。
+Studio 自动保存最多保留一个在途请求，后续输入在前次保存确认后提交。应用结果未知时保留原请求进行核对，确认前暂停该草稿的编辑。其他入口修改模型时保留当前草稿。“保留编辑并重新准备”可将互不冲突的改动另存为新草稿。出现冲突时先[比较并选择](#candidate-commands)。
 
 浏览器使用启动链接中的一次性短期凭据建立会话。服务校验回环 Host、同源 Origin、会话 Cookie 和写请求的 CSRF 值。SSE 以 projectId 和 after 订阅，重连优先使用 Last-Event-ID；事件包含工程身份、序号、修订和操作身份。IPC 校验操作系统提供的对端身份，再完成绑定工作区与服务世代的授权握手。
 
@@ -176,6 +179,42 @@ HTTP、MCP、CLI 和 SDK 使用同一个受验封套与回执。不以新 reques
 每个编辑会话为其当前草稿保留一个在途保存请求，后续输入更新本地 editGeneration，待前次回执确认后保存最新完整编辑内容。保存回执的 result 包含 editorId、draftId、draftVersion、draftStatus 和已确认 editGeneration，以 requestId、editorId、draftId 与代次关联本次确认。较旧回执完成原请求的核对，界面保存状态由当前本地代次与已确认代次比较得出。版本冲突保留本地编辑和服务端版本，读取差异后重新准备或另存新草稿。
 
 交由模型应用的草稿版本暂停该编辑会话对原草稿的后续保存，新增预览输入在原结果确认后另存新草稿。应用固定的草稿版本时，候选绑定 draftId 与 draftVersion，项目应用事务同时核对草稿版本和模型前提，提交模型、逆操作与回执，并把该版本标记为 applied。丢弃标记为 discarded。两种终结均递增草稿版本，保留终结标记和请求去重记录。后续编辑建立新草稿，终结草稿的重新保存返回 REVISION_CONFLICT 和终结版本，迟到保存按原身份返回回执或版本冲突。
+
+<a id="candidate-commands"></a>
+
+### 候选对比与重新准备
+
+命令使用工程作用域和版本 `1.0.0`。Studio 的[候选对比](../design/studio.md#candidate-comparison)、MCP 同名工具、CLI 与 [SDK](../../packages/sdk/src/candidates.ts)使用同一份来源和选择。
+
+| 命令 | CLI | SDK 请求构造器 |
+| --- | --- | --- |
+| `riloom.project.listCandidates` | `candidate list` | `candidateListRequest` |
+| `riloom.project.compareCandidate` | `candidate compare` | `candidateCompareRequest` |
+| `riloom.project.reprepareCandidate` | `candidate reprepare` | `candidateReprepareRequest` |
+| `riloom.project.apply` | `candidate apply` | `candidateApplyRequest` |
+
+1. 列表按候选 ID 续页，接受 limit 和 cursor。activeOnly 为 true 时仅列出仍在编辑且版本相符的来源。includeDrafts 为 true 时还会列出当前版本没有候选的编辑中草稿。两项默认关闭。items 给出 candidateId（未准备时省略）、draftId、draftVersion、currentDraftVersion、draftStatus、editorId、kind、sourceRevision、changeCount、status 和 recordVersion。total 为筛选后的总数。翻页保持相同筛选、存储世代和页大小。candidate.prepared 事件的 collectionVersion 对应默认候选集合，含草稿页面使用自己的集合版本，仅在相同筛选范围内比较版本。
+2. 比较传 draftId，指定 candidateId 可固定某一候选，省略它则读取已保存的草稿。expectedDraftVersion 可固定要看的版本。result.comparison 含 source、revision、stateHash、storageGeneration、differences、preview 和可选的 issue。includeModels 为 true 时附带 models.base、models.current 和 models.candidate。旧版本与终结版本只供对照。
+3. 差异以 kind、objectId、field 标识，给出 base、current、candidate 三个值，缺失为 null。status 为 current 时保留当前值，candidate 时采用候选值，same 表示双方一致，conflict 要求明确选择。新增、删除、素材、网格和控制的完整对象用 object 表示。删除与调序相遇，或双方新增同一标识但落点不同，也按 object 选择。positions 给出 base、current 和 candidate 在各自列表内从 0 起算的位置，缺失为 null。独立插入其他对象导致的下标平移不视为调序。嵌套遮罩像素来源相同时，可分别选择 mask.disabled、mask.density 等属性。几何操作依照原手势顺序复验。
+4. 将选择作为 choices 数组传给比较或重新准备。每项复制差异的三个标识，并将 choice 设为 current 或 candidate。候选独有的改动也可选择 current 跳过。重复或不适用的选择返回 INVALID_INPUT。比较时可在封套中带上已读的工程前提，防止把旧选择套用到后续修订。preview 为 null 时核对 issue 和对象，非空数组是相对于当前工程的有序 ChangeSet，空数组表示已与当前工程一致。
+5. 重新准备传 draftId、原 candidateId（若有）、editorId 和完整 choices。封套必填 expectedDraftVersion、expectedRevision、expectedStateHash、expectedStorageGeneration，分别取自所选来源版本和本次比较的工程前提。服务在写事务中重算差异和几何来源，检查素材引用与对象关系。缺少冲突选择或修订、草稿版本变化时返回 REVISION_CONFLICT。选择无效或引用不完整时不发布新草稿。补画与衣口分层分别使用[补画复用](#paint-and-draft-commands)和[分层复验](#opening-commands)。
+6. 成功后 result 包含 source、draft 和 candidate，原版本保持可读。结果与当前工程相同时 unchanged 为 true，draft 和 candidate 均为 null。应用新候选使用返回的 draftId、candidateId、draftVersion 和新候选的 sourceRevision、sourceStateHash，带上同一 storageGeneration。应用单独提交，产生一次工程撤销。若应用时又遇到冲突，可继续比较这份新候选。
+
+CLI 用 --workspace 和 --project 指定工作区和工程。比较可直接传 --draft 与 --candidate。各动作可用 `--input <文件>` 或 `--input -` 读取一个 JSON 对象，写操作需要该输入。版本前提和业务参数与 SDK 一样放在同一层。命令行必须提供 --project。requestId 可通过 --request-id 或 JSON 指定。两处都提供同一字段时，值须一致。
+
+~~~sh
+pnpm start -- candidate list --workspace ./.local/workspace --project <project-id> --json
+pnpm start -- candidate compare --workspace ./.local/workspace --project <project-id> --draft <draft-id> --candidate <candidate-id> --json
+~~~
+
+示例中，参数 pitch 的名称取自当前工程，值取自提案。以下为 choices 数组，标识须与实际差异一致。
+
+~~~json
+[
+  { "kind": "parameter", "objectId": "pitch", "field": "name", "choice": "current" },
+  { "kind": "parameter", "objectId": "pitch", "field": "value", "choice": "candidate" }
+]
+~~~
 
 <a id="undo-history"></a>
 
