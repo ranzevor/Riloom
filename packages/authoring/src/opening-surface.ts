@@ -293,6 +293,8 @@ export function inspectOpeningSurface(
   const groups = (model.groups ?? []).filter((g) => scope.gates.has(g.id));
   const masked = scope.local.size > 0;
   const maskedParts =
+    !!front.clipBaseId ||
+    !!back.clipBaseId ||
     enabledInputs(front.objectMask).length > 0 ||
     enabledInputs(back.objectMask).length > 0;
   const extras = new Map<string, { asset: Asset; data: Uint8Array }>();

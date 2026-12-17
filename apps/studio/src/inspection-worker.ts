@@ -11,7 +11,7 @@ export interface InspectionInput {
   images: ScenePixels;
   buffers: MaskPixels;
   pose?: Pose | undefined;
-  previewTarget?: string | undefined;
+  previewTarget?: import("@riloom/core").CoverageTarget | undefined;
   only?: ReadonlySet<string> | undefined;
 }
 

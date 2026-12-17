@@ -47,6 +47,10 @@ export type Json =
   null | boolean | number | string | Json[] | { [key: string]: Json };
 export const version = "1.0.0";
 export const assetImportVersion = "1.1.0";
+export const psdImportVersion = "1.2.0";
+export const layersVersion = "1.1.0";
+import { clippingFormat, psdCompositeSchema, psdModes } from "./psd.js";
+export * from "./psd.js";
 export const parameterSchema = {
   type: "object",
   additionalProperties: false,
@@ -137,6 +141,7 @@ export const assetSchema = {
     bitDepth: { enum: [8, 16] },
     source: blobSchema,
     psdLayer: { type: "integer", minimum: 0, maximum: 255 },
+    psdComposite: psdCompositeSchema,
     pixels: blobSchema,
     colorSpace: { const: "srgb" },
     colorSource: {
@@ -232,6 +237,7 @@ export const drawItemSchema = {
     assetId: id,
     mask: pixelMaskSchema,
     objectMask: objectMaskSchema,
+    clipBaseId: id,
     parentId: id,
     x: { type: "number" },
     y: { type: "number" },
@@ -259,6 +265,7 @@ export const groupSchema = {
     parentId: id,
     mask: pixelMaskSchema,
     objectMask: objectMaskSchema,
+    clipBaseId: id,
     name: drawItemSchema.properties.name,
     visible: drawItemSchema.properties.visible,
     opacity: drawItemSchema.properties.opacity,
@@ -314,6 +321,7 @@ export const projectFormats = [
   geometryFormat,
   openingFormat,
   objectMaskFormat,
+  clippingFormat,
 ] as const;
 const objectChangeSchema = {
   oneOf: [
@@ -608,6 +616,12 @@ const layerEditSchema = {
     {
       type: "object",
       additionalProperties: false,
+      required: ["op", "id", "baseId"],
+      properties: { op: { const: "setClipping" }, id, baseId: layerParent },
+    },
+    {
+      type: "object",
+      additionalProperties: false,
       required: ["op", "id", "name"],
       properties: {
         op: { const: "createGroup" },
@@ -689,10 +703,11 @@ export interface LayerSample {
 }
 export const commands = {
   "riloom.authoring.layers.prepare": {
+    version: layersVersion,
     scope: "project",
     kind: "prepare",
     description:
-      "在固定来源上组织绘画与分组、设置对象遮罩，保存草稿并准备可撤销候选",
+      "在固定来源上组织绘画与分组、设置对象遮罩和同级剪贴基底，保存草稿并准备可撤销候选",
     schema: object({
       draftId: id,
       editorId: id,
@@ -707,10 +722,11 @@ export const commands = {
     }),
   },
   "riloom.evaluate.layers": {
+    version: layersVersion,
     scope: "project",
     kind: "query",
     description:
-      "按工程坐标采样当前工程或指定草稿的合成 RGBA、点选对象与目标的对象遮罩覆盖率",
+      "按工程坐标采样当前工程或指定草稿的合成 RGBA、点选对象、目标的对象遮罩及剪贴基底覆盖率",
     schema: object(
       {
         x: { type: "number" },
@@ -751,15 +767,39 @@ export const commands = {
       ["name", "pngBase64"],
     ),
   },
-  "riloom.asset.importPsd": {
+  "riloom.asset.inspectPsd": {
     scope: "project",
-    kind: "prepare",
-    version: assetImportVersion,
+    kind: "query",
     description:
-      "导入分层 PSD 并准备工程草稿。超出 sRGB 时返回逐层范围，仅在制作者选定裁切时传入 gamutPolicy=clip-srgb。",
+      "只读预检分层 PSD，按目标工程或指定草稿核算容量和格式升级，列出图层、剪贴、兼容问题与可用预览。",
     schema: object(
       {
         name: { type: "string", minLength: 1, maxLength: 120 },
+        psdBase64: {
+          type: "string",
+          minLength: 36,
+          maxLength: maxEncodedArtworkLength,
+        },
+        draftId: id,
+        editorId: id,
+        baseRevision: integer,
+        baseStateHash: hash,
+      },
+      ["name", "psdBase64"],
+    ),
+  },
+  "riloom.asset.importPsd": {
+    scope: "project",
+    kind: "prepare",
+    version: psdImportVersion,
+    previousVersions: [assetImportVersion],
+    description:
+      "导入 PSD 并准备完整草稿。默认保留分层剪贴。仅在明确选择整图烘焙后用 psdMode=bake。超出 sRGB 时可独立选择 gamutPolicy=clip-srgb。",
+    schema: object(
+      {
+        name: { type: "string", minLength: 1, maxLength: 120 },
+        psdMode: { enum: psdModes },
+        expectedSourceHash: hash,
         psdBase64: {
           type: "string",
           minLength: 36,

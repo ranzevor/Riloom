@@ -11,6 +11,9 @@ import {
 import {
   RiloomError,
   assetImportVersion,
+  psdImportVersion,
+  version,
+  type PsdMode,
   type GamutPolicy,
   type StateHash,
   type CommandRequest,
@@ -19,7 +22,16 @@ import {
   type Receipt,
 } from "@riloom/contracts";
 
-export type { GamutPolicy, GamutRange, WorkingImage } from "@riloom/contracts";
+export type {
+  GamutPolicy,
+  GamutRange,
+  WorkingImage,
+  PsdMode,
+  PsdInspection,
+  PsdLayerInfo,
+  PsdThumbnail,
+  PsdComposite,
+} from "@riloom/contracts";
 export * from "./paint.js";
 export * from "./jobs.js";
 export * from "./recipe.js";
@@ -27,6 +39,39 @@ export * from "./geometry.js";
 export * from "./layers.js";
 export * from "./opening.js";
 export * from "./candidates.js";
+
+export function psdInspectRequest(input: {
+  requestId: string;
+  projectId: string;
+  name: string;
+  source: Uint8Array;
+  expectedStorageGeneration?: string;
+  expectedDraftVersion?: number;
+  draftId?: string;
+  editorId?: string;
+  baseRevision?: number;
+  baseStateHash?: StateHash;
+}): CommandRequest {
+  const {
+    source,
+    requestId,
+    projectId,
+    expectedStorageGeneration,
+    expectedDraftVersion,
+    ...args
+  } = input;
+  return {
+    requestId,
+    projectId,
+    ...(expectedStorageGeneration !== undefined
+      ? { expectedStorageGeneration }
+      : {}),
+    ...(expectedDraftVersion !== undefined ? { expectedDraftVersion } : {}),
+    command: "riloom.asset.inspectPsd",
+    commandVersion: version,
+    arguments: { ...args, psdBase64: Buffer.from(source).toString("base64") },
+  };
+}
 
 export function artworkImportRequest(input: {
   requestId: string;
@@ -37,6 +82,8 @@ export function artworkImportRequest(input: {
   source: Uint8Array;
   name: string;
   gamutPolicy?: GamutPolicy;
+  psdMode?: PsdMode;
+  expectedSourceHash?: StateHash;
   draftId?: string;
   editorId?: string;
   baseRevision?: number;
@@ -52,13 +99,21 @@ export function artworkImportRequest(input: {
     ...options
   } = input;
   const psd = format === "psd";
+  if (
+    !psd &&
+    (options.psdMode !== undefined || options.expectedSourceHash !== undefined)
+  )
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "只有 PSD 导入支持分层选择和预检摘要",
+    );
   return {
     requestId,
     projectId,
     expectedStorageGeneration,
     expectedDraftVersion,
     command: psd ? "riloom.asset.importPsd" : "riloom.asset.import",
-    commandVersion: assetImportVersion,
+    commandVersion: psd ? psdImportVersion : assetImportVersion,
     arguments: {
       ...options,
       [psd ? "psdBase64" : "pngBase64"]: Buffer.from(source).toString("base64"),

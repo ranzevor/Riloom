@@ -47,6 +47,7 @@ const fields: Record<string, string> = {
   opacity: "不透明度",
   mask: "PSD 像素遮罩",
   objectMask: "对象遮罩",
+  clipBaseId: "剪贴基底",
   "objectMask.disabled": "停用对象遮罩",
   "objectMask.combineMode": "遮罩合成方式",
   "objectMask.inputs": "遮罩来源",

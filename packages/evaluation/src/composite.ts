@@ -223,7 +223,32 @@ function samplePlan(
           );
         }
     } else if (op === "over") output = over(first, second);
-    else if (op === "gate" && first.color[3]) {
+    else if (op === "atop") {
+      const base = second.color,
+        top = first.color;
+      if (base[3] && !second.incomplete) {
+        const k = 1 - top[3];
+        output = {
+          color: [
+            top[0] * base[3] + k * base[0],
+            top[1] * base[3] + k * base[1],
+            top[2] * base[3] + k * base[2],
+            base[3],
+          ],
+          hit: top[3] ? first.hit : second.hit,
+        };
+      }
+    } else if (
+      op === "clip" &&
+      !incomplete &&
+      first.color[3] &&
+      second.color[3]
+    ) {
+      output = {
+        color: first.color.map((c) => c * second.color[3]) as Rgba,
+        hit: first.hit,
+      };
+    } else if (op === "gate" && first.color[3]) {
       const factor =
         ("assetId" in node
           ? 1
@@ -364,6 +389,7 @@ export function sampleObjectMask(
   x: number,
   y: number,
   targetId: string,
+  scope: "object" | "clip" = "object",
 ) {
   const node =
     scene.items.find((d) => d.id === targetId) ??
@@ -372,8 +398,16 @@ export function sampleObjectMask(
     throw new RiloomError("NOT_FOUND", "找不到要检查遮罩的目标", {
       objectId: targetId,
     });
-  if (!enabledInputs(node.objectMask).length) return 1;
-  const plan = compositionPlan(scene.items, groups, false, targetId)!;
+  if (
+    scope === "clip" ? !node.clipBaseId : !enabledInputs(node.objectMask).length
+  )
+    return 1;
+  const plan = compositionPlan(
+    scene.items,
+    groups,
+    false,
+    scope === "clip" ? { clipId: targetId } : targetId,
+  )!;
   return samplePlan(
     plan,
     sources,
@@ -425,7 +459,7 @@ export function inspectionSampler(
   groups: readonly LayerGroup[],
   sources: ScenePixels,
   masks: MaskPixels,
-  previewTarget?: string,
+  previewTarget?: import("@riloom/core").CoverageTarget,
   only?: ReadonlySet<string>,
 ) {
   const scope = only ?? new Set(scene.items.map((d) => d.id));

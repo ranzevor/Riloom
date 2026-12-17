@@ -66,7 +66,10 @@ function needsDoublePrecision(
       if (gap <= first.paths * epsilon) return true;
       [alpha, gap] = [gap, alpha];
     }
-    if (op === "over" || (union && b >= 0)) {
+    if (op === "atop") {
+      alpha = second.alpha;
+      gap = second.gap;
+    } else if (op === "over" || (union && b >= 0)) {
       alpha = Math.min(alpha, second.alpha);
       gap *= second.gap;
     } else {
@@ -241,6 +244,9 @@ void main() {
   if(operation==0) {
     color=front+back*(1.0-front.a);
     hit=front.a>0.0?texelFetch(frontHits,p,0):texelFetch(backHits,p,0);
+  } else if(operation==3) {
+    color=vec4(front.rgb*back.a + back.rgb*(1.0-front.a),back.a);
+    hit=back.a>0.0 ? (front.a>0.0 ? texelFetch(frontHits,p,0) : texelFetch(backHits,p,0)) : vec4(0.0);
   } else if(operation==1) {
     color=front*(opacity*maskFactor()*(hasSecond?back.a:1.0));
     hit=color.a>0.0?texelFetch(frontHits,p,0):vec4(0.0);
@@ -696,7 +702,7 @@ export class SceneRenderer {
     masks?: MaskPixels,
     pose?: Pose,
     frame?: ViewFrame,
-    previewTarget?: string,
+    previewTarget?: import("@riloom/core").CoverageTarget,
     only?: ReadonlySet<string>,
     resolution = 1,
   ): ViewTransform {
@@ -722,7 +728,9 @@ export class SceneRenderer {
     const tree = plan ? [] : layerTree(scene.items, model.groups);
     // Two nonzero 16-bit input alphas can intersect below the smallest
     // representable half float. Never use half-float slots for object masks.
-    const fullPrecision = !!plan?.steps.some((s) => s.op === "mask");
+    const fullPrecision = !!plan?.steps.some(
+      (s) => s.op === "mask" || s.op === "atop" || s.op === "clip",
+    );
     const precise =
       fullPrecision &&
       plan &&
@@ -1014,7 +1022,12 @@ export class SceneRenderer {
         // a layer while the source pixels are still being transferred.
         if (unavailable.has(a) || unavailable.has(b)) {
           unavailable.add(out);
-          if (op === "mask" || (op === "gate" && unavailable.has(b))) continue;
+          if (
+            op === "mask" ||
+            op === "clip" ||
+            ((op === "gate" || op === "atop") && unavailable.has(b))
+          )
+            continue;
         }
         const first = slots[a]!,
           second = slots[b] ?? first;
@@ -1055,7 +1068,13 @@ export class SceneRenderer {
         );
         gl.uniform1i(
           gl.getUniformLocation(p, "operation"),
-          op === "over" ? 0 : op === "gate" ? 1 : 2,
+          op === "over"
+            ? 0
+            : op === "gate" || op === "clip"
+              ? 1
+              : op === "atop"
+                ? 3
+                : 2,
         );
         gl.drawArrays(gl.TRIANGLES, 0, 6);
         if (gl.getError() !== gl.NO_ERROR)

@@ -37,7 +37,7 @@ export function Viewport({
   overlay?: (view: ViewTransform) => ReactNode;
   pose?: Pose;
   controlsHost?: HTMLElement | null;
-  previewTarget?: string | undefined;
+  previewTarget?: import("@riloom/core").CoverageTarget | undefined;
   only?: ReadonlySet<string> | undefined;
   previewBuffers?: ReadonlyMap<string, Uint8Array> | undefined;
   focusPoints?: (view: ViewTransform) => Iterable<[number, number]>;

@@ -9,6 +9,7 @@ import { geometryDependencies } from "./geometry.js";
 import {
   applyChanges,
   orderedDrawItems,
+  orderedLayers,
   maskScope,
   workingPixels,
   type Layer,
@@ -29,6 +30,15 @@ export function maskUsers(
 ) {
   return [...(model.drawItems ?? []), ...(model.groups ?? [])].filter((item) =>
     item.objectMask?.inputs.some((input) => input.sourceId === id),
+  );
+}
+
+export function clippingMembers(
+  model: Pick<ProjectModel, "drawItems" | "groups">,
+  id: string,
+) {
+  return [...(model.drawItems ?? []), ...(model.groups ?? [])].filter(
+    (n) => n.clipBaseId === id,
   );
 }
 
@@ -68,7 +78,13 @@ export function prepareLayers(base: ProjectModel, edits: LayerEdit[]) {
     const chosen = new Set(ids);
     if (chosen.size !== ids.length || !ids.length)
       invalid("请选择不同的图层", ids[0] ?? "");
-    const rest = siblings(parentId).filter((n) => !chosen.has(n.id));
+    const scope = get(ids[0]!).clipBaseId;
+    const sameStack =
+      ids.every((id) => get(id).clipBaseId === scope) &&
+      (!beforeId || get(beforeId).clipBaseId === scope);
+    const rest = siblings(parentId).filter(
+      (n) => !chosen.has(n.id) && (!sameStack || n.clipBaseId === scope),
+    );
     const i =
       beforeId === undefined
         ? rest.length
@@ -117,7 +133,7 @@ export function prepareLayers(base: ProjectModel, edits: LayerEdit[]) {
       const parent = edit.parentId ?? undefined;
       requireParent(parent);
       if (nodes.has(id)) invalid("新分组标识已在使用", id);
-      const ordered = siblings(parent),
+      const ordered = orderedLayers(siblings(parent)),
         selected = new Set(members);
       const top = ordered.findLastIndex((n) => selected.has(n.id));
       const group: LayerGroup = {
@@ -149,7 +165,7 @@ export function prepareLayers(base: ProjectModel, edits: LayerEdit[]) {
             "文档根组保留原 PSD 来源，不能解散。可移出其中的图层。",
             node.id,
           );
-        const list = siblings(node.parentId);
+        const list = orderedLayers(siblings(node.parentId));
         const next = list[list.indexOf(node) + 1];
         const children = siblings(node.id);
         nodes.delete(node.id);
@@ -162,6 +178,10 @@ export function prepareLayers(base: ProjectModel, edits: LayerEdit[]) {
           );
         break;
       }
+      case "setClipping":
+        if (edit.baseId === null) delete node.clipBaseId;
+        else node.clipBaseId = edit.baseId;
+        break;
       case "setObjectMask":
         if (edit.mask) node.objectMask = structuredClone(edit.mask);
         else delete node.objectMask;
@@ -216,11 +236,20 @@ export function maskDependencies(model: ProjectModel, id: string) {
     model,
     [id],
   );
-  if (![...gates].some((key) => nodes.get(key)?.objectMask)) return undefined;
+  if (
+    ![...gates].some(
+      (key) => nodes.get(key)?.objectMask || nodes.get(key)?.clipBaseId,
+    )
+  )
+    return undefined;
   const assets = new Map(model.assets?.map((a) => [a.id, a]));
   return [...gates].sort().map((key) => {
     const n = nodes.get(key)!;
-    const link = { id: key, objectMask: n.objectMask ?? null };
+    const link = {
+      id: key,
+      objectMask: n.objectMask ?? null,
+      ...(n.clipBaseId ? { clipBaseId: n.clipBaseId } : {}),
+    };
     if (!local.has(key) && !inherited.has(key)) return link;
     const gate = {
       ...link,

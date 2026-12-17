@@ -74,15 +74,37 @@ riloom.asset.read 输入已登记的 blob 引用，可附 offset 和 length。le
 
 ChangeSet 增加 addAsset、removeAsset、addDrawItem、updateDrawItem 和 removeDrawItem。绘画字段为 id、name、assetId、x、y、visible、opacity、drawOrder、orderToken。排序按 drawOrder 升序，再按 orderToken 的 UTF-8 字节序确定同层顺序。更新提供完整 before/after，原子应用及逆操作沿用工程编辑契约。
 
+<a id="psd-commands"></a>
+
 ### 分层 PSD 导入
 
-`riloom.asset.importPsd` 使用工程作用域和命令版本 1.1.0，接收 `name`、`psdBase64` 和请求顶层的 `expectedDraftVersion`。草稿身份、重投、基线和应用规则与 PNG 导入相同。结果包含原文件所在的文档分组、各子分组（`groups`）、逐层素材（`assets`）、绘画（`drawings`）、`draft` 和 `candidate`。每个绘画保留来源图层的坐标和同级层序。Studio、CLI 和 MCP 使用同一命令。可在 CLI 中导入纸舟示例。
+`riloom.asset.inspectPsd` 是工程作用域的只读查询，命令版本 1.0.0。请求在 arguments 中提供 `name` 和 `psdBase64`。Studio、CLI、MCP 和 [SDK](../../packages/sdk/src/index.ts) 使用同一预检，不登记素材或草稿。SDK 用 `psdInspectRequest` 构造查询，`artworkImportRequest` 构造导入请求，两者都接收原文件字节 `source`。
+
+未指定草稿时按目标工程当前格式和空草稿预检。追加导入时，预检可与导入共用 arguments 中的 `draftId`、`editorId`、`baseRevision` 和 `baseStateHash`，在请求顶层传 `expectedDraftVersion`。服务按相应基线和已保存的变更计算当前格式及剩余容量。指定的草稿已更新时返回 `REVISION_CONFLICT`，重新读取草稿后再预检。预检不预留容量，导入时重新核对。
+
+| result.inspection | 含义 |
+| --- | --- |
+| `sourceHash`、`width`、`height`、`profile` | 原文件 SHA-256、原画框与颜色来源 |
+| `layers`、`issues` | 逐层列出 `psdLayer`、父序号、层序、位置、尺寸、混合、显隐、透明度、遮罩、剪贴标记和问题。剪贴层的 `clipBase` 是基底源序号，可为 0。顶层 `issues` 统计全部问题数 |
+| `editable`、`editableChanges`、`editableReason` | 分层可用性、这次分层导入新增的变更总数（含必要的格式升级），以及超过剩余容量的原因。已满足最低格式时不重复计入升级 |
+| `bake` | `scope` 固定为 `document`，`available` 表明合成图可用且当前草稿能容纳烘焙变更，`reason` 解释不可用原因，`losses` 列出不能继续单独编辑的内容 |
+| `editablePreview`、`mergedPreview` | 可用时分别返回分层与原文件合成图的缩略图，包含宽高和自上而下紧排的直通 sRGB RGBA8 `rgbaBase64`，长边最多 384 像素 |
+| `gamut` | 按 `mode` 和源图层定位超色域范围。预览仅模拟裁切，正式转换仍按[色域选择](#color-import)处理 |
+
+导入默认 `psdMode=editable`。可传 `expectedSourceHash` 核对预检时的完整摘要对象，文件不一致返回 `REVISION_CONFLICT`。不能等价分层时返回 `UNSUPPORTED_FEATURE`，错误详情包含对应源序号与原因。只有明确传入 `psdMode=bake` 才使用文档合成图。结果的 `psdMode` 标明实际路径，`assets[0].psdComposite.originals` 可用于[读取烘焙前的图层和遮罩](project-format.md#psd-clipping)。两种模式都只准备候选。
+
+`riloom.asset.importPsd` 使用工程作用域和命令版本 1.2.0，继续接受 1.0.0 与 1.1.0 请求及其重投。命令接收 `name`、`psdBase64` 和请求顶层的 `expectedDraftVersion`。草稿身份、重投、基线和应用规则与 PNG 导入相同。结果包含原文件所在的文档分组、各子分组（`groups`）、逐层素材（`assets`）、绘画（`drawings`）、`draft` 和 `candidate`。分层模式下每个绘画保留来源图层的坐标和同级层序。可以在 CLI 中预检并导入纸舟示例。
 
 ```sh
-pnpm start -- asset import --workspace ./.local/workspace --project <project-id> --source tests/fixtures/paper-boat.psd
+pnpm start -- asset inspect --workspace ./.local/workspace --project <project-id> --source tests/fixtures/paper-boat.psd
+pnpm start -- asset import --workspace ./.local/workspace --project <project-id> --source tests/fixtures/paper-boat.psd --psd-mode editable
 ```
 
-当前支持方形像素、8 位 RGB 分层 PSD，可以带 RGB ICC 配置。像素层须有正尺寸画框，工作像素采用 sRGB。原文件上限为 16 MiB，画框限 800 万像素，解码的像素层和遮罩平面合计限 800 万像素。根分组、子分组、每个像素层的素材与绘画，以及必要的格式升级，计入草稿已有的 256 项上限。空分组随文档保存。普通分组支持局部透明度，完全不透明的穿透分组可容纳当前支持的普通图层。像素层及嵌套组的位图遮罩随工程保存。矢量遮罩、复合遮罩、非零羽化或剪贴会返回所在图层的诊断。其他混合或图层效果按既有导入能力检查。含专色通道的输入返回 `UNSUPPORTED_FEATURE`。含普通合成透明度的 RGB PSD 可导入。
+对预检显示 `bake.available=true` 的文件，可在核对保存画面与损失后选择 `--psd-mode bake`。可选的 `--source-hash` 传入 `sourceHash.digest` 的 64 位小写十六进制字符串。使用 `--request-id` 和相同参数可重投原导入。
+
+当前支持方形像素、8 位 RGB 分层 PSD，可以带 RGB ICC 配置。像素层须有正尺寸画框，工作像素采用 sRGB。原文件上限为 16 MiB，画框限 800 万像素，解码的像素层和遮罩平面合计限 800 万像素。根分组、子分组、每个像素层的素材与绘画，以及必要的格式升级，计入草稿已有的 256 项上限。空分组随文档保存。普通分组支持局部透明度，完全不透明的穿透分组可容纳当前支持的普通图层。像素层及嵌套组的位图遮罩随工程保存。支持同组内的连续普通剪贴。缺少基底、基底关闭剪贴成组混合、矢量或复合遮罩、非零羽化、特殊混合与效果会返回所在图层的诊断。含专色通道的输入返回 `UNSUPPORTED_FEATURE`。含普通合成透明度的 RGB PSD 可导入。
+
+整图烘焙要求 PSD 只有一份版本信息记录，`hasRealMergedData` 字节为 1、合成数据完整，且 RGB 通道数与图层记录的合成透明度标志一致。不采用缩略图或未声明的占位数据。损坏的图层、遮罩、颜色配置和超限输入仍会被拒绝。没有保存合成图的正常分层 PSD 仍可分层导入。
 
 含遮罩的绘画和分组在返回结果中携带 `mask`。可向 `riloom.asset.read` 传入 `mask.coverage` 来读取独立灰度字节。遮罩的定位与合成方式见[工程格式](project-format.md#compositing-and-masks)。[双层窗 PSD](../../tests/fixtures/masked-window.psd)
 
@@ -94,7 +116,7 @@ pnpm start -- asset import --workspace ./.local/workspace --project <project-id>
 
 并发已满返回 `RESOURCE_BUSY`，计算超时或 ICC 解压超过 16 MiB 返回 `RESOURCE_LIMIT`。收到明确的忙碌失败回执后，等空位释放，再用新 `requestId` 和当前草稿前提请求。响应未知时先用原 `requestId` 核对。重投已失败的原请求会读回同一失败。
 
-PNG 按 [PNG 第三版颜色块优先级](https://www.w3.org/TR/png-3/#color-chunk-precendence)选择 cICP、iCCP、sRGB、cHRM 和 gAMA。iCCP 接受与图像类型匹配的 RGB 或灰度 ICC v2/v4，索引图像使用 RGB 配置。PSD 中的 ICC 作用于文档内所有像素层。损坏的选定配置返回 `INVALID_INPUT`，不能用较低优先级的配置替代。
+PNG 按 [PNG 第三版颜色块优先级](https://www.w3.org/TR/png-3/#color-chunk-precendence)选择 cICP、iCCP、sRGB、cHRM 和 gAMA。iCCP 接受与图像类型匹配的 RGB 或灰度 ICC v2/v4，索引图像使用 RGB 配置。PSD 中的 ICC 作用于文档内所有像素层。即使特殊混合、合成图缺失或草稿容量不足导致没有可生成的预览，也要先校验嵌入的 ICC，不能据此提示不适用的烘焙选项。损坏的选定配置返回 `INVALID_INPUT`，不能用较低优先级的配置替代。
 
 cICP 支持全量程、矩阵系数 0、原色代码 1、9 或 12，传递函数代码 1、6、8、13、14 或 15。其他传递函数和量程返回 `UNSUPPORTED_FEATURE`。无更高优先级的颜色块时，沿用已有的标准 sRGB 色度和伽马标记解释。其他原色或伽马需要完整的 cHRM 与 gAMA。服务将这些显式的颜色参数构造成 ICC 输入，具体存储见[颜色与像素保留](project-format.md#color-management)。
 
@@ -340,7 +362,7 @@ SDK 的 paintPrepareRequest、paintReceiveRequest、paintRunRequest 构造请求
 
 ### 分组与动态对象遮罩
 
-Studio 的[图层编辑](../design/studio.md#layers-workflow)与服务共用[编辑操作](../../packages/authoring/src/layers.ts)。MCP 直接使用下表的工程命令及版本 `1.0.0`。[SDK](../../packages/sdk/src/layers.ts) 和 CLI 使用相同的工程标识和请求身份。
+Studio 的[图层编辑](../design/studio.md#layers-workflow)与服务共用[编辑操作](../../packages/authoring/src/layers.ts)。MCP 直接使用下表的工程命令及版本 `1.1.0`，保留 `1.0.0` 请求及原版本回执。[SDK](../../packages/sdk/src/layers.ts) 和 CLI 使用相同的工程标识和请求身份。
 
 | 命令 | CLI | SDK |
 | --- | --- | --- |
@@ -355,10 +377,11 @@ Studio 的[图层编辑](../design/studio.md#layers-workflow)与服务共用[编
 | `move` | ids 从后至前排列，parentId 为目标分组或 null。可选 beforeId 指向未被移动的目标同级，插在它后方，省略则移到该组最前方 |
 | `ungroup` | id 指定普通组，子项移回原位置，组的合成边界被移除。文档根组保留原 PSD 引用 |
 | `setLayer` | id 及至少一个属性。可设 name、visible、opacity、drawOrder，绘画另有 x、y，分组另有 compositeMode。穿透模式要求 opacity 为 1 |
+| `setClipping` | id 是绘画或分组，baseId 是同级未剪贴基底，传 null 解除。跨组移动时一并选择所有相关对象或先解除关联。详见[剪贴层序](project-format.md#psd-clipping) |
 | `setPixelMask` | id 和 enabled，切换现有 PSD 灰度通道 |
 | `setObjectMask` | id 是目标，mask 为[对象遮罩](project-format.md#object-masks)或 null。传 null 移除对象关系，PSD 通道不变 |
 
-点采样的 arguments 包含工程像素坐标 x、y，支持可选的 pose 及 targetId。默认使用已应用修订，可同时指定 draftId 和 draftVersion 查询编辑版本。结果返回来源 revision、stateHash、实际姿态、sRGB 直通 rgba（0 至 1）和点选 drawingId，空白时为 null。指定 targetId 后额外返回该目标的对象遮罩因子 coverage，未启用时为 1。坐标使用画布左上原点，取像素中心时每轴加 0.5。
+点采样的 arguments 包含工程像素坐标 x、y，支持可选的 pose 及 targetId。默认使用已应用修订，可同时指定 draftId 和 draftVersion 查询编辑版本。结果返回来源 revision、stateHash、实际姿态、sRGB 直通 rgba（0 至 1）和点选 drawingId，空白时为 null。指定 targetId 后额外返回该目标的对象遮罩因子 coverage，未启用时为 1。被剪贴的目标另返回基底标识 clipBaseId 和基底的局部覆盖率 clipCoverage。坐标使用画布左上原点，取像素中心时每轴加 0.5。
 
 ~~~sh
 pnpm start -- layers prepare --workspace ./.local/workspace --project <project-id> --input layers.json --request-id <request-id>

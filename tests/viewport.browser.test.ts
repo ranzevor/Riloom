@@ -6,6 +6,7 @@ import {
   type Page,
 } from "playwright";
 import { PNG } from "pngjs";
+import { clippedPsd } from "./psd-fixtures.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { prepareGeometry } from "../packages/authoring/dist/index.js";
@@ -2865,4 +2866,126 @@ it("combines object masks with nested PSD masks, picks through cutouts and resto
       ?.inputs[0]?.alphaScope,
   ).toBe("global");
   expect(errors).toEqual([]);
+});
+
+it("previews editable PSD clipping, edits the link and checks the actual WebGL surface after reopening", async () => {
+  const { page, client, projectId } = await setup();
+  await openProject(page);
+  const pick = () =>
+    page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
+      name: "青瓷.psd",
+      mimeType: "image/vnd.adobe.photoshop",
+      buffer: clippedPsd(),
+    });
+  const review = page.getByRole("dialog", { name: "PSD 导入预检" });
+  const preview = review.getByLabel("分层合成预览");
+  await pick();
+  await preview.waitFor();
+  await review.getByRole("button", { name: "剪贴 1" }).click();
+  await review.getByRole("button", { name: /剪贴至 轮廓/ }).click();
+  await expect
+    .poll(() =>
+      preview.evaluate((e) =>
+        Array.from(
+          (e as HTMLCanvasElement).getContext("2d")!.getImageData(12, 12, 1, 1)
+            .data,
+        ),
+      ),
+    )
+    .toEqual([0, 0, 255, 128]);
+  await page.keyboard.press("Escape");
+  await review.waitFor({ state: "hidden" });
+  expect(
+    await page.getByRole("button", { name: "蓝釉", exact: true }).count(),
+  ).toBe(0);
+  await pick();
+  await review.getByRole("button", { name: "分层导入" }).click();
+  await page.getByRole("button", { name: "蓝釉", exact: true }).click();
+  await page.getByRole("button", { name: "分组与遮罩", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "分组与遮罩" });
+  const button = (name: string) =>
+    panel.getByRole("button", { name, exact: true });
+  const label = "分组与遮罩画布";
+  const sample = async (x = 12.5) => {
+    await panel
+      .locator('canvas[aria-label="分组与遮罩画布"][data-ready="true"]')
+      .waitFor();
+    return samplePixel(page, x, 14.5, 1, label);
+  };
+  const a = 128 / 255;
+  expect(await sample()).toEqual([
+    0,
+    0,
+    expect.closeTo(a, 3),
+    expect.closeTo(a, 3),
+  ]);
+  expect(await sample(48.5)).toEqual([0, 0, 0, 0]);
+  await button("查看范围").click();
+  expect(await sample()).toEqual([
+    expect.closeTo(a, 3),
+    expect.closeTo(a, 3),
+    expect.closeTo(a, 3),
+    1,
+  ]);
+  await button("定位基底").click();
+  await button("绘画 蓝釉").click();
+  await button("解除剪贴").click();
+  expect(await sample(48.5)).toEqual([0, 0, 1, 1]);
+  await button("撤回操作").click();
+  expect(await sample(48.5)).toEqual([0, 0, 0, 0]);
+  await button("重做操作").click();
+  await panel
+    .getByLabel("剪贴基底", { exact: true })
+    .selectOption({ label: "青瓷 / 纹样 / 轮廓" });
+  await button("应用草稿").click();
+  await panel.getByText("工程已保存", { exact: true }).waitFor();
+  await button("返回工作台").click();
+  await page.reload();
+  await page.getByRole("button", { name: "蓝釉", exact: true }).waitFor();
+  await page
+    .locator('canvas[aria-label="模型画布"][data-ready="true"]')
+    .waitFor();
+  expect((await samplePixel(page, 12.5, 14.5))[3]).toBeCloseTo(a, 3);
+  const project = success(
+    await client.execute(request("riloom.project.get", {}, { projectId })),
+  ).result.project as ProjectState;
+  expect(project.model.formatVersion).toBe("1.9.0");
+  expect(project.model.drawItems![1]!.clipBaseId).toBe(
+    project.model.drawItems![0]!.id,
+  );
+});
+
+it("requires a deliberate bake, preserves the selected PSD, and can inspect it again from Studio", async () => {
+  const { page } = await setup();
+  await openProject(page);
+  const review = page.getByRole("dialog", { name: "PSD 导入预检" });
+  await page.getByLabel("待预检的 PSD 文件").setInputFiles({
+    name: "叠色.psd",
+    mimeType: "image/vnd.adobe.photoshop",
+    buffer: clippedPsd({ multiply: true }),
+  });
+  await review.getByText(/不支持混合模式 multiply/).waitFor();
+  await page.setViewportSize({ width: 640, height: 800 });
+  const bake = review.getByRole("button", { name: "烘焙到草稿" });
+  expect(
+    await bake.evaluate(
+      (el) => el.getBoundingClientRect().bottom <= innerHeight,
+    ),
+  ).toBe(true);
+  expect(await bake.isDisabled()).toBe(true);
+  await review.getByRole("checkbox", { name: /我接受合并/ }).check();
+  await bake.click();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByRole("button", { name: "叠色", exact: true }).click();
+  await page.getByRole("button", { name: "应用草稿", exact: true }).click();
+  await page.getByText("工程已保存", { exact: true }).waitFor();
+  await page.reload();
+  await page.getByRole("button", { name: "叠色", exact: true }).click();
+  await page.getByRole("button", { name: "重新预检原 PSD" }).click();
+  await review.getByText(/不支持混合模式 multiply/).waitFor();
+  await review.getByRole("button", { name: "取消导入" }).click();
+  await review.waitFor({ state: "hidden" });
+  expect(
+    await page.getByRole("button", { name: "叠色", exact: true }).count(),
+  ).toBe(1);
 });

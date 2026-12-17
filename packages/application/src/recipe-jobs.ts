@@ -58,7 +58,7 @@ function planWithMasks(...args: Parameters<typeof planRecipe>) {
     for (const id of drawingIds) changes.add(id);
   if (changes.size)
     for (const n of [...(model.groups ?? []), ...(model.drawItems ?? [])]) {
-      if (!enabledInputs(n.objectMask).length) continue;
+      if (!n.clipBaseId && !enabledInputs(n.objectMask).length) continue;
       const scope = maskScope(model, [n.id]);
       const sourceIds = [...changes].filter((id) => scope.local.has(id));
       if (sourceIds.length)

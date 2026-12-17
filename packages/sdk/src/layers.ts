@@ -1,3 +1,4 @@
+import { layersVersion } from "@riloom/contracts";
 import type {
   CommandRequest,
   LayerPreparation,
@@ -32,7 +33,7 @@ export function layersPrepareRequest(
   } = input;
   return {
     command: "riloom.authoring.layers.prepare",
-    commandVersion: "1.0.0",
+    commandVersion: layersVersion,
     requestId,
     projectId,
     expectedDraftVersion,
@@ -51,7 +52,7 @@ export function layersSampleRequest(
   const { requestId, projectId, ...args } = input;
   return {
     command: "riloom.evaluate.layers",
-    commandVersion: "1.0.0",
+    commandVersion: layersVersion,
     requestId,
     projectId,
     arguments: args,

@@ -353,10 +353,18 @@ function atPose(
   const sequence: OpeningSample["sequence"] = [-1, -1, -1];
   const visible: OpeningSample["visible"] = [false, false, false];
   const orders: OpeningSample["orders"] = [0, 0, 0];
+  const byId = new Map(
+    [...scene.items, ...(model.groups ?? [])].map((n) => [n.id, n]),
+  );
   let rank = 0;
   function walk(nodes: LayerNode[], shown: boolean) {
     for (const node of nodes) {
-      const active = shown && node.visible && node.opacity > 0;
+      const base = node.clipBaseId ? byId.get(node.clipBaseId) : undefined;
+      const active =
+        shown &&
+        node.visible &&
+        node.opacity > 0 &&
+        (!base || (base.visible && base.opacity > 0));
       if ("children" in node) walk(node.children, active);
       else {
         const i = ids.indexOf(node.id);
@@ -458,10 +466,11 @@ export function openingScene(
     groups: (model.groups ?? [])
       .filter((g) => groups.has(g.id))
       .map((g) => {
-        if (!g.objectMask || scope.gates.has(g.id)) return g;
+        if ((!g.objectMask && !g.clipBaseId) || scope.gates.has(g.id)) return g;
         // Structural parents of a local-only source are outside its scope.
         const parent = { ...g };
         delete parent.objectMask;
+        delete parent.clipBaseId;
         return parent;
       }),
     meshes: (model.meshes ?? []).filter((m) => ids.has(m.drawItemId)),
