@@ -11,6 +11,7 @@ import {
   type ProjectModel,
 } from "@riloom/contracts";
 import { canonicalJson, workingPixels } from "@riloom/core";
+import { maskDependencies } from "./layers.js";
 import { geometryDependencies } from "./geometry.js";
 
 function source(model: ProjectModel, id: string, role: string) {
@@ -33,10 +34,12 @@ function source(model: ProjectModel, id: string, role: string) {
     groups.push(group);
     parent = group.parentId;
   }
+  const objectMasks = maskDependencies(model, id);
   return {
     drawing,
     asset,
     groups,
+    ...(objectMasks ? { objectMasks } : {}),
     geometry: geometryDependencies(model, id) ?? null,
   };
 }
@@ -162,8 +165,9 @@ export function openingSourceChanges(
       ["asset", "素材或颜色配置"],
       ["groups", "分组与祖先遮罩"],
       ["geometry", "网格、控制链或驱动参数"],
+      ["objectMasks", "对象遮罩和来源"],
     ] as const)
-      if (canonicalJson(old[key]) !== canonicalJson(now[key]))
+      if (canonicalJson(old[key] ?? null) !== canonicalJson(now[key] ?? null))
         changes.push(name + label);
   }
   return changes;

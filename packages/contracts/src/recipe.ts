@@ -99,6 +99,7 @@ export interface RecipePlan {
   operations: RecipeOperation[];
   disabled: string[];
   skipped: RecipeOperation[];
+  maskTargets?: { targetId: string; sourceIds: string[] }[];
   sharedControls: {
     stepId: string;
     partId: string;

@@ -336,6 +336,55 @@ pnpm start -- paint apply --workspace ./.local/workspace --project <project-id> 
 
 SDK 的 paintPrepareRequest、paintReceiveRequest、paintRunRequest 构造请求，交给 RiloomClient.execute。registerPaintReturn 固定源字节并处理大文件分段，readArtifact 校验完整内容。waitForPaintJob 等待终态，中止等待只停止客户端轮询。停止工作需调用任务取消命令。MCP 工具与服务命令同名，共用[补画契约](../../packages/contracts/src/paint.ts)。
 
+<a id="layers-commands"></a>
+
+### 分组与动态对象遮罩
+
+Studio 的[图层编辑](../design/studio.md#layers-workflow)与服务共用[编辑操作](../../packages/authoring/src/layers.ts)。MCP 直接使用下表的工程命令及版本 `1.0.0`。[SDK](../../packages/sdk/src/layers.ts) 和 CLI 使用相同的工程标识和请求身份。
+
+| 命令 | CLI | SDK |
+| --- | --- | --- |
+| `riloom.authoring.layers.prepare` | `layers prepare` | `layersPrepareRequest` |
+| `riloom.evaluate.layers` | `layers sample` | `layersSampleRequest` |
+
+准备命令的请求封套包含 projectId、expectedStorageGeneration、expectedDraftVersion。arguments 包含 draftId、editorId、baseRevision、baseStateHash 和 edits。新稿从版本 0 开始。追加时沿用草稿、编辑者及基线身份。各项操作按输入顺序解析，最终对象关系一起校验。草稿连同前缀、格式升级在内最多 256 项变更。成功返回 draft、candidate 以及含 formatVersion、drawItems、groups 的 preview。用原请求标识及原输入重试可取得原回执。显式[应用候选](#candidate-commands)后才推进修订。
+
+| op | 输入和效果 |
+| --- | --- |
+| `createGroup` | 新的 id 和 name，可选 parentId 和 members。省略父级或传 null 建在顶层。members 为要移入的图层标识，可省略以保留空组 |
+| `move` | ids 从后至前排列，parentId 为目标分组或 null。可选 beforeId 指向未被移动的目标同级，插在它后方，省略则移到该组最前方 |
+| `ungroup` | id 指定普通组，子项移回原位置，组的合成边界被移除。文档根组保留原 PSD 引用 |
+| `setLayer` | id 及至少一个属性。可设 name、visible、opacity、drawOrder，绘画另有 x、y，分组另有 compositeMode。穿透模式要求 opacity 为 1 |
+| `setPixelMask` | id 和 enabled，切换现有 PSD 灰度通道 |
+| `setObjectMask` | id 是目标，mask 为[对象遮罩](project-format.md#object-masks)或 null。传 null 移除对象关系，PSD 通道不变 |
+
+点采样的 arguments 包含工程像素坐标 x、y，支持可选的 pose 及 targetId。默认使用已应用修订，可同时指定 draftId 和 draftVersion 查询编辑版本。结果返回来源 revision、stateHash、实际姿态、sRGB 直通 rgba（0 至 1）和点选 drawingId，空白时为 null。指定 targetId 后额外返回该目标的对象遮罩因子 coverage，未启用时为 1。坐标使用画布左上原点，取像素中心时每轴加 0.5。
+
+~~~sh
+pnpm start -- layers prepare --workspace ./.local/workspace --project <project-id> --input layers.json --request-id <request-id>
+pnpm start -- layers sample --workspace ./.local/workspace --project <project-id> --input point.json
+~~~
+
+CLI 输入文件使用对应 SDK 的输入对象，projectId、requestId 由命令行提供。以下示例将纸舟的水纹移到帆面上方。sail 和 ripples 是工程里的绘画，取自同一份 project.model。
+
+~~~ts
+const { model, storageGeneration, revision, stateHash } = project;
+const prepared = await client.execute(layersPrepareRequest({
+  requestId: crypto.randomUUID(), projectId: model.projectId,
+  draftId: crypto.randomUUID(), editorId: "layers",
+  expectedStorageGeneration: storageGeneration, expectedDraftVersion: 0,
+  baseRevision: revision, baseStateHash: stateHash,
+  edits: [
+    { op: "move", ids: [ripples.id], parentId: sail.parentId ?? null },
+    { op: "setLayer", id: ripples.id, y: 80 },
+    { op: "setObjectMask", id: ripples.id,
+      mask: { combineMode: "intersect", inputs: [{ sourceId: sail.id }] } },
+  ],
+}));
+~~~
+
+来源缺失、循环或非法分组会拒绝整批准备，返回错误对象，依赖问题给出 chain。修复输入后换用新请求。比较时先按目标及来源标识对齐，反相、启停和作用范围可独立选择，调序、双方将同一新来源插入不同相对位置，或合并会清空来源列表时，比较整份列表。每个目标可以有多个来源选择，草稿容量按实际变更项计算。应用前复验最终引用和层级。配方计划的可选 maskTargets 列出受工位影响的 targetId 和 sourceIds。
+
 <a id="geometry-commands"></a>
 
 ### 几何准备与姿态预览

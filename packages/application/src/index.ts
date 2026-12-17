@@ -5,7 +5,7 @@ import {
   publishCandidate,
   verifyRecipeCandidate,
 } from "./comparison.js";
-import { geometryDraft, queryPose } from "./geometry.js";
+import { authoringDraft, queryPose, queryLayers } from "./geometry.js";
 import { orderSteps, stationCatalog } from "@riloom/plugin-api";
 import {
   acceptRecipe,
@@ -483,6 +483,9 @@ export class Application {
             );
             break;
           }
+          case "riloom.evaluate.layers":
+            result = queryLayers(tx, request);
+            break;
           case "riloom.evaluate.pose":
             result = queryPose(tx, request);
             break;
@@ -816,6 +819,7 @@ export class Application {
         receipt.status = "failed";
         if (
           request.command === "riloom.authoring.geometry.prepare" ||
+          request.command === "riloom.authoring.layers.prepare" ||
           request.command.startsWith("riloom.authoring.opening.") ||
           request.command === "riloom.authoring.recipe.run"
         )
@@ -867,8 +871,9 @@ export class Application {
         );
       case "riloom.authoring.opening.review":
         return reviewOpening(tx, request, operationId);
+      case "riloom.authoring.layers.prepare":
       case "riloom.authoring.geometry.prepare": {
-        const { preview, fields } = geometryDraft(tx, request);
+        const { preview, fields } = authoringDraft(tx, request);
         const saved = this.edit(
           tx,
           validateRequest({

@@ -24,6 +24,7 @@ export * from "./paint.js";
 export * from "./jobs.js";
 export * from "./recipe.js";
 export * from "./geometry.js";
+export * from "./layers.js";
 export * from "./opening.js";
 export * from "./candidates.js";
 

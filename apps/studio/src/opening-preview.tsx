@@ -140,16 +140,26 @@ export function SceneView({
 }: Omit<Props, "session"> & { buffers?: Map<string, Uint8Array> }) {
   const [isolated, setIsolated] = useState(false);
   const [hideBody, setHideBody] = useState(false);
-  const scene = useMemo(() => {
-    const result = isolated ? openingScene(model, recipe, backId) : model;
-    if (!hideBody) return result;
-    return {
-      ...result,
-      drawItems: (result.drawItems ?? []).map((d) =>
-        d.id === recipe.bodyId ? { ...d, visible: false } : d,
-      ),
-    };
-  }, [model, recipe, backId, isolated, hideBody]);
+  const scene = useMemo(
+    () => (isolated ? openingScene(model, recipe, backId) : model),
+    [model, recipe, backId, isolated],
+  );
+  const only = useMemo(() => {
+    if (!isolated && !hideBody) return;
+    // Hiding the middle drawing for inspection removes its contribution
+    // to the background, not the coverage sampled by the cloth.
+    const displayed = (scene.drawItems ?? []).filter(
+      (d) =>
+        (d.id !== recipe.bodyId || !hideBody) &&
+        (!isolated ||
+          d.id === recipe.fabricId ||
+          d.id === backId ||
+          d.id === recipe.bodyId),
+    );
+    return displayed.length === (scene.drawItems?.length ?? 0)
+      ? undefined
+      : new Set(displayed.map((d) => d.id));
+  }, [isolated, hideBody, scene, recipe, backId]);
   const sanitized = useMemo(
     () =>
       Object.fromEntries(
@@ -164,6 +174,7 @@ export function SceneView({
       <Viewport
         editor={editor}
         model={scene}
+        only={only}
         pose={sanitized}
         selected={null}
         label="衣口合成画布"

@@ -22,12 +22,14 @@ import type { CandidateSession } from "./candidate-session.js";
 import type { RecipeSession } from "./recipe-session.js";
 import "./style.css";
 
+const LayersPanel = lazy(() => import("./layers-panel.js"));
 const RecipePanel = lazy(() => import("./recipe-panel.js"));
 const CandidatePanel = lazy(() => import("./candidate-panel.js"));
 const OpeningPanel = lazy(() => import("./opening-panel.js"));
 const GeometryPanel = lazy(() => import("./geometry-panel.js"));
 function Workbench({ editor }: { editor: Editor }) {
   const state = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
+  const [layers, setLayers] = useState(false);
   const [geometry, setGeometry] = useState(false);
   const [recipe, setRecipe] = useState<RecipeSession | null>(null);
   const [opening, setOpening] = useState<boolean | string>(false);
@@ -330,6 +332,25 @@ function Workbench({ editor }: { editor: Editor }) {
           />
         </Suspense>
       )}
+      {layers && model && state.project && (
+        <Suspense
+          fallback={
+            <span className="panel-loading" role="status">
+              加载分组与遮罩…
+            </span>
+          }
+        >
+          <LayersPanel
+            key={model.projectId + ":" + state.project.storageGeneration}
+            {...{ editor, state, model, status, busy }}
+            close={() => setLayers(false)}
+            compare={() => {
+              setLayers(false);
+              compare(true);
+            }}
+          />
+        </Suspense>
+      )}
       {geometry && state.project && (
         <Suspense
           fallback={
@@ -468,6 +489,15 @@ function Workbench({ editor }: { editor: Editor }) {
           )}
         <div className="canvas-toolbar">
           <span>{state.project ? "模型制作" : "工作区"}</span>
+          {state.project && (
+            <button
+              className="geometry-trigger"
+              disabled={busy}
+              onClick={() => setLayers(true)}
+            >
+              分组与遮罩
+            </button>
+          )}
           {state.project && (
             <button
               className="recipe-trigger"

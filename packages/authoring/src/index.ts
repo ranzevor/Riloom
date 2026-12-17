@@ -1,6 +1,8 @@
 import { geometryDependencies } from "./geometry.js";
 export * from "./geometry.js";
 export * from "./recipe.js";
+export * from "./layers.js";
+import { maskDependencies } from "./layers.js";
 export * from "./comparison.js";
 export { objectChanges } from "./object-changes.js";
 export {
@@ -254,6 +256,7 @@ export interface PaintSource {
   frame: PaintFrame;
   ancestors: LayerGroup[];
   geometry?: NonNullable<ReturnType<typeof geometryDependencies>>;
+  objectMasks?: NonNullable<ReturnType<typeof maskDependencies>>;
 }
 export function paintSource(
   model: ProjectModel,
@@ -281,12 +284,14 @@ export function paintSource(
     height: asset.height,
   };
   const geometry = geometryDependencies(model, drawItemId);
+  const objectMasks = maskDependencies(model, drawItemId);
   return {
     drawing,
     asset,
     frame,
     ancestors,
     ...(geometry ? { geometry } : {}),
+    ...(objectMasks ? { objectMasks } : {}),
   };
 }
 
@@ -304,6 +309,7 @@ export function paintDependencies(source: PaintSource) {
       asset.working ?? null,
     ],
     绘画遮罩: drawing.mask ?? null,
+    ...(source.objectMasks ? { 对象遮罩和来源: source.objectMasks } : {}),
     分组和上层遮罩: ancestors.map(
       ({ id, parentId, mask, document, compositeMode }) => [
         id,

@@ -13,6 +13,7 @@ import {
   canonicalJson,
   GeometryBudget,
   layerTree,
+  maskScope,
   resolvedPose,
   type LayerNode,
 } from "@riloom/core";
@@ -67,11 +68,19 @@ export function openingTrajectory(
     bodyId: recipe.bodyId,
   });
   const rear = backId ? geometryDependencies(model, backId) : undefined;
+  const related = maskScope(model, [
+    recipe.fabricId,
+    recipe.bodyId,
+    ...(backId ? [backId] : []),
+  ]);
   const objects = [
     ...new Set(
-      [fabric.geometry, body.geometry, rear].flatMap((g) =>
-        g ? [g.mesh, ...g.chain] : [],
-      ),
+      [
+        fabric.geometry,
+        body.geometry,
+        rear,
+        ...[...related.local].map((id) => geometryDependencies(model, id)),
+      ].flatMap((g) => (g ? [g.mesh, ...g.chain] : [])),
     ),
   ];
   const keys = objects.flatMap((o) => o.keyforms);
@@ -383,7 +392,7 @@ function atPose(
       },
     );
   inspect?.(scene);
-  const points = ids.flatMap((id) => scene.meshes.get(id)?.vertices ?? []);
+  const points = [...scene.meshes.values()].flatMap((m) => m.vertices);
   return { sample: { at, pose, orders, sequence, visible }, points };
 }
 
@@ -414,19 +423,28 @@ export function openingScene(
 ): ProjectModel {
   // Removing unrelated siblings cannot invert the relative order of the
   // three drawings. Their isolated ancestors still participate in sorting.
-  const ids = new Set([recipe.bodyId, recipe.fabricId]);
-  if (backId) ids.add(backId);
+  // A newly split rear only exists on the candidate side. The original
+  // and a newer revision can each expose a different set of drawings.
+  const requested = new Set([recipe.bodyId, recipe.fabricId, backId]);
+  const ids = new Set(
+    model.drawItems?.filter((d) => requested.has(d.id)).map((d) => d.id),
+  );
+  const scope = maskScope(model, ids);
+  for (const id of scope.local)
+    if ("assetId" in scope.nodes.get(id)!) ids.add(id);
   const controls = new Set(
     [...ids].flatMap(
       (id) => geometryDependencies(model, id)?.chain.map((c) => c.id) ?? [],
     ),
   );
   const parents = new Map(model.groups?.map((g) => [g.id, g.parentId]));
-  const groups = new Set<string>();
-  for (const d of model.drawItems ?? [])
-    if (ids.has(d.id)) {
+  const groups = new Set(
+    [...scope.gates].filter((id) => !("assetId" in scope.nodes.get(id)!)),
+  );
+  for (const d of scope.nodes.values())
+    if (scope.gates.has(d.id)) {
       let parent = d.parentId;
-      while (parent && !groups.has(parent)) {
+      while (parent) {
         groups.add(parent);
         parent = parents.get(parent);
       }
@@ -437,7 +455,15 @@ export function openingScene(
     ...model,
     drawItems,
     assets: (model.assets ?? []).filter((a) => materials.has(a.id)),
-    groups: (model.groups ?? []).filter((g) => groups.has(g.id)),
+    groups: (model.groups ?? [])
+      .filter((g) => groups.has(g.id))
+      .map((g) => {
+        if (!g.objectMask || scope.gates.has(g.id)) return g;
+        // Structural parents of a local-only source are outside its scope.
+        const parent = { ...g };
+        delete parent.objectMask;
+        return parent;
+      }),
     meshes: (model.meshes ?? []).filter((m) => ids.has(m.drawItemId)),
     controllers: (model.controllers ?? []).filter((c) => controls.has(c.id)),
   };

@@ -184,6 +184,34 @@ const pixelMaskSchema = {
   },
 } as const;
 export type PixelMask = FromSchema<typeof pixelMaskSchema>;
+// Object references are separate from immutable PSD channel data.
+export const objectMaskFormat = "1.8.0";
+export const objectMaskSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["combineMode", "inputs"],
+  properties: {
+    disabled: { type: "boolean" },
+    combineMode: { enum: ["intersect", "union"] },
+    inputs: {
+      type: "array",
+      minItems: 1,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["sourceId"],
+        properties: {
+          sourceId: id,
+          alphaScope: { enum: ["local", "global"] },
+          invert: { type: "boolean" },
+          disabled: { type: "boolean" },
+        },
+      },
+    },
+  },
+} as const;
+export type ObjectMask = FromSchema<typeof objectMaskSchema>;
+export type MaskInput = ObjectMask["inputs"][number];
 export const drawItemSchema = {
   type: "object",
   additionalProperties: false,
@@ -203,6 +231,7 @@ export const drawItemSchema = {
     name: { type: "string", minLength: 1, maxLength: 120 },
     assetId: id,
     mask: pixelMaskSchema,
+    objectMask: objectMaskSchema,
     parentId: id,
     x: { type: "number" },
     y: { type: "number" },
@@ -229,6 +258,7 @@ export const groupSchema = {
     id,
     parentId: id,
     mask: pixelMaskSchema,
+    objectMask: objectMaskSchema,
     name: drawItemSchema.properties.name,
     visible: drawItemSchema.properties.visible,
     opacity: drawItemSchema.properties.opacity,
@@ -283,6 +313,7 @@ export const projectFormats = [
   "1.5.0",
   geometryFormat,
   openingFormat,
+  objectMaskFormat,
 ] as const;
 const objectChangeSchema = {
   oneOf: [
@@ -549,29 +580,150 @@ const changes = {
   maxItems: maxDraftChanges,
   items: changeSchema,
 };
-// An update may expose every editable property and the mask's independent
-// placement and appearance controls in the same operation.
-const maxComparisonFields =
-  Math.max(
-    Object.keys(parameterSchema.properties).length,
-    Object.keys(drawItemSchema.properties).length,
-    Object.keys(groupSchema.properties).length,
-  ) + Object.keys(pixelMaskSchema.properties).length;
 const comparisonArguments = {
   draftId: id,
   candidateId: id,
   choices: {
     type: "array",
-    maxItems: maxDraftChanges * maxComparisonFields,
+    // A single update can conflict on many mask sources. The comparison
+    // validates each unique choice against the actual differences.
     items: object({
       kind: { enum: comparisonKinds },
       objectId: id,
-      field: id,
+      field: { ...id, maxLength: 128 },
       choice: { enum: ["current", "candidate"] },
     }),
   },
 };
+const layerParent = { anyOf: [id, { type: "null" }] } as const;
+const layerIds = {
+  type: "array",
+  items: id,
+  minItems: 1,
+  maxItems: maxDraftChanges,
+  uniqueItems: true,
+} as const;
+const layerEditSchema = {
+  oneOf: [
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["op", "id", "name"],
+      properties: {
+        op: { const: "createGroup" },
+        id,
+        name: drawItemSchema.properties.name,
+        parentId: layerParent,
+        members: layerIds,
+      },
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["op", "ids", "parentId"],
+      properties: {
+        op: { const: "move" },
+        ids: layerIds,
+        parentId: layerParent,
+        beforeId: id,
+      },
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["op", "id"],
+      minProperties: 3,
+      properties: {
+        op: { const: "setLayer" },
+        id,
+        name: drawItemSchema.properties.name,
+        x: drawItemSchema.properties.x,
+        y: drawItemSchema.properties.y,
+        visible: drawItemSchema.properties.visible,
+        opacity: drawItemSchema.properties.opacity,
+        drawOrder: drawItemSchema.properties.drawOrder,
+        compositeMode: groupSchema.properties.compositeMode,
+      },
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["op", "id"],
+      properties: { op: { const: "ungroup" }, id },
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["op", "id", "enabled"],
+      properties: {
+        op: { const: "setPixelMask" },
+        id,
+        enabled: { type: "boolean" },
+      },
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["op", "id", "mask"],
+      properties: {
+        op: { const: "setObjectMask" },
+        id,
+        mask: { anyOf: [objectMaskSchema, { type: "null" }] },
+      },
+    },
+  ],
+} as const;
+export type LayerEdit = FromSchema<typeof layerEditSchema>;
+export interface LayerPreparation {
+  draftId: string;
+  editorId: string;
+  baseRevision: number;
+  baseStateHash: StateHash;
+  edits: LayerEdit[];
+}
+export interface LayerSample {
+  x: number;
+  y: number;
+  targetId?: string;
+  pose?: import("./geometry.js").Pose;
+}
 export const commands = {
+  "riloom.authoring.layers.prepare": {
+    scope: "project",
+    kind: "prepare",
+    description:
+      "在固定来源上组织绘画与分组、设置对象遮罩，保存草稿并准备可撤销候选",
+    schema: object({
+      draftId: id,
+      editorId: id,
+      baseRevision: integer,
+      baseStateHash: hash,
+      edits: {
+        type: "array",
+        items: layerEditSchema,
+        minItems: 1,
+        maxItems: maxDraftChanges,
+      },
+    }),
+  },
+  "riloom.evaluate.layers": {
+    scope: "project",
+    kind: "query",
+    description:
+      "按工程坐标采样当前工程或指定草稿的合成 RGBA、点选对象与目标的对象遮罩覆盖率",
+    schema: object(
+      {
+        x: { type: "number" },
+        y: { type: "number" },
+        targetId: id,
+        pose: geometryCommands["riloom.evaluate.pose"].schema.properties.pose,
+        draftId: id,
+        draftVersion: { ...integer, minimum: 1 },
+      },
+      ["x", "y"],
+    ),
+  },
+
   ...paintCommands,
   ...geometryCommands,
   ...openingCommands,
@@ -839,6 +991,7 @@ export const requestSchema = (command: CommandName) => {
       "riloom.project.reprepareCandidate",
       "riloom.project.apply",
       "riloom.authoring.geometry.prepare",
+      "riloom.authoring.layers.prepare",
       "riloom.authoring.opening.review",
       "riloom.authoring.paint.register",
       "riloom.authoring.paint.receive",
@@ -856,6 +1009,8 @@ export const requestSchema = (command: CommandName) => {
       "expectedStateHash",
       "expectedStorageGeneration",
     );
+  if (command === "riloom.authoring.layers.prepare")
+    required.push("expectedStorageGeneration");
   if (spec.kind === "apply")
     required.push("expectedRevision", "expectedStateHash");
   if (

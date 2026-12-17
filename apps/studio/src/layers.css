@@ -1,0 +1,390 @@
+.lc-dialog {
+  --edge: #353c50;
+  --muted: #adb7ce;
+  --ink: #eff2fc;
+  --accent: #beafff;
+  padding: 0;
+  margin: auto;
+  color: var(--ink);
+  background: #191d28;
+  border: 1px solid #424a63;
+  border-radius: 14px;
+  width: min(1580px, 97vw);
+  height: min(1040px, 95dvh);
+  max-width: none;
+  max-height: none;
+  font-size: 13px;
+  overflow: hidden;
+  box-shadow: 0 26px 120px #080a11ab;
+}
+.lc-dialog::backdrop {
+  background: #090c15bb;
+}
+.lc-workspace {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  grid-template-areas: "top top top" "list view settings";
+  grid-template-columns: clamp(238px, 21vw, 315px) minmax(0, 1fr) clamp(
+      282px,
+      23vw,
+      350px
+    );
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.lc-top,
+.lc-actions,
+.lc-heading,
+.lc-line,
+.lc-title,
+.lc-scene-tools,
+.lc-segments {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.lc-top {
+  grid-area: top;
+  background: #202533;
+  justify-content: space-between;
+  padding: 14px 18px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--edge);
+}
+.lc-actions {
+  flex-wrap: wrap;
+}
+.lc-title {
+  gap: 14px;
+  font-size: 16px;
+  letter-spacing: 0.03em;
+}
+.lc-title small,
+.lc-dialog p {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.65;
+}
+.lc-dialog p {
+  margin: 6px 0 10px;
+  overflow-wrap: anywhere;
+}
+.lc-heading {
+  justify-content: space-between;
+  min-height: 30px;
+}
+.lc-dialog h3 {
+  margin: 0;
+  font-size: 13px;
+  letter-spacing: 0.03em;
+}
+.lc-dialog button,
+.lc-dialog input:not([type="checkbox"], [type="range"]),
+.lc-dialog select {
+  padding: 7px 9px;
+  border-radius: 6px;
+  min-width: 0;
+  font: inherit;
+}
+.lc-dialog button {
+  flex-shrink: 0;
+}
+.lc-dialog input,
+.lc-dialog select {
+  background: #141823;
+  color: var(--ink);
+  border: 1px solid #3a435a;
+  accent-color: var(--accent);
+  box-sizing: border-box;
+  width: 100%;
+}
+.lc-dialog input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  cursor: pointer;
+  flex: none;
+}
+.lc-dialog label {
+  margin: 10px 0;
+  min-width: 0;
+  gap: 5px;
+  color: var(--muted);
+}
+.lc-dialog .lc-check {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 5px 0;
+  white-space: nowrap;
+}
+.lc-dialog :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.lc-line {
+  margin: 9px 0;
+}
+.lc-line select {
+  width: 0;
+  flex: 1 1 0;
+}
+.lc-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-basis: 100%;
+  background: #432938;
+  color: #ffcfce;
+  border-radius: 7px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+  max-height: 20dvh;
+  overflow: auto;
+}
+.lc-list,
+.lc-inspector {
+  padding: 14px;
+  overflow: auto;
+  background: #1e2330;
+}
+.lc-list {
+  grid-area: list;
+  border-right: 1px solid var(--edge);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lc-inspector {
+  grid-area: settings;
+  border-left: 1px solid var(--edge);
+}
+.lc-rows {
+  overflow: auto;
+  min-height: 120px;
+  flex: 1;
+}
+.lc-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 36px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  margin: 2px 0;
+}
+.lc-row[data-selected="true"] {
+  background: #373355;
+  border-color: #8e7ae0;
+}
+.lc-row button {
+  padding: 6px 4px;
+  background: transparent;
+  border-color: transparent;
+}
+.lc-row .lc-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  text-align: left;
+}
+.lc-name > span:nth-child(2),
+.lc-axis span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.lc-name small {
+  color: #71dbc4;
+}
+.lc-type {
+  font-size: 10px;
+  color: #a7b4cc;
+  border: 1px solid #444c62;
+  border-radius: 4px;
+  padding: 1px 3px;
+}
+.lc-type[data-group="true"] {
+  color: #d4c8ff;
+  background: #493f70;
+  border-color: #66599e;
+}
+.lc-eye {
+  color: #bdc9e0;
+}
+.lc-tools,
+.lc-block {
+  border-top: 1px solid var(--edge);
+  padding-top: 11px;
+}
+.lc-tools label {
+  margin-top: 0;
+}
+.lc-tools .lc-line button {
+  flex: 1;
+  padding-inline: 4px;
+  white-space: nowrap;
+}
+.lc-tools .lc-line:last-child {
+  margin-bottom: 0;
+}
+.lc-crumb {
+  color: var(--accent);
+  font-weight: 600;
+  margin-bottom: 14px;
+  overflow-wrap: anywhere;
+}
+.lc-values {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: 1fr 1fr;
+}
+.lc-block {
+  margin-top: 12px;
+}
+.lc-source {
+  background: #161b27;
+  padding: 1px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  margin: 10px 0;
+}
+.lc-dialog .lc-link {
+  color: #cfc5ff;
+  text-align: left;
+  flex: 1;
+  overflow-wrap: anywhere;
+  font-weight: 550;
+  background: transparent;
+  border-color: transparent;
+  padding-left: 0;
+}
+.lc-dialog .lc-clear {
+  color: #ffb8c2;
+  background: transparent;
+}
+.lc-source .lc-line {
+  justify-content: space-between;
+}
+.lc-segments {
+  padding: 3px;
+  background: #121621;
+  border-radius: 8px;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.lc-segments button {
+  flex: 1;
+  white-space: nowrap;
+  padding: 6px 9px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.lc-segments button[aria-pressed="true"] {
+  background: #393454;
+  color: #e1d9ff;
+  border-color: #534972;
+}
+.lc-center {
+  grid-area: view;
+  display: grid;
+  grid-template-rows: auto minmax(150px, 1fr) auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+}
+.lc-scene-tools {
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  justify-content: space-between;
+}
+.lc-scene-tools .viewport-controls {
+  position: static;
+}
+.lc-canvas {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+.lc-caption {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: #fff;
+  padding: 7px 12px;
+  border-radius: 7px;
+  background: #141725de;
+  font-size: 12px;
+  pointer-events: none;
+  max-width: 94%;
+  overflow-wrap: anywhere;
+}
+.lc-poses {
+  padding: 10px 16px;
+  max-height: min(24dvh, 220px);
+  overflow: auto;
+  border-top: 1px solid var(--edge);
+}
+.lc-axis {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(54px, 1fr) minmax(45px, 3fr) 80px;
+  gap: 12px;
+  margin-top: 7px;
+}
+.lc-axis input[type="range"] {
+  margin: 0;
+}
+.lc-tabs {
+  display: none;
+}
+@media (max-width: 950px) {
+  .lc-dialog {
+    width: 100vw;
+    height: 100dvh;
+    border: 0;
+    border-radius: 0;
+  }
+  .lc-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas: "top" "tabs" "body";
+  }
+  .lc-top {
+    padding: 8px 10px;
+  }
+  .lc-title {
+    font-size: 14px;
+  }
+  .lc-dialog .lc-actions button {
+    font-size: 12px;
+    padding: 6px;
+  }
+  .lc-tabs {
+    display: flex;
+    grid-area: tabs;
+    margin: 5px;
+  }
+  .lc-list,
+  .lc-center,
+  .lc-inspector {
+    grid-area: body;
+  }
+  .lc-workspace:not([data-tab="list"]) .lc-list,
+  .lc-workspace:not([data-tab="view"]) .lc-center,
+  .lc-workspace:not([data-tab="settings"]) .lc-inspector {
+    display: none;
+  }
+  .lc-rows,
+  .lc-tools,
+  .lc-inspector > fieldset {
+    width: 100%;
+    max-width: 680px;
+    margin-inline: auto;
+  }
+}

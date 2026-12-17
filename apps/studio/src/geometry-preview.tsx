@@ -166,6 +166,7 @@ export function GeometryPreview({
     const item = { ...drawing, x: 0, y: 0, visible: true, opacity: 1 };
     delete item.parentId;
     delete item.mask;
+    delete item.objectMask;
     display = {
       ...live,
       canvas: { width: asset.width, height: asset.height },

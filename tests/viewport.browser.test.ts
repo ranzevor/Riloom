@@ -2618,3 +2618,251 @@ it("T14 retains foreign driver and parent choices across JSON, partial save, cop
   await dialog.getByText("2 项操作 · 0 个计划采样").waitFor();
   await dialog.getByText(/网格至少 12 个顶点/).waitFor();
 });
+
+it("keeps faint intersections selectable and repeated mask references accurate", async () => {
+  const { page, client, projectId } = await setup();
+  await openProject(page);
+  await importImage(page, "光晕", image(255, 0, 0, 255));
+  await page.getByRole("button", { name: "应用草稿", exact: true }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  const initial = await read();
+  const item = initial.model.drawItems![0]!;
+  const source = (id: string, opacity: number) => ({
+    ...item,
+    id,
+    name: id,
+    orderToken: id,
+    opacity,
+    parentId: "hidden",
+  });
+  const mask = (ids: string[]) => ({
+    combineMode: "intersect" as const,
+    inputs: ids.map((sourceId) => ({ sourceId })),
+  });
+  const weak = 1 / 65535;
+  const a = source("a", weak),
+    b = source("b", weak);
+  const masked = { ...item, objectMask: mask(["a", "b"]) };
+  await otherEdit(client, initial, [
+    { type: "setFormat", before: initial.model.formatVersion, after: "1.8.0" },
+    {
+      type: "addGroup",
+      after: {
+        id: "hidden",
+        name: "参考",
+        orderToken: "hidden",
+        drawOrder: 0,
+        opacity: 1,
+        visible: false,
+        compositeMode: "isolated",
+      },
+    },
+    { type: "addDrawItem", after: a },
+    { type: "addDrawItem", after: b },
+    { type: "updateDrawItem", before: item, after: masked },
+  ]);
+  const check = async (alpha: number) => {
+    await page.reload();
+    const canvas = page.locator(
+      'canvas[aria-label="模型画布"][data-ready="true"]',
+    );
+    await canvas.waitFor();
+    const color = await samplePixel(page, 128, 128);
+    expect(color[3]! / alpha).toBeCloseTo(1, 4);
+    await canvas.click();
+    await expect
+      .poll(() => page.locator(".layer-row .selected").textContent())
+      .toBe("光晕");
+  };
+  await check(weak * weak);
+
+  // Two consumers use the same preceding pair. Rounding the source to
+  // opaque even once would change coverage from roughly 44% to 100%.
+  const changes: Change[] = [
+    { type: "updateDrawItem", before: a, after: source("a", 0.9999) },
+  ];
+  let ids = ["a"];
+  for (let i = 0; i < 13; i++) {
+    const next = ["left" + i, "right" + i];
+    for (const id of next)
+      changes.push({
+        type: "addDrawItem",
+        after: { ...source(id, 1), objectMask: mask(ids) },
+      });
+    ids = next;
+  }
+  changes.push({
+    type: "updateDrawItem",
+    before: masked,
+    after: { ...item, objectMask: mask(ids) },
+  });
+  await otherEdit(client, await read(), changes);
+  await check(0.9999 ** (2 ** 13));
+
+  // Inverting two nearly opaque layers exposes their tiny remaining gap.
+  const next = await read();
+  await otherEdit(client, next, [
+    {
+      type: "addGroup",
+      after: {
+        id: "pair",
+        name: "双层",
+        parentId: "hidden",
+        visible: true,
+        opacity: 1,
+        orderToken: "pair",
+        drawOrder: 0,
+        compositeMode: "isolated",
+      },
+    },
+    ...["near1", "near2"].map((id) => ({
+      type: "addDrawItem" as const,
+      after: { ...source(id, 1 - weak), parentId: "pair" },
+    })),
+    {
+      type: "updateDrawItem",
+      before: next.model.drawItems!.find((d) => d.id === item.id)!,
+      after: {
+        ...item,
+        objectMask: {
+          combineMode: "intersect",
+          inputs: [{ sourceId: "pair", invert: true }],
+        },
+      },
+    },
+  ]);
+  await check(weak * weak);
+});
+
+it("combines object masks with nested PSD masks, picks through cutouts and restores a grouped draft", async () => {
+  const { page, client, projectId } = await setup();
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await openProject(page);
+  await page
+    .getByLabel("PSD 或 PNG 文件", { exact: true })
+    .setInputFiles(path.resolve("tests/fixtures/masked-window.psd"));
+  const open = page.getByRole("button", { name: "分组与遮罩", exact: true });
+  await page.getByRole("button", { name: "蓝光", exact: true }).click();
+  await open.click();
+  const panel = page.getByRole("dialog", { name: "分组与遮罩" });
+  const button = (name: string) =>
+    panel.getByRole("button", { name, exact: true });
+  const name = "分组与遮罩画布";
+  const canvas = panel.getByLabel(name, { exact: true });
+  const ready = () =>
+    panel
+      .locator('canvas[aria-label="分组与遮罩画布"][data-ready="true"]')
+      .waitFor();
+  await ready();
+  const source = "masked-window / 外窗 / 内窗 / 底色";
+  await panel.getByLabel("选择遮罩源").selectOption({ label: source });
+  await button("添加来源").click();
+  const inverse = panel.getByRole("checkbox", { name: "反相 " + source });
+  await inverse.check();
+  const alpha = (128 * 192) / 255 ** 2;
+  const sample = async () => {
+    await ready();
+    return samplePixel(page, 46.5, 22.5, 1, name);
+  };
+  expect(await sample()).toEqual([
+    expect.closeTo(alpha, 3),
+    0,
+    0,
+    expect.closeTo(alpha, 3),
+  ]);
+  const initialWidth = await canvas.evaluate(
+    (c) => (c as HTMLCanvasElement).width,
+  );
+  await panel.getByLabel("显示分辨率").selectOption("0.5");
+  await ready();
+  expect(
+    await canvas.evaluate((c) => (c as HTMLCanvasElement).width),
+  ).toBeLessThan(initialWidth);
+  await canvas.evaluate((element) => {
+    const gl = (element as HTMLCanvasElement).getContext("webgl2")!;
+    const reset = gl.getExtension("WEBGL_lose_context")!;
+    Reflect.set(window, "maskDevice", reset);
+    reset.loseContext();
+  });
+  await panel.getByText(/上下文已丢失/).waitFor();
+  await button("离线检查").click();
+  const inspection = panel.locator('.cpu-inspection canvas[data-ready="true"]');
+  await inspection.waitFor();
+  expect(
+    await inspection.evaluate((c) => [
+      ...(c as HTMLCanvasElement).getContext("2d")!.getImageData(46, 22, 1, 1)
+        .data,
+    ]),
+  ).toEqual([255, 0, 0, 96]);
+  await button("返回画布").click();
+  await canvas.evaluate(() => {
+    (Reflect.get(window, "maskDevice") as WEBGL_lose_context).restoreContext();
+  });
+  await ready();
+  await button("查看覆盖率").click();
+  expect(await sample()).toEqual([0, 0, 0, 1]);
+  await button("合成画面").click();
+  const bounds = (await canvas.boundingBox())!,
+    scale = Math.min(bounds.width, bounds.height) / 256;
+  await canvas.click({
+    position: {
+      x: bounds.width / 2 + (46.5 - 128) * scale,
+      y: bounds.height / 2 + (22.5 - 128) * scale,
+    },
+  });
+  await expect
+    .poll(() => button("绘画 底色").getAttribute("aria-pressed"))
+    .toBe("true");
+  await panel.getByLabel("新分组名称").fill("内景");
+  await button("将所选成组").click();
+  await button("分组 内景").waitFor();
+  await panel.getByLabel("不透明度 %").fill("50");
+  await panel.getByLabel("不透明度 %").press("Enter");
+  await button("绘画 蓝光").click();
+  const nested = "masked-window / 外窗 / 内窗 / 内景 / 底色";
+  await panel.getByRole("checkbox", { name: "反相 " + nested }).uncheck();
+  const local = 128 / 255;
+  expect((await sample())[2]).toBeCloseTo(alpha * local, 3);
+  await panel.getByLabel("透明度范围 " + nested).selectOption("global");
+  const global = local * 0.5 * alpha;
+  expect((await sample())[2]).toBeCloseTo(alpha * global, 3);
+  await button("撤回操作").click();
+  expect((await sample())[2]).toBeCloseTo(alpha * local, 3);
+  await button("重做操作").click();
+  const sourceGroup = "masked-window / 外窗 / 内窗 / 内景";
+  await panel.getByLabel("选择遮罩源").selectOption({ label: sourceGroup });
+  await button("添加来源").click();
+  expect((await sample())[2]).toBeCloseTo(alpha * global * 0.5, 3);
+  await button("并集").click();
+  expect((await sample())[2]).toBeCloseTo(
+    alpha * local * (0.5 + 0.25 * alpha),
+    3,
+  );
+  await button("移除来源 " + sourceGroup).click();
+  await button("应用草稿").click();
+  await panel.getByText("工程已保存", { exact: true }).waitFor();
+  await button("返回工作台").click();
+  await page.reload();
+  await page.getByRole("button", { name: "蓝光", exact: true }).waitFor();
+  await page.locator('canvas[data-ready="true"]').waitFor();
+  expect((await samplePixel(page, 46.5, 22.5))[2]).toBeCloseTo(
+    alpha * global,
+    3,
+  );
+  const project = success(
+    await client.execute(request("riloom.project.get", {}, { projectId })),
+  ).result.project as ProjectState;
+  expect(project.model.formatVersion).toBe("1.8.0");
+  expect(
+    project.model.drawItems!.find((n) => n.name === "蓝光")?.objectMask
+      ?.inputs[0]?.alphaScope,
+  ).toBe("global");
+  expect(errors).toEqual([]);
+});
