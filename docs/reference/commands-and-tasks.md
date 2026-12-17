@@ -80,12 +80,14 @@ ChangeSet 增加 addAsset、removeAsset、addDrawItem、updateDrawItem 和 remov
 
 `riloom.asset.inspectPsd` 是工程作用域的只读查询，命令版本 1.0.0。请求在 arguments 中提供 `name` 和 `psdBase64`。Studio、CLI、MCP 和 [SDK](../../packages/sdk/src/index.ts) 使用同一预检，不登记素材或草稿。SDK 用 `psdInspectRequest` 构造查询，`artworkImportRequest` 构造导入请求，两者都接收原文件字节 `source`。
 
+未指定草稿时按目标工程当前格式和空草稿预检。追加导入时，预检可与导入共用 arguments 中的 `draftId`、`editorId`、`baseRevision` 和 `baseStateHash`，在请求顶层传 `expectedDraftVersion`。服务按相应基线和已保存的变更计算当前格式及剩余容量。指定的草稿已更新时返回 `REVISION_CONFLICT`，重新读取草稿后再预检。预检不预留容量，导入时重新核对。
+
 | result.inspection | 含义 |
 | --- | --- |
 | `sourceHash`、`width`、`height`、`profile` | 原文件 SHA-256、原画框与颜色来源 |
 | `layers`、`issues` | 逐层列出 `psdLayer`、父序号、层序、位置、尺寸、混合、显隐、透明度、遮罩、剪贴标记和问题。剪贴层的 `clipBase` 是基底源序号，可为 0。顶层 `issues` 统计全部问题数 |
-| `editable`、`editableChanges`、`editableReason` | 支持分层与否、所需对象变更数，以及文件自身超出草稿容量时的原因。实际提交还计入已有草稿及必要的格式升级 |
-| `bake` | `scope` 固定为 `document`，`available` 表明能否使用文件合成图，`reason` 解释不可用原因，`losses` 列出不能继续单独编辑的内容 |
+| `editable`、`editableChanges`、`editableReason` | 分层可用性、这次分层导入新增的变更总数（含必要的格式升级），以及超过剩余容量的原因。已满足最低格式时不重复计入升级 |
+| `bake` | `scope` 固定为 `document`，`available` 表明合成图可用且当前草稿能容纳烘焙变更，`reason` 解释不可用原因，`losses` 列出不能继续单独编辑的内容 |
 | `editablePreview`、`mergedPreview` | 可用时分别返回分层与原文件合成图的缩略图，包含宽高和自上而下紧排的直通 sRGB RGBA8 `rgbaBase64`，长边最多 384 像素 |
 | `gamut` | 按 `mode` 和源图层定位超色域范围。预览仅模拟裁切，正式转换仍按[色域选择](#color-import)处理 |
 
@@ -114,7 +116,7 @@ pnpm start -- asset import --workspace ./.local/workspace --project <project-id>
 
 并发已满返回 `RESOURCE_BUSY`，计算超时或 ICC 解压超过 16 MiB 返回 `RESOURCE_LIMIT`。收到明确的忙碌失败回执后，等空位释放，再用新 `requestId` 和当前草稿前提请求。响应未知时先用原 `requestId` 核对。重投已失败的原请求会读回同一失败。
 
-PNG 按 [PNG 第三版颜色块优先级](https://www.w3.org/TR/png-3/#color-chunk-precendence)选择 cICP、iCCP、sRGB、cHRM 和 gAMA。iCCP 接受与图像类型匹配的 RGB 或灰度 ICC v2/v4，索引图像使用 RGB 配置。PSD 中的 ICC 作用于文档内所有像素层。损坏的选定配置返回 `INVALID_INPUT`，不能用较低优先级的配置替代。
+PNG 按 [PNG 第三版颜色块优先级](https://www.w3.org/TR/png-3/#color-chunk-precendence)选择 cICP、iCCP、sRGB、cHRM 和 gAMA。iCCP 接受与图像类型匹配的 RGB 或灰度 ICC v2/v4，索引图像使用 RGB 配置。PSD 中的 ICC 作用于文档内所有像素层。即使特殊混合、合成图缺失或草稿容量不足导致没有可生成的预览，也要先校验嵌入的 ICC，不能据此提示不适用的烘焙选项。损坏的选定配置返回 `INVALID_INPUT`，不能用较低优先级的配置替代。
 
 cICP 支持全量程、矩阵系数 0、原色代码 1、9 或 12，传递函数代码 1、6、8、13、14 或 15。其他传递函数和量程返回 `UNSUPPORTED_FEATURE`。无更高优先级的颜色块时，沿用已有的标准 sRGB 色度和伽马标记解释。其他原色或伽马需要完整的 cHRM 与 gAMA。服务将这些显式的颜色参数构造成 ICC 输入，具体存储见[颜色与像素保留](project-format.md#color-management)。
 

@@ -263,7 +263,7 @@ export function PsdImportDialog({
             {!review.bake.available && (
               <small>无法烘焙 · {review.bake.reason}</small>
             )}
-            {!possible && (
+            {!possible && !review.editableReason && (
               <p>
                 可在源软件处理标出的问题，或开启最大兼容性后另存
                 PSD，再重新选择文件。

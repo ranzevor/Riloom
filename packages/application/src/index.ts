@@ -63,6 +63,7 @@ export {
   type PreparedArtwork,
 } from "./artwork.js";
 export * from "./ports.js";
+export { validatePsdProfile } from "./psd-artwork.js";
 export { hashValue, sameHash } from "./preconditions.js";
 import { hashValue, sameHash, requireDraft } from "./preconditions.js";
 import {
@@ -194,6 +195,27 @@ function importBase(
   if (!sameHash(hashValue(base), baseStateHash))
     throw new RiloomError("REVISION_CONFLICT", "导入来源与工程记录不符");
   return { base, baseRevision, baseStateHash, previous };
+}
+function importTarget(
+  tx: ProjectTransaction,
+  request: CommandRequest,
+  pinned: ImportBase,
+) {
+  const { base, previous, baseRevision, baseStateHash } = importBase(
+    tx,
+    request,
+    pinned,
+  );
+  const current = previous?.changes.length
+    ? applyChanges(base, previous.changes).model
+    : base;
+  return {
+    current,
+    previous,
+    baseRevision,
+    baseStateHash,
+    capacity: maxDraftChanges - (previous?.changes.length ?? 0),
+  };
 }
 function draftBase(tx: ProjectTransaction, request: CommandRequest) {
   const fields = request.arguments as unknown as Pick<
@@ -464,25 +486,46 @@ export class Application {
     const store = this.workspace.openProject(request.projectId!);
     if (request.command === "riloom.asset.inspectPsd") {
       this.requireVersion(request);
-      const generation = store.read((tx) => tx.state().storageGeneration);
-      if (
-        request.expectedStorageGeneration !== undefined &&
-        request.expectedStorageGeneration !== generation
-      )
-        throw new RiloomError(
-          "PERMISSION_DENIED",
-          "工程存储已变化，请重新打开工程",
+      const { generation, target } = store.read((tx) => {
+        const state = tx.state();
+        const generation = state.storageGeneration;
+        if (
+          request.expectedStorageGeneration !== undefined &&
+          request.expectedStorageGeneration !== generation
+        )
+          throw new RiloomError(
+            "PERMISSION_DENIED",
+            "工程存储已变化，请重新打开工程",
+          );
+        const { current, capacity } = importTarget(
+          tx,
+          {
+            ...request,
+            expectedDraftVersion: request.expectedDraftVersion ?? 0,
+          },
+          state,
         );
+        return {
+          generation,
+          target: { formatVersion: current.formatVersion, capacity },
+        };
+      });
       const encoded = request.arguments.psdBase64 as string;
       const source = Buffer.from(encoded, "base64");
       if (source.toString("base64") !== encoded)
         throw new RiloomError("INVALID_INPUT", "PSD 编码无效");
       return {
-        key: JSON.stringify(["inspectPsd", inputHash.digest, generation]),
+        key: JSON.stringify([
+          "inspectPsd",
+          inputHash.digest,
+          generation,
+          target,
+        ]),
         inputHash,
         jobs: [
           () => ({
             format: "psd-inspect",
+            target,
             name: request.arguments.name as string,
             source,
           }),
@@ -497,6 +540,20 @@ export class Application {
               throw new RiloomError(
                 "PERMISSION_DENIED",
                 "工程存储已变化，请重新打开工程",
+              );
+            if (request.expectedDraftVersion)
+              requireDraft(
+                tx,
+                request.arguments.draftId as string,
+                request.expectedDraftVersion,
+              );
+            else if (
+              request.arguments.baseRevision === undefined &&
+              state.model.formatVersion !== target.formatVersion
+            )
+              throw new RiloomError(
+                "REVISION_CONFLICT",
+                "工程格式已变化，请重新预检",
               );
             return this.receipt(
               request,
@@ -995,20 +1052,14 @@ export class Application {
       if (!preparation || !("source" in preparation))
         throw new RiloomError("INTERNAL_ERROR", "导入未准备");
       const draftId = (args.draftId as string | undefined) ?? randomUUID();
-      const { base, previous, baseRevision, baseStateHash } = importBase(
-        tx,
-        request,
-        preparation,
-      );
-      const current = previous?.changes.length
-        ? applyChanges(base, previous.changes).model
-        : base;
+      const { current, previous, baseRevision, baseStateHash, capacity } =
+        importTarget(tx, request, preparation);
       const artwork = importArtwork(
         tx,
         current,
         args.name as string,
         preparation.source,
-        maxDraftChanges - (previous?.changes.length ?? 0),
+        capacity,
         preparation.result,
       );
       const changes = [...(previous?.changes ?? []), ...artwork.changes];

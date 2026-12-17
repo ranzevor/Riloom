@@ -805,13 +805,20 @@ export class Editor {
       await this.save();
       if (this.state.generation !== this.state.savedGeneration) return;
       const encoded = typeof source === "string" ? source : await source();
+      const target = {
+        draftId: this.draftId,
+        editorId: this.draftEditorId,
+        baseRevision: this.baseRevision,
+        baseStateHash: this.baseHash,
+      };
       const inspection =
         format === "psd"
           ? ((
               await this.call(
                 "riloom.asset.inspectPsd",
-                { name, psdBase64: encoded },
+                { name, psdBase64: encoded, ...target },
                 this.state.project.model.projectId,
+                { expectedDraftVersion: this.draftVersion },
               )
             ).result.inspection as PsdInspection)
           : undefined;
@@ -828,10 +835,7 @@ export class Editor {
           name,
           [format === "psd" ? "psdBase64" : "pngBase64"]: encoded,
           ...(inspection ? { expectedSourceHash: inspection.sourceHash } : {}),
-          draftId: this.draftId,
-          editorId: this.draftEditorId,
-          baseRevision: this.baseRevision,
-          baseStateHash: this.baseHash,
+          ...target,
         },
       };
       if (

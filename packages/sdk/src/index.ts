@@ -46,13 +46,30 @@ export function psdInspectRequest(input: {
   name: string;
   source: Uint8Array;
   expectedStorageGeneration?: string;
+  expectedDraftVersion?: number;
+  draftId?: string;
+  editorId?: string;
+  baseRevision?: number;
+  baseStateHash?: StateHash;
 }): CommandRequest {
-  const { name, source, ...scope } = input;
+  const {
+    source,
+    requestId,
+    projectId,
+    expectedStorageGeneration,
+    expectedDraftVersion,
+    ...args
+  } = input;
   return {
-    ...scope,
+    requestId,
+    projectId,
+    ...(expectedStorageGeneration !== undefined
+      ? { expectedStorageGeneration }
+      : {}),
+    ...(expectedDraftVersion !== undefined ? { expectedDraftVersion } : {}),
     command: "riloom.asset.inspectPsd",
     commandVersion: version,
-    arguments: { name, psdBase64: Buffer.from(source).toString("base64") },
+    arguments: { ...args, psdBase64: Buffer.from(source).toString("base64") },
   };
 }
 

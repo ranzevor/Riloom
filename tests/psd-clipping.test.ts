@@ -1,4 +1,6 @@
 import { afterEach, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
+import { psdInspectRequest } from "../packages/sdk/dist/index.js";
 import { writePsdBuffer, type Layer } from "ag-psd";
 import type {
   Asset,
@@ -166,6 +168,154 @@ function pixel(rgba: number[]) {
 function blue(name: string, patch: Partial<Layer> = {}): Layer {
   return { name, imageData: pixel([0, 0, 255, 255]), ...patch };
 }
+
+function manyLayers(
+  count: number,
+  {
+    group = false,
+    iccProfile,
+    composite = false,
+  }: { group?: boolean; iccProfile?: Uint8Array; composite?: boolean } = {},
+) {
+  const layers = Array.from({ length: count }, (_, i) => blue("颜色" + i));
+  const file = writePsdBuffer({
+    width: 1,
+    height: 1,
+    children: group ? [{ name: "瓷器", children: layers }] : layers,
+    imageData: pixel([0, 0, 255, 255]),
+    imageResources: {
+      ...(iccProfile ? { iccProfile } : {}),
+      versionInfo: {
+        hasRealMergedData: composite,
+        writerName: "Riloom",
+        readerName: "Riloom",
+        fileVersion: 1,
+      },
+    },
+  });
+  if (composite) return file;
+  let end = 26;
+  for (let i = 0; i < 3; i++) end += 4 + file.readUInt32BE(end);
+  return file.subarray(0, end);
+}
+
+it("rejects damaged ICC before special blending, missing previews or capacity can hide it", () => {
+  const { inspect, load, projectId } = setup();
+  const iccProfile = profile("srgb");
+  iccProfile.write("bad!", 36, "ascii");
+  for (const file of [
+    clippedPsd({ multiply: true, merged: false, iccProfile }),
+    clippedPsd({ multiply: true, merged: true, iccProfile }),
+    manyLayers(128, { iccProfile }),
+  ]) {
+    expect(() => inspect(file)).toThrow(
+      expect.objectContaining({ code: "INVALID_INPUT" }),
+    );
+    for (const mode of ["editable", "bake"] as const) {
+      const result = load(file, mode);
+      expect(result.error?.code).toBe("INVALID_INPUT");
+      expect(result.error?.details?.bake).toBeUndefined();
+    }
+  }
+  expect(
+    test.store.openProject(projectId).read((tx) => tx.drafts()),
+  ).toHaveLength(0);
+  const valid = clippedPsd({ multiply: true, iccProfile: profile("srgb") });
+  expect(inspect(valid)).toMatchObject({
+    editable: false,
+    bake: { available: true },
+  });
+  expect(load(valid, "editable").error?.code).toBe("UNSUPPORTED_FEATURE");
+  success(load(valid, "bake"));
+});
+
+it("includes a necessary format change exactly once and offers only usable recovery choices", () => {
+  const { inspect, load, commit, get } = setup();
+  const exact = manyLayers(127);
+  const grouped = manyLayers(127, { group: true });
+  expect(inspect(exact)).toMatchObject({
+    editable: true,
+    editableChanges: 256,
+  });
+  const over = inspect(grouped);
+  expect(over).toMatchObject({
+    editable: false,
+    editableChanges: 257,
+    bake: { available: false },
+  });
+  expect(over.editableReason).toMatch(/257.*格式升级.*256/);
+  expect(over.editableReason).not.toContain("烘焙");
+  expect(over.editablePreview).toBeUndefined();
+  expect(load(grouped).error?.code).toBe("INVALID_INPUT");
+  const fallback = inspect(manyLayers(127, { group: true, composite: true }));
+  expect(fallback.editableReason).toContain("整图烘焙");
+  expect(fallback.mergedPreview).toBeDefined();
+  const initial = success(load(exact));
+  expect((initial.result.draft as Draft).changes).toHaveLength(256);
+  commit(initial);
+  expect(get().model.formatVersion).toBe("1.2.0");
+  expect(inspect(grouped)).toMatchObject({
+    editable: true,
+    editableChanges: 256,
+  });
+  expect((success(load(grouped)).result.draft as Draft).changes).toHaveLength(
+    256,
+  );
+});
+
+it("budgets an append against the saved draft's actual format and remaining slots", () => {
+  const { projectId, load, get } = setup();
+  const first = success(load(manyLayers(1))).result.draft as Draft;
+  expect(first.changes).toHaveLength(4);
+  const inspect = (source: Buffer, draft: Draft) =>
+    success(
+      test.execute(
+        psdInspectRequest({
+          projectId,
+          requestId: randomUUID(),
+          name: "追加",
+          source,
+          draftId: draft.draftId,
+          expectedDraftVersion: draft.draftVersion,
+        }),
+      ),
+    ).result.inspection as PsdInspection;
+  const fits = manyLayers(125, { group: true });
+  expect(inspect(fits, first)).toMatchObject({
+    editable: true,
+    editableChanges: 252,
+  });
+  expect(inspect(manyLayers(126), first)).toMatchObject({
+    editable: false,
+    editableChanges: 253,
+  });
+  const next = success(
+    test.execute(
+      request(
+        "riloom.asset.importPsd",
+        {
+          name: "追加",
+          psdBase64: fits.toString("base64"),
+          draftId: first.draftId,
+        },
+        {
+          projectId,
+          expectedDraftVersion: first.draftVersion,
+          commandVersion: "1.2.0",
+        },
+      ),
+    ),
+  ).result.draft as Draft;
+  expect(next.changes).toHaveLength(256);
+  expect(() => inspect(fits, first)).toThrow(
+    expect.objectContaining({ code: "REVISION_CONFLICT" }),
+  );
+  const full = inspect(clippedPsd(), next);
+  expect(full).toMatchObject({ editable: false, bake: { available: false } });
+  expect(full.bake.reason).toContain("草稿");
+  expect(full.editableReason).not.toContain("烘焙");
+  expect(get().model.assets).toHaveLength(0);
+});
 
 it("scopes consecutive clipping by group, including hidden bases and a missing optional compatibility surface", () => {
   const { inspect, load, commit, get, sample } = setup();

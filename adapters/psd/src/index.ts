@@ -8,7 +8,11 @@ import {
   maxImagePixels,
   maxSourceBytes,
 } from "@riloom/contracts";
-import type { LayeredPsd, PsdPixelMask } from "@riloom/application";
+import {
+  validatePsdProfile,
+  type LayeredPsd,
+  type PsdPixelMask,
+} from "@riloom/application";
 
 const maxLayerNameLength = drawItemSchema.properties.name.maxLength;
 
@@ -601,6 +605,12 @@ export function decodePsd(
           : "";
   const unsupportedLayers = layersInfo.filter((n) => n.issues.length);
   const first = unsupportedLayers[0];
+  const iccProfile = psd.imageResources?.iccProfile;
+  if (
+    iccProfile &&
+    ((mode === "editable" && first) || (mode === "bake" && bakeReason))
+  )
+    validatePsdProfile(iccProfile);
   if (mode === "editable" && first)
     throw new RiloomError(
       "UNSUPPORTED_FEATURE",
@@ -624,7 +634,6 @@ export function decodePsd(
       feature: "psd-composite",
       changes: [],
     });
-  const iccProfile = psd.imageResources?.iccProfile;
   return {
     layers: layersInfo,
     ...(mode !== "editable" && !bakeReason

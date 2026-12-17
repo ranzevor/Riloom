@@ -771,15 +771,22 @@ export const commands = {
     scope: "project",
     kind: "query",
     description:
-      "只读预检分层 PSD，列出图层、剪贴基底、兼容问题、可选烘焙与预览，不保存草稿。",
-    schema: object({
-      name: { type: "string", minLength: 1, maxLength: 120 },
-      psdBase64: {
-        type: "string",
-        minLength: 36,
-        maxLength: maxEncodedArtworkLength,
+      "只读预检分层 PSD，按目标工程或指定草稿核算容量和格式升级，列出图层、剪贴、兼容问题与可用预览。",
+    schema: object(
+      {
+        name: { type: "string", minLength: 1, maxLength: 120 },
+        psdBase64: {
+          type: "string",
+          minLength: 36,
+          maxLength: maxEncodedArtworkLength,
+        },
+        draftId: id,
+        editorId: id,
+        baseRevision: integer,
+        baseStateHash: hash,
       },
-    }),
+      ["name", "psdBase64"],
+    ),
   },
   "riloom.asset.importPsd": {
     scope: "project",

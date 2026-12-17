@@ -10,6 +10,7 @@ import {
   type GamutPolicy,
   type LayerGroup,
   type PixelMask,
+  type ProjectModel,
   type PsdComposite,
   type PsdInspection,
   type PsdMode,
@@ -21,10 +22,17 @@ import { convertColors, type SourceProfile } from "@riloom/image";
 import { blobFor, descriptor } from "./artwork-planes.js";
 import type { LayeredPsd, PsdDecoder, PsdPixelMask } from "./ports.js";
 
+function iccSource(bytes: Uint8Array): SourceProfile {
+  return { kind: "icc", bytes, gray: false };
+}
 export function psdProfile(doc: LayeredPsd): SourceProfile | undefined {
-  return doc.iccProfile
-    ? { kind: "icc", bytes: doc.iccProfile, gray: false }
-    : undefined;
+  return doc.iccProfile ? iccSource(doc.iccProfile) : undefined;
+}
+
+// A refused mode has no pixels to convert. Validate the same ICC profile
+// and transform before advertising any alternative, without clipping pixels.
+export function validatePsdProfile(iccProfile: Uint8Array) {
+  convertColors(iccSource(iccProfile), [], "reject");
 }
 
 type Put = (bytes: Uint8Array) => BlobRef;
@@ -62,8 +70,22 @@ export function originalChannels(doc: LayeredPsd, put: Put): PsdComposite {
   };
 }
 
-function cost(nodes: LayeredPsd["nodes"]) {
-  return nodes.reduce((sum, n) => sum + (n.kind === "group" ? 1 : 2), 1);
+function psdLayout(doc: LayeredPsd, mode: PsdMode) {
+  // The document root is present in both modes. Each raster adds an
+  // asset and a drawing; the saved composite is a single raster.
+  const cost =
+    mode === "bake"
+      ? 3
+      : doc.nodes.reduce((sum, n) => sum + (n.kind === "group" ? 1 : 2), 1);
+  const neededFormat =
+    mode === "bake" || doc.nodes.some((n) => n.clipBase !== undefined)
+      ? clippingFormat
+      : doc.iccProfile
+        ? "1.4.0"
+        : doc.nodes.some((n) => n.mask)
+          ? "1.3.0"
+          : "1.2.0";
+  return { cost, neededFormat } as const;
 }
 
 export function preparePsd(
@@ -113,14 +135,6 @@ export function preparePsd(
         gamutPolicy,
       )
     : undefined;
-  const neededFormat =
-    mode === "bake" || nodes.some((n) => n.clipBase !== undefined)
-      ? clippingFormat
-      : profile
-        ? "1.4.0"
-        : nodes.some((n) => n.mask)
-          ? "1.3.0"
-          : "1.2.0";
   return {
     doc,
     nodes,
@@ -128,8 +142,7 @@ export function preparePsd(
     mode,
     colors,
     profile,
-    cost: cost(nodes),
-    neededFormat,
+    ...psdLayout(doc, mode),
   } as const;
 }
 
@@ -239,6 +252,7 @@ export function assemblePsd(
 
 export interface InspectionInput {
   format: "psd-inspect";
+  target?: { formatVersion: ProjectModel["formatVersion"]; capacity: number };
   name: string;
   source: Uint8Array;
 }
@@ -298,15 +312,29 @@ function thumbnail(
 }
 
 export function inspectPsd(
-  { source, name }: InspectionInput,
+  {
+    source,
+    name,
+    target = { formatVersion: "1.1.0", capacity: maxDraftChanges },
+  }: InspectionInput,
   decode: PsdDecoder,
 ): PsdInspection {
   const doc = decode(source, "inspect");
   const ref = blobFor(source);
   const layers = doc.layers ?? [];
   const issues = layers.reduce((sum, n) => sum + n.issues.length, 0);
-  const changes = cost(doc.nodes);
-  const editable = issues === 0 && changes <= maxDraftChanges;
+  const layout = psdLayout(doc, "editable");
+  const bake = psdLayout(doc, "bake");
+  const upgrade = target.formatVersion < layout.neededFormat;
+  const changes = layout.cost + Number(upgrade);
+  const bakedChanges =
+    bake.cost + Number(target.formatVersion < bake.neededFormat);
+  const editable = issues === 0 && changes <= target.capacity;
+  const canBake = !!doc.merged && bakedChanges <= target.capacity;
+  if (!editable && !canBake && doc.iccProfile)
+    validatePsdProfile(doc.iccProfile);
+  const retry =
+    changes > maxDraftChanges ? "请拆分源文件" : "请先应用已有草稿或拆分源文件";
   const losses = ["图层合并为一幅绘画，无法逐层调整显隐、位置和透明度"];
   if (layers.some((n) => n.kind === "group"))
     losses.push("分组层级不再参与合成");
@@ -337,17 +365,25 @@ export function inspectPsd(
     issues,
     editable,
     editableChanges: changes,
-    ...(changes > maxDraftChanges
-      ? { editableReason: "图层超过单个草稿容量，请拆分源文件或选择整图烘焙" }
+    ...(changes > target.capacity
+      ? {
+          editableReason: `分层导入需要 ${changes} 项修改${upgrade ? "（含格式升级）" : ""}，当前草稿还可容纳 ${target.capacity} 项。${retry}${canBake ? "，或选择整图烘焙" : ""}。`,
+        }
       : {}),
     bake: {
-      available: !!doc.merged,
-      reason: doc.bakeReason ?? "",
+      available: canBake,
+      reason:
+        doc.bakeReason ??
+        (canBake
+          ? ""
+          : doc.merged
+            ? `整图烘焙需要 ${bakedChanges} 项修改，请先应用已有草稿`
+            : "文件没有可用的合成图"),
       scope: "document",
       losses,
     },
     ...(editable ? { editablePreview: preview("editable") } : {}),
-    ...(doc.merged ? { mergedPreview: preview("bake") } : {}),
+    ...(canBake ? { mergedPreview: preview("bake") } : {}),
     gamut,
   };
 }
