@@ -167,6 +167,7 @@ export function GeometryPreview({
     delete item.parentId;
     delete item.mask;
     delete item.objectMask;
+    delete item.clipBaseId;
     display = {
       ...live,
       canvas: { width: asset.width, height: asset.height },

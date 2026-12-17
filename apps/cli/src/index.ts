@@ -6,6 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   artworkImportRequest,
+  psdInspectRequest,
   geometryPrepareRequest,
   layersPrepareRequest,
   layersSampleRequest,
@@ -101,10 +102,29 @@ async function main(): Promise<void> {
       backup: { type: "string" },
       source: { type: "string" },
       "gamut-policy": { type: "string" },
+      "psd-mode": { type: "string" },
+      "source-hash": { type: "string" },
     },
   });
   if (!values.workspace)
     throw new RiloomError("INVALID_INPUT", "请用 --workspace 指定工作区目录");
+  const psdMode = values["psd-mode"];
+  const sourceHash = values["source-hash"];
+  if (
+    (psdMode !== undefined || sourceHash !== undefined) &&
+    (positionals[0] !== "asset" || positionals[1] !== "import")
+  )
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "--psd-mode 和 --source-hash 仅用于 asset import",
+    );
+  if (psdMode !== undefined && psdMode !== "editable" && psdMode !== "bake")
+    throw new RiloomError("INVALID_INPUT", "--psd-mode 可选 editable 或 bake");
+  if (sourceHash !== undefined && !/^[a-f0-9]{64}$/.test(sourceHash))
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "--source-hash 应为预检返回的 SHA-256 小写十六进制摘要",
+    );
   const gamutPolicy = values["gamut-policy"];
   if (
     gamutPolicy !== undefined &&
@@ -272,7 +292,10 @@ async function main(): Promise<void> {
               input as Parameters<typeof geometryPrepareRequest>[0],
             )
           : poseRequest(input);
-    } else if (positionals[0] === "asset" && positionals[1] === "import") {
+    } else if (
+      positionals[0] === "asset" &&
+      (positionals[1] === "import" || positionals[1] === "inspect")
+    ) {
       if (!values.source || !values.project)
         throw new RiloomError(
           "INVALID_INPUT",
@@ -302,18 +325,35 @@ async function main(): Promise<void> {
       const psd =
         bytes.toString("ascii", 0, 4) === "8BPS" ||
         path.extname(values.source).toLowerCase() === ".psd";
-      request = artworkImportRequest({
-        requestId: randomUUID(),
+      const input = {
+        requestId: values["request-id"] ?? randomUUID(),
         projectId: values.project,
-        expectedDraftVersion: 0,
         expectedStorageGeneration: project.storageGeneration,
         name:
           values.name ??
           path.basename(values.source, path.extname(values.source)),
-        format: psd ? "psd" : "png",
         source: bytes,
-        ...(gamutPolicy ? { gamutPolicy } : {}),
-      });
+      };
+      if (positionals[1] === "inspect" && !psd)
+        throw new RiloomError("INVALID_INPUT", "请选择要预检的 PSD 文件");
+      request =
+        positionals[1] === "inspect"
+          ? psdInspectRequest(input)
+          : artworkImportRequest({
+              ...input,
+              expectedDraftVersion: 0,
+              format: psd ? "psd" : "png",
+              ...(gamutPolicy ? { gamutPolicy } : {}),
+              ...(psdMode ? { psdMode } : {}),
+              ...(sourceHash
+                ? {
+                    expectedSourceHash: {
+                      algorithm: "sha256" as const,
+                      digest: sourceHash,
+                    },
+                  }
+                : {}),
+            });
     } else if (positionals[0] === "backup") {
       const workspaceRequest = (
         command: string,
@@ -402,7 +442,7 @@ async function main(): Promise<void> {
       if (!command)
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 studio、mcp、project create/list/get、asset import、candidate、layers、geometry、recipe、opening、paint、job、backup、call 或 stop",
+          "请选择 studio、mcp、project create/list/get、asset inspect/import、candidate、layers、geometry、recipe、opening、paint、job、backup、call 或 stop",
         );
       request = {
         requestId: randomUUID(),

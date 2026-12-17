@@ -13,7 +13,7 @@ import {
   type Layer,
   type LayerNode,
 } from "@riloom/core";
-import { maskUsers } from "@riloom/authoring";
+import { clippingMembers, maskUsers } from "@riloom/authoring";
 import type { Editor, EditorState } from "./editor.js";
 import { Viewport } from "./viewport.js";
 import "./layers.css";
@@ -474,7 +474,7 @@ export default function LayersPanel({
   const [destination, setDestination] = useState("");
   const [newName, setNewName] = useState("新分组");
   const [pose, setPose] = useState<Pose>({});
-  const [mode, setMode] = useState<"draft" | "mask" | "base">("draft");
+  const [mode, setMode] = useState<"draft" | "mask" | "clip" | "base">("draft");
   const [tab, setTab] = useState<"list" | "view" | "settings">("list");
   const [query, setQuery] = useState("");
   const [toolbar, setToolbar] = useState<HTMLDivElement | null>(null);
@@ -510,13 +510,32 @@ export default function LayersPanel({
   const parent = byId.has(destination) ? destination : null;
   const siblings = target
     ? orderedDrawItems(
-        all.map((n) => n.node).filter((n) => n.parentId === target.parentId),
+        all
+          .map((n) => n.node)
+          .filter(
+            (n) =>
+              n.parentId === target.parentId &&
+              n.clipBaseId === target.clipBaseId,
+          ),
       )
     : [];
   const at = siblings.findIndex((n) => n.id === id);
   const users = target ? maskUsers(model, id) : [];
   const maskReady = !!enabledInputs(target?.objectMask).length;
   const inspecting = mode === "mask" && maskReady;
+  const members = target ? clippingMembers(model, id) : [];
+  const base = target?.clipBaseId ? byId.get(target.clipBaseId) : undefined;
+  const bases = target
+    ? all
+        .map(({ node }) => node)
+        .filter(
+          (n) => !n.clipBaseId && n.parentId === target.parentId && n.id !== id,
+        )
+    : [];
+  const coverage = useMemo(
+    () => (mode === "clip" && base ? { clipId: id } : undefined),
+    [mode, base, id],
+  );
   const original = mode === "base";
   const visibleModel = original ? editor.originalModel! : model;
   const changed = editor.changes().length > 0;
@@ -744,6 +763,13 @@ export default function LayersPanel({
                       {group ? "组" : "图"}
                     </span>
                     <span>{node.name}</span>
+                    {node.clipBaseId && (
+                      <small
+                        title={"剪贴至 " + byId.get(node.clipBaseId)?.name}
+                      >
+                        ↳
+                      </small>
+                    )}
                     {node.objectMask && <small title="对象遮罩">◐</small>}
                   </button>
                   <button
@@ -839,7 +865,7 @@ export default function LayersPanel({
                 查看原稿
               </button>
               <button
-                aria-pressed={!original && !inspecting}
+                aria-pressed={!original && !inspecting && !coverage}
                 onClick={() => setMode("draft")}
               >
                 合成画面
@@ -851,6 +877,14 @@ export default function LayersPanel({
               >
                 遮罩覆盖
               </button>
+              {base && (
+                <button
+                  aria-pressed={!!coverage}
+                  onClick={() => setMode("clip")}
+                >
+                  剪贴范围
+                </button>
+              )}
             </div>
             <div ref={setToolbar} />
           </div>
@@ -863,11 +897,16 @@ export default function LayersPanel({
               pose={shownPose}
               controlsHost={toolbar}
               label="分组与遮罩画布"
-              previewTarget={inspecting ? id : undefined}
+              previewTarget={inspecting ? id : coverage}
               onPick={(next) => {
                 if (!original) select(next, true);
               }}
             />
+            {coverage && (
+              <div className="lc-caption">
+                {base?.name} · 基底覆盖，白色保留，黑色遮挡
+              </div>
+            )}
             {inspecting && (
               <div className="lc-caption">
                 {target?.name} · 白色保留，黑色遮挡
@@ -905,16 +944,137 @@ export default function LayersPanel({
                   }}
                 />
               </div>
+              <div className="lc-block">
+                <div className="lc-heading">
+                  <h3>剪贴关系</h3>
+                  {base && (
+                    <button
+                      onClick={() => {
+                        setMode("clip");
+                        setTab("view");
+                      }}
+                    >
+                      查看范围
+                    </button>
+                  )}
+                </div>
+                {members.length ? (
+                  <>
+                    <p>
+                      下列对象共用此基底的轮廓。移动到其他分组时，请一起选择。
+                    </p>
+                    {members.map((n) => (
+                      <div key={n.id} className="lc-line">
+                        <button
+                          className="lc-link"
+                          onClick={() => select(n.id, true)}
+                        >
+                          {label(n)}
+                        </button>
+                        <button
+                          aria-label={"解除 " + n.name + " 的剪贴"}
+                          onClick={() =>
+                            edit({ op: "setClipping", id: n.id, baseId: null })
+                          }
+                        >
+                          解除
+                        </button>
+                      </div>
+                    ))}
+                    {members.length > 1 && (
+                      <button
+                        onClick={() => {
+                          if (
+                            editor.editLayers(
+                              members.map((n) => ({
+                                op: "setClipping",
+                                id: n.id,
+                                baseId: null,
+                              })),
+                            )
+                          )
+                            setMode("draft");
+                        }}
+                      >
+                        全部解除剪贴
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <p>
+                      剪贴层跟随同组基底，保留基底的透明度。层序只在同一基底的剪贴层之间生效。
+                    </p>
+                    <label>
+                      剪贴基底
+                      <select
+                        aria-label="剪贴基底"
+                        value={base?.id ?? ""}
+                        disabled={!bases.length}
+                        onChange={(e) =>
+                          edit({
+                            op: "setClipping",
+                            id,
+                            baseId: e.target.value || null,
+                          })
+                        }
+                      >
+                        <option value="">
+                          {bases.length ? "不剪贴" : "没有可用的同级基底"}
+                        </option>
+                        {bases.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {label(n)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {base && (
+                      <div className="lc-line">
+                        <button
+                          className="lc-link"
+                          onClick={() => select(base.id, true)}
+                        >
+                          定位基底
+                        </button>
+                        <button
+                          onClick={() =>
+                            edit({ op: "setClipping", id, baseId: null })
+                          }
+                        >
+                          解除剪贴
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+                {!!(members.length || base) && (
+                  <button
+                    onClick={() => {
+                      const anchor = base?.id ?? id;
+                      setMarked([
+                        anchor,
+                        ...clippingMembers(model, anchor).map((n) => n.id),
+                      ]);
+                      setTab("list");
+                    }}
+                  >
+                    选中基底和剪贴层
+                  </button>
+                )}
+              </div>
               {"children" in target && !target.document && (
                 <div className="lc-block">
                   <p>
-                    {users.length
-                      ? "此组正在用作遮罩源。先在受影响的对象中移除对应来源。"
-                      : "解散后，子项移到上一级，不再受本组的显隐、透明度和遮罩影响。"}
+                    {members.length
+                      ? "此组正在用作剪贴基底。请先解除或改绑剪贴关系。"
+                      : users.length
+                        ? "此组正在用作遮罩源。先在受影响的对象中移除对应来源。"
+                        : "解散后，子项移到上一级，不再受本组的显隐、透明度和遮罩影响。"}
                   </p>
                   <button
                     className="lc-clear"
-                    disabled={users.length > 0}
+                    disabled={users.length > 0 || members.length > 0}
                     onClick={() => {
                       if (edit({ op: "ungroup", id })) {
                         setMarked([]);

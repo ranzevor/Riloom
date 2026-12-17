@@ -11,7 +11,7 @@ import {
   type ProjectModel,
 } from "@riloom/contracts";
 import { canonicalJson, workingPixels } from "@riloom/core";
-import { maskDependencies } from "./layers.js";
+import { clippingMembers, maskDependencies } from "./layers.js";
 import { geometryDependencies } from "./geometry.js";
 
 function source(model: ProjectModel, id: string, role: string) {
@@ -231,6 +231,21 @@ export function openingChanges(
     }
     return changes;
   }
+  // A split keeps the front object's identity. Silently attaching the
+  // existing clipped art to that side alone would erase it on the rear.
+  const attached = clippingMembers(base, drawing.id);
+  if (attached.length)
+    throw new RiloomError(
+      "INVALID_INPUT",
+      "衣料是剪贴基底。请先在“分组与遮罩”中解除或改绑 " +
+        attached.map((n) => n.name).join("、") +
+        "，再分层。",
+      {
+        objectId: drawing.id,
+        memberIds: attached.map((n) => n.id),
+        changes: [],
+      },
+    );
   if (base.formatVersion < openingFormat)
     changes.push({
       type: "setFormat",
@@ -303,7 +318,14 @@ export function openingOrders(
     body.drawing.parentId === parent
       ? body.drawing
       : body.groups.find((g) => g.parentId === parent);
-  const middle = sibling?.drawOrder ?? body.drawing.drawOrder;
+  const anchor =
+    sibling?.clipBaseId && sibling.clipBaseId !== fabric.drawing.clipBaseId
+      ? [...(model.drawItems ?? []), ...(model.groups ?? [])].find(
+          (n) => n.id === sibling.clipBaseId,
+        )
+      : undefined;
+  const middle =
+    anchor?.drawOrder ?? sibling?.drawOrder ?? body.drawing.drawOrder;
   return {
     backOrder: Math.max(-2147483648, middle - 1),
     frontOrder: Math.min(2147483647, middle + 1),

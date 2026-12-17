@@ -145,17 +145,19 @@ export interface PsdPixelMask extends Omit<
 }
 interface PsdNode {
   mask?: PsdPixelMask;
+  realMask?: PsdPixelMask;
+  clipBase?: number;
   name: string;
   parent: number | null;
   order: number;
   visible: boolean;
   opacity: number;
 }
-interface PsdGroup extends PsdNode {
+export interface PsdGroup extends PsdNode {
   kind: "group";
   compositeMode: "isolated" | "pass-through";
 }
-interface PsdRaster extends PsdNode {
+export interface PsdRaster extends PsdNode {
   kind: "raster";
   left: number;
   top: number;
@@ -168,5 +170,11 @@ export interface LayeredPsd {
   height: number;
   iccProfile?: Uint8Array;
   nodes: (PsdGroup | PsdRaster)[];
+  layers?: import("@riloom/contracts").PsdLayerInfo[];
+  merged?: Uint8Array;
+  bakeReason?: string;
 }
-export type PsdDecoder = (source: Uint8Array) => LayeredPsd;
+export type PsdDecoder = (
+  source: Uint8Array,
+  mode?: "inspect" | "editable" | "bake",
+) => LayeredPsd;

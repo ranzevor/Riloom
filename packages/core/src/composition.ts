@@ -15,6 +15,23 @@ export function orderedDrawItems<
       (a.orderToken < b.orderToken ? -1 : a.orderToken > b.orderToken ? 1 : 0),
   );
 }
+// A clipping stack occupies its base's position among siblings. Draw order
+// on a clipped member only reorders the colors inside that stack.
+export function orderedLayers<T extends Layer>(items: readonly T[]): T[] {
+  const sorted = orderedDrawItems(items);
+  const members = new Map<string, T[]>();
+  for (const item of sorted)
+    if (item.clipBaseId) {
+      const group = members.get(item.clipBaseId) ?? [];
+      group.push(item);
+      members.set(item.clipBaseId, group);
+    }
+  return sorted.flatMap((n) =>
+    n.clipBaseId ? [] : [n, ...(members.get(n.id) ?? [])],
+  );
+}
+
+export type CoverageTarget = string | { clipId: string };
 export type LayerNode = DrawItem | (LayerGroup & { children: LayerNode[] });
 export function layerTree(
   drawings: readonly DrawItem[],
@@ -27,7 +44,7 @@ export function layerTree(
     ]),
   );
   const roots: LayerNode[] = [];
-  for (const node of orderedDrawItems<LayerNode>([
+  for (const node of orderedLayers<LayerNode>([
     ...nodes.values(),
     ...drawings,
   ])) {
@@ -49,7 +66,7 @@ export function enabledInputs(mask?: ObjectMask) {
 // Each value is already isolated from the background. References to another
 // branch read that value, never the accumulated scene or its picking buffer.
 interface Operation {
-  op: "paint" | "over" | "gate" | "mask" | "empty";
+  op: "paint" | "over" | "gate" | "mask" | "empty" | "atop" | "clip";
   node: Layer;
   invert?: boolean;
   union?: boolean;
@@ -149,14 +166,16 @@ export function compositionPlan(
   groups: readonly LayerGroup[] = [],
   // Disabled edges are validated too. Toggling never revives a broken graph.
   validateAll = false,
-  previewTarget?: string,
+  previewTarget?: CoverageTarget,
   only?: ReadonlySet<string>,
 ): CompositePlan | undefined {
   const nodes: Layer[] = [...groups, ...drawings];
   if (
     !only &&
-    !nodes.some((n) =>
-      validateAll ? n.objectMask : enabledInputs(n.objectMask).length,
+    !nodes.some(
+      (n) =>
+        n.clipBaseId ||
+        (validateAll ? n.objectMask : enabledInputs(n.objectMask).length),
     )
   )
     return;
@@ -164,45 +183,79 @@ export function compositionPlan(
   const local = new Map<string, Expression>(),
     gates = new Map<string, Expression>();
   const children = new Map<string | undefined, Layer[]>();
+  const clips = new Map<string, Layer[]>();
   for (const node of orderedDrawItems(nodes)) {
     local.set(node.id, { op: "empty", node });
-    const siblings = children.get(node.parentId) ?? [];
-    siblings.push(node);
-    children.set(node.parentId, siblings);
+    if (node.clipBaseId) {
+      const base = byId.get(node.clipBaseId);
+      if (!base)
+        badLink(node, node.clipBaseId, "缺少剪贴基底，请解除剪贴或重新选择。");
+      if (base.id === node.id || base.clipBaseId)
+        badLink(node, base.id, "的剪贴基底不能是自身或其他被剪贴的对象。");
+      if (base.parentId !== node.parentId)
+        badLink(
+          node,
+          base.id,
+          "与剪贴基底不在同一分组，请一起移动或先解除剪贴。",
+        );
+      const list = clips.get(base.id) ?? [];
+      list.push(node);
+      clips.set(base.id, list);
+    } else {
+      const siblings = children.get(node.parentId) ?? [];
+      siblings.push(node);
+      children.set(node.parentId, siblings);
+    }
     if (
       (validateAll ? node.objectMask?.inputs : enabledInputs(node.objectMask))
         ?.length
     )
       gates.set(node.id, { op: "empty", node });
   }
-  function stack(parent?: string, visibleOnly = false): Expression | undefined {
+  function shown(node: Layer, focused: boolean): Expression | undefined {
+    if (!validateAll && (!node.visible || !node.opacity)) return;
+    if (!focused || !only) return local.get(node.id)!;
+    if ("assetId" in node)
+      return only.has(node.id) ? local.get(node.id) : undefined;
+    const a = stack(node.id, true);
+    if (a) return { op: "gate", node, a, b: gates.get(node.id) };
+  }
+  function stack(parent?: string, focused = false): Expression | undefined {
     let below: Expression | undefined;
     for (const node of children.get(parent) ?? []) {
-      // Prune the display branch, not its children's independent local
-      // expressions. A visible target may still sample a hidden group's child.
       if (!validateAll && (!node.visible || !node.opacity)) continue;
-      let part = local.get(node.id)!;
-      // A focused preview excludes unrelated artwork from the background.
-      // References still sample the complete, unfiltered source.
-      if (visibleOnly && only) {
-        if ("assetId" in node) {
-          if (!only.has(node.id)) continue;
-        } else {
-          const a = stack(node.id, true);
-          if (!a) continue;
-          part = { op: "gate", node, a, b: gates.get(node.id) };
-        }
+      let part = shown(node, focused);
+      let colors: Expression | undefined;
+      for (const member of clips.get(node.id) ?? []) {
+        const top = shown(member, focused);
+        if (top)
+          colors = colors
+            ? { op: "over", node: member, a: top, b: colors }
+            : top;
       }
+      // Accumulate clipped colors on transparency first. Source-atop keeps
+      // the isolated base alpha, including at an antialiased silhouette.
+      // A focused view can omit the base color without losing its coverage.
+      if (colors)
+        part = part
+          ? { op: "atop", node, a: colors, b: part }
+          : { op: "clip", node, a: colors, b: local.get(node.id) };
+      if (!part) continue;
       below = below ? { op: "over", node, a: part, b: below } : part;
     }
     return below;
+  }
+  function clipped(node: Layer, value: Expression): Expression {
+    return node.clipBaseId
+      ? { op: "clip", node, a: value, b: local.get(node.clipBaseId) }
+      : value;
   }
   const global = new Map<string, Expression>();
   function sample(node: Layer, input: MaskInput) {
     const source = byId.get(input.sourceId);
     if (!source)
       badLink(node, input.sourceId, "缺少遮罩源，请移除此引用或重新选择来源。");
-    let value = local.get(source.id)!;
+    let value = clipped(source, local.get(source.id)!);
     if (input.alphaScope !== "global") return value;
     const existing = global.get(source.id);
     if (existing) return existing;
@@ -219,7 +272,12 @@ export function compositionPlan(
         value = { op: "empty", node: source };
         break;
       }
-      value = { op: "gate", node: group, a: value, b: gates.get(parent) };
+      value = clipped(group, {
+        op: "gate",
+        node: group,
+        a: value,
+        b: gates.get(parent),
+      });
       parent = group.parentId;
     }
     global.set(source.id, value);
@@ -254,8 +312,13 @@ export function compositionPlan(
       Object.assign(own, { op: "gate", node, a: content, b: gate });
     else Object.assign(own, content);
   }
-  const root =
-    (previewTarget && gates.get(previewTarget)) || stack(undefined, !!only);
+  let preview: Expression | undefined;
+  if (typeof previewTarget === "object") {
+    const node = byId.get(previewTarget.clipId);
+    if (node?.clipBaseId)
+      preview = { op: "mask", node, a: local.get(node.clipBaseId) };
+  } else if (previewTarget) preview = gates.get(previewTarget);
+  const root = preview ?? stack(undefined, !!only);
   if (!root && !validateAll) return { steps: [], slots: 0 };
   if (!root) throw new RiloomError("INVALID_INPUT", "请检查遮罩与分组的父级");
   return schedule(root);
@@ -318,6 +381,7 @@ export function maskScope(
   }
   for (let i = 0; i < pending.length; i++) {
     const n = nodes.get(pending[i]!)!;
+    if (n?.clipBaseId) include(n.clipBaseId);
     for (const link of enabledInputs(n?.objectMask)) {
       include(link.sourceId);
       if (link.alphaScope === "global") ancestors(link.sourceId, true);

@@ -1,4 +1,5 @@
-import { useRef } from "react";
+import { useRef, type ChangeEvent } from "react";
+import { PsdImportDialog, PsdSource } from "./psd-import.js";
 import { layerTree, type LayerNode } from "@riloom/core";
 import { RiloomError } from "@riloom/contracts";
 import type { Editor, EditorState } from "./editor.js";
@@ -43,7 +44,14 @@ function LayerRows({
   return [...nodes].reverse().map((node) =>
     "children" in node ? (
       <details className="layer-group" key={node.id} open>
-        <summary>{node.name}</summary>
+        <summary>
+          {node.clipBaseId && (
+            <span aria-hidden="true" title="剪贴分组">
+              ↳{" "}
+            </span>
+          )}
+          {node.name}
+        </summary>
         <div className="layer-children">
           {node.mask && (
             <MaskControl
@@ -76,6 +84,11 @@ function LayerRows({
           className={selected === node.id ? "selected" : ""}
           onClick={() => editor.selectDrawing(node.id)}
         >
+          {node.clipBaseId && (
+            <span aria-hidden="true" title="剪贴图层">
+              ↳
+            </span>
+          )}
           {node.name}
         </button>
       </div>
@@ -92,10 +105,47 @@ export function DrawingPanel({
   busy: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
+  const inspect = useRef<HTMLInputElement>(null);
+  function pick(event: ChangeEvent<HTMLInputElement>, review = false) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    if (file.size > 16 * 1024 * 1024) {
+      editor.showError(new Error("图像文件须在 16 MiB 以内"));
+      return;
+    }
+    const psd =
+      /\.psd$/i.test(file.name) || file.type === "image/vnd.adobe.photoshop";
+    if (review && !psd) {
+      editor.showError(new Error("请选择要预检的 PSD 文件"));
+      return;
+    }
+    void editor.importArtwork(
+      file.name.replace(/\.(?:png|psd)$/i, ""),
+      () =>
+        new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = reader.onabort = () =>
+            reject(new RiloomError("INVALID_INPUT", "图像文件读取失败"));
+          reader.onload = () => resolve(String(reader.result).split(",")[1]!);
+          reader.readAsDataURL(file);
+        }),
+      psd ? "psd" : "png",
+      review,
+    );
+  }
+
   return (
     <>
       <div className="panel-heading parameter-heading">
         <h2>图层</h2>
+        <button
+          className="psd-inspect"
+          disabled={!state.project || busy || editor.importPending}
+          onClick={() => inspect.current?.click()}
+        >
+          预检 PSD
+        </button>
         <button
           aria-label="导入 PSD 或 PNG"
           title="导入 PSD 或 PNG"
@@ -111,48 +161,38 @@ export function DrawingPanel({
         accept=".psd,.png,image/png,image/vnd.adobe.photoshop"
         aria-label="PSD 或 PNG 文件"
         className="file-input"
-        onChange={(event) => {
-          const file = event.currentTarget.files?.[0];
-          event.currentTarget.value = "";
-          if (!file) return;
-          if (file.size > 16 * 1024 * 1024) {
-            editor.showError(new Error("图像文件须在 16 MiB 以内"));
-            return;
-          }
-          const psd =
-            /\.psd$/i.test(file.name) ||
-            file.type === "image/vnd.adobe.photoshop";
-          void editor.importArtwork(
-            file.name.replace(/\.(?:png|psd)$/i, ""),
-            () =>
-              new Promise<string>((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onerror = reader.onabort = () =>
-                  reject(new RiloomError("INVALID_INPUT", "图像文件读取失败"));
-                reader.onload = () =>
-                  resolve(String(reader.result).split(",")[1]!);
-                reader.readAsDataURL(file);
-              }),
-            psd ? "psd" : "png",
-          );
-        }}
+        onChange={(event) => pick(event)}
       />
+      <input
+        type="file"
+        className="file-input"
+        ref={inspect}
+        accept=".psd,image/vnd.adobe.photoshop"
+        aria-label="待预检的 PSD 文件"
+        onChange={(event) => pick(event, true)}
+      />
+      {state.psdReview && (
+        <PsdImportDialog editor={editor} review={state.psdReview} />
+      )}
       {state.gamutChoice && (
         <GamutDialog editor={editor} choice={state.gamutChoice} />
       )}
-      {editor.importPending && !state.gamutChoice && !state.loading && (
-        <button
-          disabled={
-            state.loading ||
-            state.applying ||
-            state.rechecking ||
-            state.recovering
-          }
-          onClick={() => void editor.retryImport()}
-        >
-          核对导入结果
-        </button>
-      )}
+      {editor.importPending &&
+        !state.psdReview &&
+        !state.gamutChoice &&
+        !state.loading && (
+          <button
+            disabled={
+              state.loading ||
+              state.applying ||
+              state.rechecking ||
+              state.recovering
+            }
+            onClick={() => void editor.retryImport()}
+          >
+            核对导入结果
+          </button>
+        )}
       <nav aria-label="图层列表">
         <LayerRows
           nodes={layerTree(state.drawItems, state.groups)}
@@ -250,6 +290,24 @@ export function DrawingProperties({
         <p className="hint">
           {source?.width} × {source?.height} · {source?.bitDepth} 位
         </p>
+        {item.clipBaseId && (
+          <p className="hint">
+            剪贴至「
+            {
+              [...state.drawItems, ...state.groups].find(
+                (n) => n.id === item.clipBaseId,
+              )?.name
+            }
+            」，可在“分组与遮罩”调整。
+          </p>
+        )}
+        {source?.psdComposite && state.project && (
+          <PsdSource
+            editor={editor}
+            source={source}
+            projectId={state.project.model.projectId}
+          />
+        )}
         {source?.working && state.project && (
           <ColorProperties
             key={source.id}

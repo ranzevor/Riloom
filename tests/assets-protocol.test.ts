@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { PNG } from "pngjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { clippedPsd } from "./psd-fixtures.js";
 import { paintCommand } from "../apps/cli/dist/paint.js";
 import {
   startService,
@@ -12,6 +13,8 @@ import {
 } from "../apps/service/dist/index.js";
 import {
   artworkImportRequest,
+  psdInspectRequest,
+  type PsdInspection,
   candidateCompareRequest,
   candidateReprepareRequest,
   recipeSaveRequest,
@@ -521,7 +524,9 @@ it("shares large PNG imports across real MCP, HTTP, CLI and SDK entry points", a
     expect(
       catalog.tools.find((tool) => tool.name === name)?.inputSchema.properties,
     ).toMatchObject({
-      commandVersion: { default: "1.1.0" },
+      commandVersion: {
+        default: name === "riloom.asset.importPsd" ? "1.2.0" : "1.1.0",
+      },
       arguments: {
         properties: { gamutPolicy: { enum: ["reject", "clip-srgb"] } },
       },
@@ -616,6 +621,88 @@ it("reads layered PSD and mask channels through MCP, CLI and SDK", async () => {
   expect(Buffer.from(readReceipt.result.data as string, "base64")).toEqual(
     Buffer.from([128, 128, 255, 255]),
   );
+}, 60000);
+
+it("hands PSD preflight from MCP to CLI, samples the shared editable draft, then bakes the same source through HTTP", async () => {
+  const { projectId, directory, client, mcp, state } = await setup();
+  const cli = cliEntry(directory, projectId);
+  const source = clippedPsd(),
+    file = path.join(directory, "glaze.psd");
+  writeFileSync(file, source);
+  const input = {
+    name: "glaze",
+    source,
+    projectId,
+    expectedStorageGeneration: state.storageGeneration,
+  };
+  const check = psdInspectRequest({ ...input, requestId: randomUUID() });
+  const { command, ...body } = check;
+  const inspected = await mcp.callTool({ name: command, arguments: body });
+  const inspection = success(inspected.structuredContent as unknown as Receipt)
+    .result.inspection as PsdInspection;
+  expect(inspection.layers[2]).toMatchObject({ clipped: true, clipBase: 1 });
+  expect(
+    success(await cli(["asset", "inspect", "--source", file])).result
+      .inspection,
+  ).toEqual(inspection);
+  const id = randomUUID();
+  const receipt = success(
+    await cli([
+      "asset",
+      "import",
+      "--source",
+      file,
+      "--psd-mode",
+      "editable",
+      "--source-hash",
+      inspection.sourceHash.digest,
+      "--request-id",
+      id,
+    ]),
+  );
+  expect(
+    await client.execute(
+      artworkImportRequest({
+        ...input,
+        requestId: id,
+        expectedDraftVersion: 0,
+        format: "psd",
+        psdMode: "editable",
+        expectedSourceHash: inspection.sourceHash,
+      }),
+    ),
+  ).toEqual(receipt);
+  const draft = receipt.result.draft as Draft;
+  const [base, clip] = receipt.result.drawings as DrawItem[];
+  const sample = layersSampleRequest({
+    projectId,
+    requestId: randomUUID(),
+    targetId: clip!.id,
+    x: 8.5,
+    y: 12.5,
+    draftId: draft.draftId,
+    draftVersion: draft.draftVersion,
+  });
+  expect(success(await client.execute(sample)).result).toMatchObject({
+    clipBaseId: base!.id,
+    clipCoverage: expect.closeTo(128 / 255, 6),
+    drawingId: clip!.id,
+  });
+  const http = await browserCommands(client);
+  const bake = artworkImportRequest({
+    ...input,
+    requestId: randomUUID(),
+    expectedDraftVersion: 0,
+    format: "psd",
+    psdMode: "bake",
+    expectedSourceHash: inspection.sourceHash,
+  });
+  const baked = success((await (await http(bake)).json()) as Receipt);
+  expect(baked.result).toMatchObject({
+    psdMode: "bake",
+    assets: [{ psdComposite: { method: "psd-merged-v1" } }],
+  });
+  expect(await client.execute(bake)).toEqual(baked);
 }, 60000);
 
 it("shares ICC diagnostics, clipping and draft verification across clients", async () => {

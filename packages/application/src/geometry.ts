@@ -161,10 +161,31 @@ export function queryLayers(tx: ProjectTransaction, request: CommandRequest) {
       sources.set(asset.id, { asset, data: read(workingPixels(asset)) });
     }
   }
+  const clipBaseId =
+    targetId &&
+    (
+      scene.items.find((n) => n.id === targetId) ??
+      groups.find((n) => n.id === targetId)
+    )?.clipBaseId;
   return {
     ...source,
     x,
     y,
+    ...(clipBaseId && targetId
+      ? {
+          clipBaseId,
+          clipCoverage: sampleObjectMask(
+            scene,
+            groups,
+            sources,
+            planes,
+            x,
+            y,
+            targetId,
+            "clip",
+          ),
+        }
+      : {}),
     pose: scene.pose,
     rgba: sampleComposite(
       scene.items,

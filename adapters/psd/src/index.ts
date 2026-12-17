@@ -2,6 +2,7 @@ import { inflateSync } from "node:zlib";
 import { readPsd, type Layer, type LayerRawDataChannel } from "ag-psd";
 import {
   RiloomError,
+  type PsdLayerInfo,
   drawItemSchema,
   maxGroupDepth,
   maxImagePixels,
@@ -30,6 +31,7 @@ function checkLayerChannels(info: Buffer) {
     if (pos + 2 > info.length) invalid("PSD 图层记录不完整");
     tables.push(pos);
     pos += 2 + 6 * info.readUInt16BE(pos) + 12; // channel table and blending fields
+    if (pos <= info.length && info[pos - 3]! > 1) invalid("PSD 剪贴标记无效");
     if (pos + 4 > info.length) invalid("PSD 图层记录不完整");
     pos += 4 + info.readUInt32BE(pos);
     if (pos > info.length) invalid("PSD 图层附加数据不完整");
@@ -61,7 +63,7 @@ function checkLayerSection(section: Buffer) {
   if (size + 4 > section.length) invalid("PSD 图层数据段不完整");
   if (size) {
     checkLayerChannels(section.subarray(4, 4 + size));
-    if (section.readInt16BE(4) !== 0) return;
+    if (section.readInt16BE(4) !== 0) return section.readInt16BE(4) < 0;
   }
   // The layer table can instead be stored in a global tagged block.
   let pos = 4 + size + (size % 2);
@@ -78,13 +80,42 @@ function checkLayerSection(section: Buffer) {
     if (key === "Layr" || key === "Lr16" || key === "Lr32") {
       if (pos + bytes > section.length) invalid("PSD 图层数据段不完整");
       checkLayerChannels(section.subarray(pos, pos + bytes));
-      return;
+      return section.readInt16BE(pos) < 0;
     }
     pos += bytes;
   }
 }
 
-// Check the outer sections before the parser skips the unused merged preview.
+// ag-psd coerces every nonzero Version Info flag to true. A flattened
+// import needs one unambiguous declaration in the image resource table.
+// Both the Pascal name and the resource payload are padded to even sizes.
+function declaresComposite(resources: Buffer) {
+  let declared = false;
+  for (let pos = 0; pos < resources.length;) {
+    if (pos + 12 > resources.length) return false;
+    const id = resources.readUInt16BE(pos + 4);
+    const nameBytes = 1 + resources[pos + 6]!;
+    const lengthAt = pos + 6 + nameBytes + (nameBytes % 2);
+    if (lengthAt + 4 > resources.length) return false;
+    const size = resources.readUInt32BE(lengthAt);
+    const start = lengthAt + 4;
+    if (start + size > resources.length) return false;
+    if (id === 1057) {
+      if (
+        declared ||
+        resources.toString("latin1", pos, pos + 4) !== "8BIM" ||
+        size < 5 ||
+        resources[start + 4] !== 1
+      )
+        return false;
+      declared = true;
+    }
+    pos = start + size + (size % 2);
+  }
+  return declared;
+}
+
+// Validate outer sections, including the optional merged image.
 function checkEnvelope(file: Buffer) {
   if (
     file.length < 40 ||
@@ -102,18 +133,30 @@ function checkEnvelope(file: Buffer) {
     height = file.readUInt32BE(14),
     width = file.readUInt32BE(18);
   if (channels !== 3 && channels !== 4) unsupported("PSD 含额外颜色通道");
-  if (!width || !height || width * height > maxImagePixels)
-    invalid("PSD 画框须在 800 万像素以内");
+  if (
+    !width ||
+    !height ||
+    width > 32768 ||
+    height > 32768 ||
+    width * height > maxImagePixels
+  )
+    invalid("PSD 画框每边不得超过 32768 像素，总计须在 800 万像素以内");
   let pos = 26;
+  let globalAlpha: boolean | undefined;
+  let declared = false;
   for (let section = 0; section < 3; section++) {
     if (pos + 4 > file.length) invalid("PSD 数据段不完整");
     const end = pos + 4 + file.readUInt32BE(pos);
     if (end > file.length) invalid("PSD 数据段不完整");
-    if (section === 2) checkLayerSection(file.subarray(pos + 4, end));
+    if (section === 1)
+      declared = declaresComposite(file.subarray(pos + 4, end));
+    if (section === 2)
+      globalAlpha = checkLayerSection(file.subarray(pos + 4, end));
     pos = end;
   }
   // Photoshop can omit the merged image when Maximize Compatibility is off.
-  if (pos === file.length) return;
+  if (pos === file.length) return { offset: pos, globalAlpha, declared };
+  const mergedOffset = pos;
   if (pos + 2 > file.length) invalid("PSD 合成预览不完整");
   const compression = file.readUInt16BE(pos);
   pos += 2;
@@ -137,6 +180,7 @@ function checkEnvelope(file: Buffer) {
     }
     if (remaining || pos !== file.length) invalid("PSD 合成预览数据不完整");
   } else if (compression !== 0) invalid("PSD 合成预览压缩方式无效");
+  return { offset: mergedOffset, globalAlpha, declared };
 }
 
 function inflatePart(bytes: Uint8Array, maximum: number) {
@@ -243,7 +287,7 @@ function rgba(
   try {
     for (const channel of layer.rawData?.channels ?? []) {
       const id = channel.id;
-      if (id === -2) continue;
+      if (id === -2 || id === -3) continue;
       if (id < -1 || id > 2) unsupported("PSD 图层“" + name + "”含额外通道");
       if (seen.has(id)) invalid("重复的像素通道");
       seen.add(id);
@@ -264,9 +308,11 @@ function readPixelMask(
   layer: Layer,
   name: string,
   countPixels: (width: number, height: number, name: string) => void,
+  real = false,
 ): PsdPixelMask | undefined {
-  const metadata = layer.mask;
-  const channels = layer.rawData?.channels.filter((c) => c.id === -2) ?? [];
+  const metadata = real ? layer.realMask : layer.mask;
+  const channels =
+    layer.rawData?.channels.filter((c) => c.id === (real ? -3 : -2)) ?? [];
   if (!metadata && !channels.length) return undefined;
   const damaged = () => invalid("PSD 图层“" + name + "”的像素遮罩数据损坏");
   if (!metadata || channels.length > 1) return damaged();
@@ -307,9 +353,65 @@ function readPixelMask(
   };
 }
 
-export function decodePsd(input: Uint8Array): LayeredPsd {
+// A merged preview is optional. Only an explicitly saved compatibility
+// composite is an alternative to editable layers, never a thumbnail or
+// the all-zero placeholder used by some writers. Row and inflation limits
+// were checked in checkEnvelope, before allocating the interleaved surface.
+function mergedRgba(
+  bytes: Buffer,
+  width: number,
+  height: number,
+  channels: number,
+) {
+  const compression = bytes.readUInt16BE(0);
+  const size = width * height;
+  const packed = bytes.subarray(2);
+  let planes: Uint8Array;
+  if (compression === 0) planes = packed;
+  else {
+    planes = new Uint8Array(size * channels);
+    if (compression === 1) scanRows(packed, width, height * channels, planes);
+    else {
+      let pos = 0,
+        dst = 0;
+      while (dst < planes.length) {
+        const { data, consumed } = inflatePart(
+          packed.subarray(pos),
+          planes.length - dst,
+        );
+        if (!data.length) invalid("PSD 合成预览通道为空");
+        planes.set(data, dst);
+        dst += data.length;
+        pos += consumed;
+      }
+      if (compression === 3)
+        for (let start = 0; start < planes.length; start += width)
+          for (let i = start + 1; i < start + width; i++)
+            planes[i] = (planes[i]! + planes[i - 1]!) & 255;
+    }
+  }
+  const rgba = new Uint8ClampedArray(size * 4);
+  for (let pixel = 0; pixel < size; pixel++) {
+    const alpha = channels === 4 ? planes[3 * size + pixel]! : 255;
+    rgba[4 * pixel + 3] = alpha;
+    for (let c = 0; c < 3; c++) {
+      const encoded = planes[size * c + pixel]!;
+      // Global PSD transparency stores partially covered RGB on white.
+      rgba[4 * pixel + c] =
+        alpha && alpha !== 255
+          ? Math.round(255 + ((encoded - 255) * 255) / alpha)
+          : encoded;
+    }
+  }
+  return new Uint8Array(rgba.buffer);
+}
+
+export function decodePsd(
+  input: Uint8Array,
+  mode: "editable" | "inspect" | "bake" = "editable",
+): LayeredPsd {
   const file = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-  checkEnvelope(file);
+  const { offset, globalAlpha, declared } = checkEnvelope(file);
   let psd: ReturnType<typeof readPsd>;
   try {
     psd = readPsd(file, {
@@ -319,6 +421,7 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
       skipLinkedFilesData: true,
       imageResourcesWhitelist: [
         "iccProfile",
+        "versionInfo",
         "pixelAspectRatio",
         "alphaChannelDisplayInfo",
       ],
@@ -342,6 +445,7 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
     unsupported("此 PSD 包含尚未支持的专色通道");
   if (!psd.children?.length) unsupported("此 PSD 没有可导入的分层记录");
   const nodes: LayeredPsd["nodes"] = [];
+  const layersInfo: PsdLayerInfo[] = [];
   let totalPixels = 0;
   function countPixels(width: number, height: number, name: string) {
     totalPixels += width * height;
@@ -349,6 +453,7 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
       invalid("PSD 图层“" + name + "”超过累计 800 万像素上限");
   }
   function visit(layers: Layer[], parent: number | null, parentDepth: number) {
+    let base: number | undefined;
     for (const [order, layer] of layers.entries()) {
       const name =
         layer.name ||
@@ -360,19 +465,22 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
       )
         invalid(`PSD 图层名称为空或超过 ${maxLayerNameLength} 个字符`);
       if (nodes.length >= 255) invalid("PSD 图层与分组数量超过工程草稿上限");
+      const issues: string[] = [];
+      const reject = (feature: string) => {
+        if (!issues.includes(feature)) issues.push(feature);
+      };
+      const index = nodes.length;
+      if (!layer.clipping) base = index;
+      else if (base === undefined) reject("剪贴图层下方没有同组基底");
+      else if (layersInfo[base]!.blendClipped === false)
+        reject("基底关闭了剪贴图层成组混合");
       const props = {
+        ...(layer.clipping && base !== undefined ? { clipBase: base } : {}),
         name,
         parent,
         order,
         visible: !layer.hidden,
         opacity: layer.opacity ?? 1,
-      };
-      const reject = (feature: string): never => {
-        throw new RiloomError(
-          "UNSUPPORTED_FEATURE",
-          "PSD 图层“" + name + "”" + feature,
-          { layer: name, psdLayer: nodes.length },
-        );
       };
       const blend = layer.blendMode ?? "normal";
       if (
@@ -390,10 +498,9 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
         layer.realMask ||
         layer.rawData?.channels.some((c) => c.id === -3) ||
         layer.vectorMask ||
-        layer.filterMask ||
-        layer.clipping
+        layer.filterMask
       )
-        reject("使用尚未支持的矢量、复合遮罩或剪贴");
+        reject("使用矢量或复合遮罩");
       if (
         (layer.mask?.userMaskFeather ?? 0) !== 0 ||
         (layer.mask?.vectorMaskFeather ?? 0) !== 0 ||
@@ -403,9 +510,6 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
         reject("使用尚未支持的遮罩羽化或矢量参数");
       if (
         layer.effects ||
-        layer.text ||
-        layer.adjustment ||
-        layer.placedLayer ||
         layer.vectorFill ||
         layer.vectorStroke ||
         layer.artboard ||
@@ -414,10 +518,14 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
         layer.transparencyShapesLayer === false ||
         layer.knockout ||
         layer.filterEffectsMasks?.length ||
-        layer.channelBlendingRestrictions?.length ||
-        (layer.fillOpacity !== undefined && layer.fillOpacity !== 1)
+        layer.channelBlendingRestrictions?.length
       )
         reject("含尚未支持的图层效果");
+      if (layer.text) reject("包含可编辑文本");
+      if (layer.placedLayer) reject("包含智能对象");
+      if (layer.adjustment) reject("包含调整图层");
+      if (layer.fillOpacity !== undefined && layer.fillOpacity !== 1)
+        reject("使用独立填充不透明度");
       const ranges = layer.blendingRanges;
       if (
         ranges &&
@@ -429,39 +537,107 @@ export function decodePsd(input: Uint8Array): LayeredPsd {
       )
         reject("使用自定义混合范围");
       const mask = readPixelMask(layer, name, countPixels);
+      const realMask = readPixelMask(layer, name, countPixels, true);
+      const left = layer.left ?? 0,
+        top = layer.top ?? 0;
+      const width = (layer.right ?? 0) - left,
+        height = (layer.bottom ?? 0) - top;
+      layersInfo.push({
+        ...props,
+        psdLayer: index,
+        kind: layer.children ? "group" : "raster",
+        left,
+        top,
+        width,
+        height,
+        blend,
+        mask: !!mask || !!realMask,
+        clipped: !!layer.clipping,
+        issues,
+        ...(layer.blendClippendElements !== undefined
+          ? { blendClipped: layer.blendClippendElements }
+          : {}),
+      });
       if (layer.children) {
         if (parentDepth >= maxGroupDepth) invalid("PSD 分组嵌套超过工程上限");
-        const index = nodes.length;
         nodes.push({
           ...props,
           ...(mask ? { mask } : {}),
+          ...(realMask ? { realMask } : {}),
           kind: "group",
           compositeMode: blend === "pass through" ? "pass-through" : "isolated",
         });
         visit(layer.children, index, parentDepth + 1);
       } else {
-        const left = layer.left ?? 0,
-          top = layer.top ?? 0;
-        const width = (layer.right ?? 0) - left,
-          height = (layer.bottom ?? 0) - top;
-        if (width <= 0 || height <= 0) reject("没有可编辑的像素画框");
+        if (width < 0 || height < 0) invalid("PSD 图层画框无效");
+        if (!width || !height) reject("没有可编辑的像素画框");
         countPixels(width, height, name);
         nodes.push({
           ...props,
           ...(mask ? { mask } : {}),
+          ...(realMask ? { realMask } : {}),
           kind: "raster",
           left,
           top,
           width,
           height,
-          pixels: rgba(layer, width, height, name),
+          pixels:
+            width && height
+              ? rgba(layer, width, height, name)
+              : new Uint8Array(0),
         });
       }
     }
   }
   visit(psd.children, null, 1);
+  const channels = file.readUInt16BE(12);
+  const bakeReason =
+    offset === file.length
+      ? "文件没有保存合成图"
+      : !declared || !psd.imageResources?.versionInfo?.hasRealMergedData
+        ? "文件未确认含有真实合成图，请在源软件中开启兼容性保存"
+        : globalAlpha === undefined || (channels === 4) !== globalAlpha
+          ? "合成图的透明度通道不明确"
+          : "";
+  const unsupportedLayers = layersInfo.filter((n) => n.issues.length);
+  const first = unsupportedLayers[0];
+  if (mode === "editable" && first)
+    throw new RiloomError(
+      "UNSUPPORTED_FEATURE",
+      "PSD 图层“" + first.name + "”" + first.issues.join("、"),
+      {
+        layer: first.name,
+        psdLayer: first.psdLayer,
+        inspect: "riloom.asset.inspectPsd",
+        bake: { available: !bakeReason, reason: bakeReason },
+        issues: unsupportedLayers.map((n) => ({
+          layer: n.name,
+          psdLayer: n.psdLayer,
+          parent: n.parent,
+          reasons: n.issues,
+        })),
+        changes: [],
+      },
+    );
+  if (mode === "bake" && bakeReason)
+    throw new RiloomError("UNSUPPORTED_FEATURE", bakeReason, {
+      feature: "psd-composite",
+      changes: [],
+    });
   const iccProfile = psd.imageResources?.iccProfile;
   return {
+    layers: layersInfo,
+    ...(mode !== "editable" && !bakeReason
+      ? {
+          merged: mergedRgba(
+            file.subarray(offset),
+            psd.width,
+            psd.height,
+            channels,
+          ),
+        }
+      : {}),
+    ...(bakeReason ? { bakeReason } : {}),
     width: psd.width,
     height: psd.height,
     nodes,

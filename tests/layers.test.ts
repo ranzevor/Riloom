@@ -466,3 +466,121 @@ it("keeps a wide scene bounded and permits complete acyclic source chains", () =
   expect(graph.slots).toBeLessThan(10);
   expect(hitTest(items, sources, 0.5, 0.5)).toBe("p499");
 });
+
+it("keeps clipped groups anchored through animated order, picking, source sampling and hierarchy edits", () => {
+  const { model, sources } = fixture();
+  const clip = (id: string, baseId: string | null): LayerEdit => ({
+    op: "setClipping",
+    id,
+    baseId,
+  });
+  const setup = prepareLayers(model, [
+    group,
+    clip("pair", "T"),
+    { op: "setLayer", id: "T", opacity: 0.5 },
+    { op: "setLayer", id: "pair", opacity: 0.5 },
+    { op: "setLayer", id: "back", visible: false },
+  ]);
+  const linked = setup.model;
+  expect(linked.formatVersion).toBe("1.9.0");
+  const scene = evaluateScene(linked);
+  const pick = (x: number) =>
+    hitTest(scene.items, sources, x, 0.5, linked.groups);
+  expect(pick(0.5)).toBe("P");
+  expect(pick(1.5)).toBe("S");
+  expect(
+    sampleComposite(scene.items, sources, 0.5, 0.5, linked.groups)[3],
+  ).toBe(0.5);
+  const moved = scene.items.map((n) =>
+    n.id === "T" ? { ...n, x: 1, drawOrder: 99, opacity: 0.3 } : n,
+  );
+  expect(hitTest(moved, sources, 0.5, 0.5, linked.groups)).toBeNull();
+  expect(hitTest(moved, sources, 1.5, 0.5, linked.groups)).toBe("S");
+  expect(
+    sampleObjectMask(
+      { ...scene, items: moved },
+      linked.groups!,
+      sources,
+      new Map(),
+      1.5,
+      0.5,
+      "pair",
+      "clip",
+    ),
+  ).toBe(0.3);
+  const sampled = edit(linked, link("back", "pair"));
+  expect(
+    sampleObjectMask(
+      evaluateScene(sampled),
+      sampled.groups!,
+      sources,
+      new Map(),
+      0.5,
+      0.5,
+      "back",
+    ),
+  ).toBe(0.25);
+  expect(() => edit(linked, link("T", "pair"))).toThrow(/循环/);
+  expect(() => edit(linked, clip("back", "pair"))).toThrow(/剪贴基底/);
+  expect(() => edit(linked, clip("T", "T"))).toThrow(/自身/);
+  expect(() => edit(linked, clip("P", "T"))).toThrow(/同一分组/);
+  expect(() => edit(linked, clip("T", "missing"))).toThrow(/缺少剪贴基底/);
+  const grouped = edit(linked, {
+    op: "createGroup",
+    id: "frame",
+    name: "画框",
+    members: ["T", "pair"],
+  });
+  expect(grouped.groups!.find((n) => n.id === "pair")).toMatchObject({
+    clipBaseId: "T",
+    parentId: "frame",
+  });
+  const detached = edit(grouped, clip("pair", null), {
+    op: "move",
+    ids: ["pair"],
+    parentId: null,
+  });
+  expect(
+    detached.groups!.find((n) => n.id === "pair")!.clipBaseId,
+  ).toBeUndefined();
+  const inverse = applyChanges(model, setup.changes).inverse;
+  expect(applyChanges(linked, inverse).model).toEqual(model);
+});
+
+it("S2 keeps manual transforms and requires an explicit choice on competing clipping assignments", () => {
+  const { model } = fixture();
+  const clip = (baseId: string | null): LayerEdit => ({
+    op: "setClipping",
+    id: "P",
+    baseId,
+  });
+  const base = edit(model, clip("S"));
+  const candidate = prepareLayers(base, [clip("T")]);
+  const manual = edit(base, { op: "setLayer", id: "P", x: 1.25 });
+  const combined = compareChanges(base, manual, candidate.changes).resolve()
+    .model;
+  expect(combined.drawItems!.find((d) => d.id === "P")).toMatchObject({
+    x: 1.25,
+    clipBaseId: "T",
+  });
+  const conflict = compareChanges(
+    base,
+    edit(base, clip("back")),
+    candidate.changes,
+  );
+  expect(() => conflict.resolve()).toThrow(/选择/);
+  expect(
+    paintSourceChanges(
+      base,
+      edit(base, { op: "setLayer", id: "S", opacity: 0.4 }),
+      "P",
+    ),
+  ).toContain("对象遮罩和来源");
+  expect(
+    paintSourceChanges(
+      base,
+      edit(base, { op: "setLayer", id: "back", x: 2 }),
+      "P",
+    ),
+  ).toEqual([]);
+});

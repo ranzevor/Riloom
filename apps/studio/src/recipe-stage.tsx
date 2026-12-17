@@ -30,7 +30,12 @@ function SharedControls({
     <div className="recipe-sharing">
       {plan.maskTargets?.map(({ targetId, sourceIds }) => (
         <div key={"mask/" + targetId}>
-          <strong>对象遮罩 · {label(targetId)}</strong>
+          <strong>
+            {nodes.find((n) => n.id === targetId)?.clipBaseId
+              ? "剪贴与遮罩"
+              : "对象遮罩"}{" "}
+            · {label(targetId)}
+          </strong>
           <span>
             请检查 {sourceIds.map(label).join("、")} 变化后的可见范围。
           </span>
@@ -135,6 +140,7 @@ export function EditStage({
     const item = { ...drawing, x: 0, y: 0, visible: true, opacity: 1 };
     delete item.mask;
     delete item.objectMask;
+    delete item.clipBaseId;
     delete item.parentId;
     return {
       ...model,

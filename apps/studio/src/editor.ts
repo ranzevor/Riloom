@@ -7,7 +7,10 @@ import {
 import {
   RiloomError,
   assetImportVersion,
+  psdImportVersion,
   type GamutRange,
+  type PsdMode,
+  type PsdInspection,
   type Mesh,
   type Controller,
   type GeometryEdit,
@@ -41,6 +44,7 @@ import {
   prepareGeometry,
   prepareLayers,
   maskUsers,
+  clippingMembers,
   attachmentChanges,
   drawingFormat,
   isGeometry,
@@ -52,6 +56,7 @@ import { PaintSession } from "./paint-session.js";
 import { OpeningSession } from "./opening-session.js";
 
 export interface EditorState {
+  psdReview: PsdInspection | null;
   gamutChoice: {
     name: string;
     ranges: (GamutRange & { layer: string; psdLayer?: number })[];
@@ -87,6 +92,7 @@ export type Execute = (request: CommandRequest) => Promise<Receipt>;
 type LayerState = Pick<EditorState, "groups" | "drawItems" | "formatVersion">;
 export class Editor {
   private state: EditorState = {
+    psdReview: null,
     gamutChoice: null,
     projects: [],
     backups: [],
@@ -700,6 +706,18 @@ export class Editor {
       );
   }
   removeDrawing(id: string) {
+    const clipped = clippingMembers(this.state, id);
+    if (clipped.length) {
+      this.showError(
+        new RiloomError(
+          "INVALID_INPUT",
+          "请先在“分组与遮罩”中解除或改绑 " +
+            clipped.map((n) => n.name).join("、") +
+            " 的剪贴基底。",
+        ),
+      );
+      return;
+    }
     const users = maskUsers(this.state, id);
     if (users.length) {
       this.showError(
@@ -733,7 +751,9 @@ export class Editor {
     if (!selected) return;
     const siblings = orderedDrawItems<DrawItem | LayerGroup>(
       [...this.state.drawItems, ...this.state.groups].filter(
-        (node) => node.parentId === selected.parentId,
+        (node) =>
+          node.parentId === selected.parentId &&
+          node.clipBaseId === selected.clipBaseId,
       ),
     );
     const index = siblings.findIndex((node) => node.id === id),
@@ -766,6 +786,7 @@ export class Editor {
     name: string,
     source: string | (() => Promise<string>),
     format: "psd" | "png",
+    review = false,
   ): Promise<void> {
     if (
       !this.state.project ||
@@ -784,23 +805,44 @@ export class Editor {
       await this.save();
       if (this.state.generation !== this.state.savedGeneration) return;
       const encoded = typeof source === "string" ? source : await source();
-      this.pendingImport ??= {
+      const inspection =
+        format === "psd"
+          ? ((
+              await this.call(
+                "riloom.asset.inspectPsd",
+                { name, psdBase64: encoded },
+                this.state.project.model.projectId,
+              )
+            ).result.inspection as PsdInspection)
+          : undefined;
+      this.pendingImport = {
         requestId: crypto.randomUUID(),
         command:
           format === "psd" ? "riloom.asset.importPsd" : "riloom.asset.import",
-        commandVersion: assetImportVersion,
+        commandVersion:
+          format === "psd" ? psdImportVersion : assetImportVersion,
         projectId: this.state.project.model.projectId,
         expectedDraftVersion: this.draftVersion,
         expectedStorageGeneration: this.state.project.storageGeneration,
         arguments: {
           name,
           [format === "psd" ? "psdBase64" : "pngBase64"]: encoded,
+          ...(inspection ? { expectedSourceHash: inspection.sourceHash } : {}),
           draftId: this.draftId,
           editorId: this.draftEditorId,
           baseRevision: this.baseRevision,
           baseStateHash: this.baseHash,
         },
       };
+      if (
+        inspection &&
+        (review ||
+          !inspection.editable ||
+          inspection.layers.some((l) => l.clipped))
+      ) {
+        this.publish({ psdReview: inspection });
+        return;
+      }
       await this.retryImport();
     } catch (error) {
       this.showError(error);
@@ -808,6 +850,24 @@ export class Editor {
       this.importing = false;
       this.publish({ loading: false });
     }
+  }
+  async resolvePsd(choice: PsdMode | "cancel") {
+    const review = this.state.psdReview;
+    if (!review || !this.pendingImport || this.state.loading) return;
+    if (choice === "cancel") {
+      this.pendingImport = null;
+      this.publish({ psdReview: null });
+      await this.refreshCurrent();
+      return;
+    }
+    if (choice === "editable" ? !review.editable : !review.bake.available)
+      return;
+    this.pendingImport = {
+      ...this.pendingImport,
+      arguments: { ...this.pendingImport.arguments, psdMode: choice },
+    };
+    this.publish({ psdReview: null });
+    await this.retryImport();
   }
   async resolveGamut(choice: "clip-srgb" | "cancel"): Promise<void> {
     if (!this.pendingImport || !this.state.gamutChoice || this.state.loading)
@@ -827,7 +887,13 @@ export class Editor {
     await this.retryImport();
   }
   async retryImport(): Promise<void> {
-    if (!this.pendingImport || !this.base || this.state.gamutChoice) return;
+    if (
+      !this.pendingImport ||
+      !this.base ||
+      this.state.gamutChoice ||
+      this.state.psdReview
+    )
+      return;
     this.publish({ loading: true, error: null });
     try {
       const result = await this.execute(this.pendingImport);

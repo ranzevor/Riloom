@@ -4,6 +4,7 @@ import {
   geometryFormat,
   openingFormat,
   objectMaskFormat,
+  clippingFormat,
 } from "@riloom/contracts";
 import { replaceGeometry, validateGeometry } from "./geometry.js";
 export * from "./geometry.js";
@@ -138,6 +139,14 @@ function validateColor(asset: Asset, model: ProjectModel) {
       "工作像素、转换配置或超色域范围不符",
     );
 }
+function hasClipping(model: ProjectModel) {
+  return (
+    model.drawItems?.some((n) => n.clipBaseId) ||
+    model.groups?.some((n) => n.clipBaseId) ||
+    model.assets?.some((a) => a.psdComposite)
+  );
+}
+
 export function validateModel(model: ProjectModel): void {
   if (!projectFormats.includes(model.formatVersion))
     throw new RiloomError("UNSUPPORTED_VERSION", "工程格式版本不受支持");
@@ -191,6 +200,42 @@ export function validateModel(model: ProjectModel): void {
       throw new RiloomError("INVALID_INPUT", "衣口来源、画框或工作格式无效", {
         assetId: asset.id,
       });
+    if (asset.psdComposite) {
+      if (
+        asset.psdLayer !== undefined ||
+        asset.paint ||
+        asset.opening ||
+        asset.bitDepth !== 8 ||
+        !["icc", "assumed-srgb"].includes(asset.colorSource)
+      )
+        throw new RiloomError("INVALID_INPUT", "PSD 烘焙素材与来源不符");
+      let area = 0;
+      const parts = asset.psdComposite.originals;
+      for (const [index, entry] of parts.entries()) {
+        if (
+          (entry.parent !== null &&
+            (entry.parent >= index || parts[entry.parent]?.kind !== "group")) ||
+          (entry.kind === "group" && entry.pixels)
+        )
+          throw new RiloomError("INVALID_INPUT", "烘焙前的图层关系无效");
+        for (const [plane, channels] of [
+          [entry.pixels, 4],
+          [entry.mask, 1],
+          [entry.realMask, 1],
+        ] as const)
+          if (plane) {
+            area += plane.width * plane.height;
+            if (
+              area > maxImagePixels ||
+              plane.data.bytes !== plane.width * plane.height * channels
+            )
+              throw new RiloomError(
+                "INVALID_INPUT",
+                "烘焙来源通道与原画框不符",
+              );
+          }
+      }
+    }
     if (asset.paint) {
       const {
         frame,
@@ -341,6 +386,8 @@ export function validateModel(model: ProjectModel): void {
       model.drawItems?.some((d) => d.objectMask))
   )
     throw new RiloomError("INVALID_INPUT", "对象遮罩需要更新工程格式");
+  if (model.formatVersion < clippingFormat && hasClipping(model))
+    throw new RiloomError("INVALID_INPUT", "剪贴与 PSD 烘焙需要工程 1.9.0");
   compositionPlan(model.drawItems ?? [], model.groups, true);
   validateGeometry(model);
 }
@@ -352,17 +399,20 @@ export function requiredFormat(change: Change): ProjectModel["formatVersion"] {
     case "replaceController":
       return geometryFormat;
     case "addAsset":
+      if (change.after.psdComposite) return clippingFormat;
       if (change.after.opening) return openingFormat;
       if (change.after.paint) return "1.5.0";
       if (change.after.working) return "1.4.0";
       return change.after.psdLayer === undefined ? "1.1.0" : "1.2.0";
     case "addGroup":
     case "updateGroup":
+      if (change.after.clipBaseId) return clippingFormat;
       if (change.after.objectMask) return objectMaskFormat;
       if (change.after.document?.profile) return "1.4.0";
       return change.after.mask ? "1.3.0" : "1.2.0";
     case "addDrawItem":
     case "updateDrawItem":
+      if (change.after.clipBaseId) return clippingFormat;
       if (change.after.objectMask) return objectMaskFormat;
       if (change.after.mask) return "1.3.0";
       return change.after.parentId === undefined ? "1.1.0" : "1.2.0";
@@ -398,6 +448,8 @@ export function replayChanges(
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");
+      if (change.after < clippingFormat && hasClipping(model))
+        throw new RiloomError("INVALID_INPUT", "工程仍包含剪贴或 PSD 烘焙素材");
       if (
         change.after < objectMaskFormat &&
         (model.groups?.some((g) => g.objectMask) ||
@@ -581,6 +633,9 @@ function assetBlobs(asset: Asset): BlobRef[] {
   return [
     asset.source,
     asset.pixels,
+    ...(asset.psdComposite?.originals.flatMap((n) =>
+      [n.pixels, n.mask, n.realMask].flatMap((p) => (p ? [p.data] : [])),
+    ) ?? []),
     ...(asset.working ? [asset.working.profile, asset.working.pixels] : []),
     ...(asset.opening
       ? [asset.opening.sourceFile, asset.opening.sourcePixels]

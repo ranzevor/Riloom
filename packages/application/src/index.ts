@@ -39,6 +39,7 @@ import {
   type BlobRef,
   type StationRecipe,
 } from "@riloom/contracts";
+import { blobFor } from "./artwork-planes.js";
 import { applyChanges, asJson, validateModel } from "@riloom/core";
 import type {
   ProjectTransaction,
@@ -303,7 +304,8 @@ export class Application {
     const request =
       input.command === "riloom.project.saveDraft" ||
       input.command.startsWith("riloom.authoring.") ||
-      input.command.startsWith("riloom.asset.import")
+      input.command.startsWith("riloom.asset.import") ||
+      input.command === "riloom.asset.inspectPsd"
         ? structuredClone(input)
         : input;
     const spec = commands[request.command as keyof typeof commands];
@@ -460,6 +462,52 @@ export class Application {
       return this.receipt(request, inputHash, result, 0);
     }
     const store = this.workspace.openProject(request.projectId!);
+    if (request.command === "riloom.asset.inspectPsd") {
+      this.requireVersion(request);
+      const generation = store.read((tx) => tx.state().storageGeneration);
+      if (
+        request.expectedStorageGeneration !== undefined &&
+        request.expectedStorageGeneration !== generation
+      )
+        throw new RiloomError(
+          "PERMISSION_DENIED",
+          "工程存储已变化，请重新打开工程",
+        );
+      const encoded = request.arguments.psdBase64 as string;
+      const source = Buffer.from(encoded, "base64");
+      if (source.toString("base64") !== encoded)
+        throw new RiloomError("INVALID_INPUT", "PSD 编码无效");
+      return {
+        key: JSON.stringify(["inspectPsd", inputHash.digest, generation]),
+        inputHash,
+        jobs: [
+          () => ({
+            format: "psd-inspect",
+            name: request.arguments.name as string,
+            source,
+          }),
+        ],
+        finish: (result) => {
+          if (result instanceof RiloomError) throw result;
+          if (!("inspection" in result))
+            throw new RiloomError("INTERNAL_ERROR", "缺少 PSD 预检结果");
+          return this.workspace.openProject(request.projectId!).read((tx) => {
+            const state = tx.state();
+            if (state.storageGeneration !== generation)
+              throw new RiloomError(
+                "PERMISSION_DENIED",
+                "工程存储已变化，请重新打开工程",
+              );
+            return this.receipt(
+              request,
+              inputHash,
+              { inspection: result.inspection },
+              state.eventCursor,
+            );
+          });
+        },
+      };
+    }
     if (spec.kind === "query") {
       this.requireVersion(request);
       return store.read((tx) => {
@@ -709,7 +757,11 @@ export class Application {
       const encoded = (psd ? args.psdBase64 : args.pngBase64) as string;
       const source = Buffer.from(encoded, "base64");
       const finish = (result: ArtworkResult | RiloomError) => {
-        if ("legacyKeys" in result || "kind" in result)
+        if (
+          "legacyKeys" in result ||
+          "kind" in result ||
+          "inspection" in result
+        )
           throw new RiloomError("INTERNAL_ERROR", "缺少素材导入结果");
         return write(
           result instanceof RiloomError
@@ -724,12 +776,32 @@ export class Application {
             psd ? "PSD 编码无效" : "PNG 编码无效",
           ),
         );
+      if (
+        psd &&
+        args.expectedSourceHash &&
+        !sameHash(args.expectedSourceHash as StateHash, blobFor(source).hash)
+      )
+        return finish(
+          new RiloomError(
+            "REVISION_CONFLICT",
+            "PSD 与预检文件不一致，请重新预检",
+            { changes: [] },
+          ),
+        );
       return {
         key,
         inputHash,
         jobs: [
           () => ({
             source,
+            ...(psd
+              ? {
+                  psdMode:
+                    args.psdMode === "bake"
+                      ? ("bake" as const)
+                      : ("editable" as const),
+                }
+              : {}),
             name: args.name as string,
             format: psd ? "psd" : "png",
             gamutPolicy:
@@ -1183,7 +1255,9 @@ export class Application {
     const spec = commands[request.command as keyof typeof commands];
     if (
       request.commandVersion !== version &&
-      (!("version" in spec) || request.commandVersion !== spec.version)
+      (!("version" in spec) || request.commandVersion !== spec.version) &&
+      (!("previousVersions" in spec) ||
+        !spec.previousVersions.some((v) => v === request.commandVersion))
     )
       throw new RiloomError("UNSUPPORTED_VERSION", "命令版本不受支持");
   }

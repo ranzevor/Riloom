@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   RiloomError,
   type Asset,
@@ -8,7 +8,8 @@ import {
   type ProjectModel,
   type PixelMask,
   type BlobRef,
-  type WorkingImage,
+  type PsdMode,
+  type PsdInspection,
   type GamutPolicy,
 } from "@riloom/contracts";
 import { canonicalJson, changeBlobs } from "@riloom/core";
@@ -23,25 +24,24 @@ import {
   decodePng,
   matchesLegacyPngProfile,
   type SourceProfile,
-  type Conversion,
 } from "@riloom/image";
-import type {
-  LayeredPsd,
-  ProjectTransaction,
-  PsdDecoder,
-  PsdPixelMask,
-} from "./ports.js";
+import type { ProjectTransaction, PsdDecoder } from "./ports.js";
+import { blobFor, descriptor } from "./artwork-planes.js";
+import {
+  inspectPsd,
+  preparePsd,
+  assemblePsd,
+  psdProfile,
+  originalChannels,
+  type InspectionInput,
+} from "./psd-artwork.js";
 
 export interface ArtworkInput {
   source: Uint8Array;
   name: string;
   format: "png" | "psd";
   gamutPolicy: GamutPolicy;
-}
-function psdProfile(doc: LayeredPsd): SourceProfile | undefined {
-  return doc.iccProfile
-    ? { kind: "icc", bytes: doc.iccProfile, gray: false }
-    : undefined;
+  psdMode?: PsdMode;
 }
 
 interface VerificationInput extends Omit<ArtworkInput, "gamutPolicy"> {
@@ -53,10 +53,14 @@ import {
   type OpeningProduct,
 } from "./opening.js";
 export type ArtworkJob =
-  ArtworkInput | VerificationInput | PaintWork | OpeningWork;
+  ArtworkInput | VerificationInput | InspectionInput | PaintWork | OpeningWork;
 export type PreparedArtwork = ReturnType<typeof decodeArtwork>;
 export type ArtworkResult =
-  PreparedArtwork | { legacyKeys: string[] } | PaintWorkResult | OpeningProduct;
+  | PreparedArtwork
+  | { legacyKeys: string[] }
+  | { inspection: PsdInspection }
+  | PaintWorkResult
+  | OpeningProduct;
 
 export function prepareArtwork(
   input: ArtworkInput,
@@ -73,6 +77,8 @@ export function prepareArtwork(
   provide?: ImageProvider,
 ): ArtworkResult {
   try {
+    if (input.format === "psd-inspect")
+      return { inspection: inspectPsd(input, decodePsd) };
     if (input.format === "opening") return computeOpening(input);
     if (input.format === "paint") return computePaint(input, provide);
     return "entries" in input
@@ -102,28 +108,8 @@ function decodeArtwork(input: ArtworkInput, decodePsd: PsdDecoder) {
         : undefined,
     };
   }
-  const doc = decodePsd(source);
-  const profile = psdProfile(doc);
-  const colors = profile
-    ? convertColors(
-        profile,
-        doc.nodes.flatMap((node, psdLayer) =>
-          node.kind === "raster"
-            ? [{ ...node, psdLayer, bitDepth: 8 as const }]
-            : [],
-        ),
-        gamutPolicy,
-      )
-    : undefined;
-  return { image: undefined, doc, profile, colors };
-}
-function descriptor(
-  result: Conversion,
-  profile: BlobRef,
-  store: (pixels: Uint8Array) => BlobRef,
-): WorkingImage {
-  const { pixels, ...fields } = result;
-  return { ...fields, profile, pixels: store(pixels) };
+  const mode = input.psdMode ?? "editable";
+  return preparePsd(decodePsd(source, mode), name, mode, gamutPolicy);
 }
 
 export function importArtwork(
@@ -153,12 +139,10 @@ export function importArtwork(
       );
   }
   const { doc, image, profile, colors } = prepared;
-  const neededFormat = profile
-    ? "1.4.0"
-    : doc
-      ? doc.nodes.some((n) => n.mask)
-        ? "1.3.0"
-        : "1.2.0"
+  const neededFormat = doc
+    ? prepared.neededFormat
+    : profile
+      ? "1.4.0"
       : "1.1.0";
   const target =
     model.formatVersion < neededFormat ? neededFormat : model.formatVersion;
@@ -207,92 +191,16 @@ export function importArtwork(
     );
     return { changes, result: { asset, drawing, analysis: image.analysis } };
   }
-  requireCapacity(
-    doc.nodes.reduce(
-      (count, node) => count + (node.kind === "group" ? 1 : 2),
-      1,
-    ),
-  );
-  const original = tx.putBlob(source);
-  const profileRef = profile && tx.putBlob(profile.bytes);
-  const root: LayerGroup = {
-    id: randomUUID(),
+  requireCapacity(prepared.cost);
+  const psd = assemblePsd(
+    (bytes) => tx.putBlob(bytes),
     name,
-    visible: true,
-    opacity: 1,
-    compositeMode: "isolated",
-    drawOrder: rootOrder,
-    orderToken: randomUUID(),
-    document: {
-      source: original,
-      width: doc.width,
-      height: doc.height,
-      ...(profileRef ? { profile: profileRef } : {}),
-    },
-  };
-  changes.push({ type: "addGroup", after: root });
-  const parents = new Map<number, string>();
-  const groups = [root],
-    assets: Asset[] = [],
-    drawings: DrawItem[] = [];
-  for (const [index, node] of doc.nodes.entries()) {
-    const parentId = node.parent === null ? root.id : parents.get(node.parent)!;
-    const common = {
-      ...(node.mask ? { mask: storeMask(tx, node.mask, original, index) } : {}),
-      id: randomUUID(),
-      name: node.name,
-      parentId,
-      visible: node.visible,
-      opacity: node.opacity,
-      drawOrder: node.order,
-      orderToken: randomUUID(),
-    };
-    if (node.kind === "group") {
-      const group: LayerGroup = {
-        ...common,
-        compositeMode: node.compositeMode,
-      };
-      parents.set(index, group.id);
-      groups.push(group);
-      changes.push({ type: "addGroup", after: group });
-    } else {
-      const asset: Asset = {
-        id: randomUUID(),
-        name: node.name,
-        width: node.width,
-        height: node.height,
-        bitDepth: 8,
-        colorSpace: "srgb",
-        colorSource: profile ? "icc" : "assumed-srgb",
-        ...(profileRef && colors
-          ? {
-              working: descriptor(colors.get(index)!, profileRef, (bytes) =>
-                tx.putBlob(bytes),
-              ),
-            }
-          : {}),
-        source: original,
-        psdLayer: index,
-        pixels: tx.putBlob(node.pixels),
-      };
-      const drawing: DrawItem = {
-        ...common,
-        assetId: asset.id,
-        x: node.left,
-        y: node.top,
-      };
-      assets.push(asset);
-      drawings.push(drawing);
-      changes.push(
-        { type: "addAsset", after: asset },
-        { type: "addDrawItem", after: drawing },
-      );
-    }
-  }
-  return {
-    changes,
-    result: { groups, assets, drawings, drawing: drawings.at(-1) ?? null },
-  };
+    tx.putBlob(source),
+    rootOrder,
+    prepared,
+  );
+  changes.push(...psd.changes);
+  return { changes, result: psd.result };
 }
 
 type Artwork = Asset | NonNullable<LayerGroup["document"]> | PixelMask;
@@ -328,29 +236,7 @@ function descriptors(change: Change): Artwork[] {
     values.push(change.after.mask);
   return values;
 }
-function storeMask(
-  tx: ProjectTransaction,
-  mask: PsdPixelMask,
-  source: BlobRef,
-  psdLayer: number,
-): PixelMask {
-  const { coverage, ...placement } = mask;
-  return {
-    ...placement,
-    source,
-    psdLayer,
-    ...(coverage ? { coverage: tx.putBlob(coverage) } : {}),
-  };
-}
-function blobFor(bytes: Uint8Array): BlobRef {
-  return {
-    bytes: bytes.length,
-    hash: {
-      algorithm: "sha256",
-      digest: createHash("sha256").update(bytes).digest("hex"),
-    },
-  };
-}
+
 function verifyPixels(
   asset: Asset,
   width: number,
@@ -434,7 +320,9 @@ export function artworkChecks(
   >();
   for (const value of unchecked.values()) {
     const format =
-      "pixels" in value && value.psdLayer === undefined ? "png" : "psd";
+      "pixels" in value && value.psdLayer === undefined && !value.psdComposite
+        ? "png"
+        : "psd";
     const key = format + ":" + value.source.hash.digest;
     const batch = documents.get(key) ?? {
       source: value.source,
@@ -498,9 +386,39 @@ function verifySource(input: VerificationInput, decodePsd: PsdDecoder) {
       );
     }
   } else {
-    const doc = decodePsd(input.source);
+    const baked = input.entries.some((v) => "pixels" in v && v.psdComposite);
+    const doc = decodePsd(input.source, baked ? "bake" : "inspect");
+    const originals = baked && originalChannels(doc, blobFor);
     for (const value of input.entries) {
       if ("pixels" in value) {
+        if (value.psdComposite) {
+          if (
+            !originals ||
+            !doc.merged ||
+            canonicalJson(originals) !== canonicalJson(value.psdComposite)
+          )
+            throw new RiloomError(
+              "INVALID_INPUT",
+              "烘焙素材与 PSD 原图层或遮罩不一致",
+              { asset: value.name },
+            );
+          verifyPixels(
+            value,
+            doc.width,
+            doc.height,
+            8,
+            doc.iccProfile ? "icc" : "assumed-srgb",
+            doc.merged,
+            psdProfile(doc),
+            legacyKeys,
+          );
+          continue;
+        }
+        if (doc.layers?.some((l) => l.issues.length))
+          throw new RiloomError(
+            "UNSUPPORTED_FEATURE",
+            "该 PSD 不能作为可编辑图层导入",
+          );
         const node = doc.nodes[value.psdLayer!];
         if (node?.kind !== "raster")
           throw new RiloomError("INVALID_INPUT", "PSD 素材对应的原图层无效");
@@ -522,8 +440,7 @@ function verifySource(input: VerificationInput, decodePsd: PsdDecoder) {
           value.height !== mask.height ||
           value.defaultColor !== mask.defaultColor ||
           value.coverage?.hash.digest !==
-            (mask.coverage &&
-              createHash("sha256").update(mask.coverage).digest("hex"))
+            (mask.coverage && blobFor(mask.coverage).hash.digest)
         )
           throw new RiloomError(
             "INVALID_INPUT",
