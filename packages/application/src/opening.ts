@@ -18,7 +18,12 @@ import {
   type ProjectModel,
   type StateHash,
 } from "@riloom/contracts";
-import { applyChanges, canonicalJson, workingPixels } from "@riloom/core";
+import {
+  applyChanges,
+  canonicalJson,
+  workingPixels,
+  maskScope,
+} from "@riloom/core";
 import {
   openingSources,
   replayAxes,
@@ -129,17 +134,23 @@ function coverage(
   const { fabric, rear } = openingSources(base, recipe);
   const masks = new Map<string, Uint8Array>();
   if (!fabric.geometry && !rear?.geometry) return masks;
-  for (const side of [fabric, rear])
-    if (side)
-      for (const { mask } of [side.drawing, ...side.groups]) {
-        if (
-          mask?.coverage &&
-          !mask.disabled &&
-          mask.density > 0 &&
-          !masks.has(mask.coverage.hash.digest)
-        )
-          masks.set(mask.coverage.hash.digest, tx.readBlob(mask.coverage));
-      }
+  const scope = maskScope(base, [
+    recipe.fabricId,
+    ...(recipe.repair ? [recipe.repair.backId] : []),
+  ]);
+  const assets = new Map(base.assets?.map((a) => [a.id, a]));
+  const read = (ref: BlobRef) => {
+    if (!masks.has(ref.hash.digest))
+      masks.set(ref.hash.digest, tx.readBlob(ref));
+  };
+  for (const id of scope.gates) {
+    const node = scope.nodes.get(id)!;
+    const mask = node.mask;
+    if (mask?.coverage && !mask.disabled && mask.density > 0)
+      read(mask.coverage);
+    if (scope.local.has(id) && "assetId" in node)
+      read(workingPixels(assets.get(node.assetId)!));
+  }
   return masks;
 }
 export function openingWork(

@@ -7,6 +7,8 @@ import { randomUUID } from "node:crypto";
 import {
   artworkImportRequest,
   geometryPrepareRequest,
+  layersPrepareRequest,
+  layersSampleRequest,
   poseRequest,
   RiloomClient,
   waitForJob,
@@ -175,8 +177,13 @@ async function main(): Promise<void> {
       request = recipeCommand(client.workspaceId, positionals, values);
     else if (positionals[0] === "candidate")
       request = candidateCommand(positionals, values);
-    else if (positionals[0] === "opening" || positionals[0] === "geometry") {
+    else if (
+      positionals[0] === "opening" ||
+      positionals[0] === "geometry" ||
+      positionals[0] === "layers"
+    ) {
       const action = positionals[1],
+        layers = positionals[0] === "layers",
         opening = positionals[0] === "opening";
       if (
         opening &&
@@ -203,7 +210,9 @@ async function main(): Promise<void> {
         !(
           opening
             ? ["prepare", "review", "apply", "discard"]
-            : ["prepare", "pose"]
+            : layers
+              ? ["prepare", "sample"]
+              : ["prepare", "pose"]
         ).includes(action) ||
         (action !== "pose" && !values.input)
       )
@@ -211,7 +220,9 @@ async function main(): Promise<void> {
           "INVALID_INPUT",
           opening
             ? "请选择 opening prepare、review、apply 或 discard，指定 --project 和 --input。查看候选使用 opening get --draft"
-            : "请选择 geometry prepare 或 pose，指定 --project，并用 --input 提供 JSON 输入",
+            : layers
+              ? "请选择 layers prepare 或 sample，指定 --project 和 --input。"
+              : "请选择 geometry prepare 或 pose，指定 --project，并用 --input 提供 JSON 输入",
         );
       let data: Record<string, unknown> = {};
       if (values.input) {
@@ -226,7 +237,8 @@ async function main(): Promise<void> {
         } catch {
           throw new RiloomError(
             "INVALID_INPUT",
-            (opening ? "衣口" : "几何") + "输入需要包含 JSON 对象的常规文件",
+            (opening ? "衣口" : layers ? "图层" : "几何") +
+              "输入需要包含 JSON 对象的常规文件",
           );
         }
       }
@@ -247,8 +259,15 @@ async function main(): Promise<void> {
         projectId: values.project,
         requestId: values["request-id"] ?? randomUUID(),
       };
-      request =
-        action === "prepare"
+      request = layers
+        ? action === "prepare"
+          ? layersPrepareRequest(
+              input as Parameters<typeof layersPrepareRequest>[0],
+            )
+          : layersSampleRequest(
+              input as Parameters<typeof layersSampleRequest>[0],
+            )
+        : action === "prepare"
           ? geometryPrepareRequest(
               input as Parameters<typeof geometryPrepareRequest>[0],
             )
@@ -383,7 +402,7 @@ async function main(): Promise<void> {
       if (!command)
         throw new RiloomError(
           "INVALID_INPUT",
-          "请选择 studio、mcp、project create/list/get、asset import、candidate、geometry、recipe、opening、paint、job、backup、call 或 stop",
+          "请选择 studio、mcp、project create/list/get、asset import、candidate、layers、geometry、recipe、opening、paint、job、backup、call 或 stop",
         );
       request = {
         requestId: randomUUID(),

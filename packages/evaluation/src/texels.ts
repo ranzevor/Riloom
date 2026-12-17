@@ -119,3 +119,36 @@ export function meshTexels(
   }
   return hits;
 }
+
+// Inspecting an entire canvas repeatedly samples the same scanline. Prepare
+// triangle samplers once and retain face order when narrowing to that row.
+export function meshRows(
+  mesh: EvaluatedMesh,
+  width: number,
+  height: number,
+  view?: ViewTransform,
+) {
+  const faces = mesh.triangles.flatMap((t) => {
+    const sample = triangleSampler(mesh, t, width, height);
+    return sample ? [sample] : [];
+  });
+  let previousY = NaN,
+    row: typeof faces = [];
+  return (x: number, y: number) => {
+    if (view) {
+      x = (Math.floor(x) + 0.5 - view.x) / view.scale;
+      y = (Math.floor(y) + 0.5 - view.y) / view.scale;
+    }
+    if (previousY !== y) {
+      row = faces.filter((f) => y >= f.top && y <= f.bottom);
+      previousY = y;
+    }
+    const hits: number[] = [];
+    for (const f of row) {
+      if (x < f.left || x > f.right) continue;
+      const hit = f.sample(x, y);
+      if (hit >= 0) hits.push(hit);
+    }
+    return hits;
+  };
+}

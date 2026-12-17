@@ -17,6 +17,7 @@ import {
   type Asset,
   type DrawItem,
   type LayerGroup,
+  type LayerEdit,
   type BlobRef,
   type RestorePlan,
   type Candidate,
@@ -38,6 +39,8 @@ import {
   objectChanges,
   paintSourceChanges,
   prepareGeometry,
+  prepareLayers,
+  maskUsers,
   attachmentChanges,
   drawingFormat,
   isGeometry,
@@ -81,6 +84,7 @@ export interface EditorState {
   error: string | null;
 }
 export type Execute = (request: CommandRequest) => Promise<Receipt>;
+type LayerState = Pick<EditorState, "groups" | "drawItems" | "formatVersion">;
 export class Editor {
   private state: EditorState = {
     gamutChoice: null,
@@ -444,7 +448,8 @@ export class Editor {
       !this.state.rechecking
     );
   }
-  private scheduleEdit(patch: Partial<EditorState>) {
+  private scheduleEdit(patch: Partial<EditorState>, layerGesture = false) {
+    if (!layerGesture) this.clearLayerHistory();
     this.publish({
       ...patch,
       generation: this.state.generation + 1,
@@ -484,6 +489,7 @@ export class Editor {
     return this.later.length > 0;
   }
   private resumeGeometry(model: ProjectModel, changes: Change[]) {
+    this.clearLayerHistory();
     this.geometry = changes.some(isGeometry) ? { model, changes } : null;
     this.earlier = geometryHistory(this.base, model, changes);
     this.later = [];
@@ -589,6 +595,73 @@ export class Editor {
     });
     return true;
   }
+  private layerPast: LayerState[] = [];
+  private layerFuture: LayerState[] = [];
+  private clearLayerHistory() {
+    this.layerPast = [];
+    this.layerFuture = [];
+  }
+  private layerState(): LayerState {
+    const { groups, drawItems, formatVersion } = this.state;
+    return { groups, drawItems, formatVersion };
+  }
+  get canUndoLayers() {
+    return this.layerPast.length > 0;
+  }
+  get canRedoLayers() {
+    return this.layerFuture.length > 0;
+  }
+  editLayers(edits: LayerEdit | LayerEdit[]) {
+    if (!this.canEdit() || !this.base) return false;
+    try {
+      const { model } = prepareLayers(
+        this.viewModel(),
+        Array.isArray(edits) ? edits : [edits],
+      );
+      const groups = model.groups ?? [],
+        drawItems = model.drawItems ?? [];
+      const anchor = this.geometry?.model ?? this.base;
+      const fields = {
+        ...model,
+        groups,
+        drawItems,
+        formatVersion: anchor.formatVersion,
+      };
+      // Removing a new link before application should not upgrade a
+      // legacy project that has no other use for the new format.
+      const formatVersion = drawingFormat(
+        anchor,
+        objectChanges(anchor, fields),
+      );
+      const changes = objectChanges(anchor, { ...fields, formatVersion });
+      if (
+        changes.length + (this.geometry?.changes.length ?? 0) >
+        maxDraftChanges
+      )
+        throw new RiloomError(
+          "RESOURCE_LIMIT",
+          "当前草稿已满，请先应用或撤回部分操作",
+        );
+      this.layerPast.push(this.layerState());
+      this.layerFuture = [];
+      this.scheduleEdit({ groups, drawItems, formatVersion }, true);
+      return true;
+    } catch (e) {
+      this.showError(e);
+      return false;
+    }
+  }
+  navigateLayers(direction: "undo" | "redo") {
+    if (!this.canEdit()) return;
+    const [from, to] =
+      direction === "undo"
+        ? [this.layerPast, this.layerFuture]
+        : [this.layerFuture, this.layerPast];
+    const next = from.pop();
+    if (!next) return;
+    to.push(this.layerState());
+    this.scheduleEdit(next, true);
+  }
   selectDrawing(id: string) {
     this.publish({ selectedDrawing: id, selected: null });
   }
@@ -627,6 +700,18 @@ export class Editor {
       );
   }
   removeDrawing(id: string) {
+    const users = maskUsers(this.state, id);
+    if (users.length) {
+      this.showError(
+        new RiloomError(
+          "INVALID_INPUT",
+          "此绘画是 " +
+            users.map((n) => n.name).join("、") +
+            " 的遮罩源。请先在“分组与遮罩”中移除引用。",
+        ),
+      );
+      return;
+    }
     const mesh = this.state.meshes.find((m) => m.drawItemId === id);
     if (mesh) {
       this.showError(
@@ -773,6 +858,8 @@ export class Editor {
       const model = applyChanges(this.base, draft.changes).model;
       this.draftVersion = draft.draftVersion;
       this.pendingImport = null;
+      // Layer snapshots predate the imported drawings and their assets.
+      this.clearLayerHistory();
       this.publish({
         formatVersion: model.formatVersion,
         meshes: model.meshes ?? [],

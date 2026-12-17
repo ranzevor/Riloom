@@ -666,3 +666,40 @@ label input {
     grid-template-rows: auto minmax(460px, 1fr) auto;
   }
 }
+
+.viewport-controls select {
+  background: #242939;
+  border: 1px solid #3b4155;
+  border-radius: 6px;
+  color: #d3d8eb;
+  font: inherit;
+  padding: 5px;
+}
+.viewport-area .cpu-inspection {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  background: inherit;
+}
+.cpu-inspection > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  color: #eaeefa;
+  background: #1c202d;
+}
+.cpu-inspection span {
+  margin-right: auto;
+  font-size: 12px;
+}
+.viewport-area .cpu-inspection canvas {
+  object-fit: contain;
+  min-height: 0;
+}
+.viewport-area .cpu-inspection canvas[hidden] {
+  display: none;
+}

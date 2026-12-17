@@ -5,7 +5,14 @@ import {
   type Vec2,
   type EvaluatedMesh,
 } from "@riloom/contracts";
-import { GeometryBudget, orient, geometryLimit } from "@riloom/core";
+import {
+  GeometryBudget,
+  enabledInputs,
+  orient,
+  geometryLimit,
+  maskScope,
+  workingPixels,
+} from "@riloom/core";
 import {
   triangleSampler,
   activeMask,
@@ -107,22 +114,56 @@ function texelGrid(face: Face, material: Asset, objectId: string): Grid[] {
   });
 }
 
-function worldMasks(model: ProjectModel, frontId: string, backId: string) {
+function worldMasks(
+  model: ProjectModel,
+  scope: ReturnType<typeof maskScope>,
+  scene: SceneGeometry,
+  fabricId: string,
+  backId: string,
+  budget: GeometryBudget,
+) {
   const grids: Grid[] = [];
-  const nodes = [
-    ...(model.groups ?? []),
-    ...(model.drawItems ?? []).filter(
-      (d) => d.id === frontId || d.id === backId,
-    ),
-  ];
-  for (const node of nodes) {
+  for (const id of scope.gates) {
+    const node = scope.nodes.get(id)!;
     const mask = activeMask(node);
-    if (!mask?.coverage || ("assetId" in node && mask.linked)) continue;
-    const [left, top] = maskOrigin(node, mask);
-    grids.push(
-      { first: 0, last: mask.width, field: ([x]) => x - left },
-      { first: 0, last: mask.height, field: ([, y]) => y - top },
-    );
+    if (
+      mask?.coverage &&
+      (!("assetId" in node) || !mask.linked || !scene.meshes.has(id))
+    ) {
+      const [left, top] = maskOrigin(node, mask);
+      grids.push(
+        { first: 0, last: mask.width, field: ([x]) => x - left },
+        { first: 0, last: mask.height, field: ([, y]) => y - top },
+      );
+    }
+    if (
+      !scope.local.has(id) ||
+      id === fabricId ||
+      id === backId ||
+      !("assetId" in node)
+    )
+      continue;
+    const asset = model.assets!.find((a) => a.id === node.assetId)!;
+    const mesh = scene.meshes.get(id);
+    if (!mesh) {
+      grids.push(
+        { first: 0, last: asset.width, field: ([x]) => x - node.x },
+        { first: 0, last: asset.height, field: ([, y]) => y - node.y },
+      );
+    } else {
+      // A moving source can expose only a fraction of an overlapping
+      // texel. Its projected edges and UV cells also partition the fold.
+      budget.spend(mesh.triangles.length, fabricId, "opening-coverage");
+      for (const face of faces(mesh, asset)) {
+        for (const [i, p] of face.points.entries())
+          grids.push({
+            first: 0,
+            last: 0,
+            field: edgeField(p, face.points[(i + 1) % 3]!),
+          });
+        grids.push(...texelGrid(face, asset, fabricId));
+      }
+    }
   }
   return grids;
 }
@@ -234,9 +275,8 @@ function overlapProbes(
   }
 }
 
-// In a fold, partitioning the source can reorder contributions at the
-// same point. Only a front texel followed by a back texel can invert.
-// Compare the actual straight colors after the shared mask/opacity math.
+// Splitting a fold can reverse face order. Even in the original order,
+// a partial object mask applied separately to each side can change RGBA.
 export function inspectOpeningSurface(
   model: ProjectModel,
   recipe: OpeningRecipe,
@@ -249,10 +289,33 @@ export function inspectOpeningSurface(
   const { fabricId } = recipe;
   const front = model.drawItems!.find((d) => d.id === fabricId)!;
   const back = model.drawItems!.find((d) => d.id === backId)!;
+  const scope = maskScope(model, [fabricId, backId]);
+  const groups = (model.groups ?? []).filter((g) => scope.gates.has(g.id));
+  const masked = scope.local.size > 0;
+  const maskedParts =
+    enabledInputs(front.objectMask).length > 0 ||
+    enabledInputs(back.objectMask).length > 0;
+  const extras = new Map<string, { asset: Asset; data: Uint8Array }>();
+  for (const id of scope.local) {
+    const node = scope.nodes.get(id)!;
+    if (!("assetId" in node) || id === fabricId || id === backId) continue;
+    const asset = model.assets!.find((a) => a.id === node.assetId)!;
+    const data = masks.get(workingPixels(asset).hash.digest);
+    if (!data && model.meshes?.some((m) => m.drawItemId === fabricId))
+      throw new RiloomError("DATA_CORRUPT", "衣口检查缺少关联遮罩源的像素", {
+        objectId: id,
+        changes: [],
+      });
+    if (data) extras.set(asset.id, { asset, data });
+  }
+  const frontOnly = masked ? new Set([fabricId]) : undefined;
+  const both = masked ? new Set([fabricId, backId]) : undefined;
   const original: ScenePixels = new Map([
+    ...extras,
     [front.assetId, { asset: material, data: source }],
   ]);
   const parts: ScenePixels = new Map([
+    ...extras,
     [front.assetId, { asset: material, data: split.front }],
     [back.assetId, { asset: material, data: split.back }],
   ]);
@@ -268,15 +331,15 @@ export function inspectOpeningSurface(
     const mesh = scene.meshes.get(fabricId);
     if (!mesh || mesh.triangles.length < 2) return;
     const items = scene.items.filter(
-      (d) => d.id === fabricId || d.id === backId,
+      (d) => d.id === fabricId || d.id === backId || scope.local.has(d.id),
     );
     const near = items.find((d) => d.id === fabricId)!;
     if (!near.visible || near.opacity === 0) return;
     const together = { ...scene, items };
-    const whole = { ...scene, items: [near] };
+    const whole = { ...scene, items: masked ? items : [near] };
     const active: Face[] = [];
     const all = faces(mesh, material);
-    const masksHere = worldMasks(model, fabricId, backId);
+    const masksHere = worldMasks(model, scope, scene, fabricId, backId, budget);
     for (const face of all) {
       let keep = 0;
       budget.spend(active.length, fabricId, "opening-overlap");
@@ -292,30 +355,43 @@ export function inspectOpeningSurface(
           material,
           masksHere,
           (x, y) => {
-            const frontHit = earlier.sample(x, y);
-            if (!nonempty(split.front, frontHit)) return;
-            const hit = later.sample(x, y);
-            if (!nonempty(split.back, hit)) return;
+            const first = earlier.sample(x, y);
+            const last = later.sample(x, y);
+            const reversed =
+              nonempty(split.front, first) && nonempty(split.back, last);
+            if (
+              !reversed &&
+              !(
+                maskedParts &&
+                nonempty(split.back, first) &&
+                nonempty(split.front, last)
+              )
+            )
+              return;
+            const frontHit = reversed ? first : last;
+            const backHit = reversed ? last : first;
             budget.spend(mesh.triangles.length * 3, fabricId, "opening-color");
             const before = sampleComposite(
               whole.items,
               original,
               x,
               y,
-              model.groups,
+              groups,
               masks,
               undefined,
               whole,
+              frontOnly,
             );
             const after = sampleComposite(
               items,
               parts,
               x,
               y,
-              model.groups,
+              groups,
               masks,
               undefined,
               together,
+              both,
             );
             if (
               before.some(
@@ -330,11 +406,11 @@ export function inspectOpeningSurface(
                   backId,
                   x,
                   y,
-                  texelX: hit % material.width,
-                  texelY: Math.floor(hit / material.width),
+                  texelX: backHit % material.width,
+                  texelY: Math.floor(backHit / material.width),
                   faces: [earlier.index, later.index],
                   frontTexel: frontHit,
-                  backTexel: hit,
+                  backTexel: backHit,
                   before,
                   after,
                   changes: [],

@@ -28,6 +28,7 @@ import { identity } from "../packages/core/dist/index.js";
 import { evaluatePose } from "../packages/evaluation/dist/index.js";
 import {
   artworkImportRequest,
+  layersSampleRequest,
   geometryPrepareRequest,
   recipeRunRequest,
   recipePreviewRequest,
@@ -1441,3 +1442,105 @@ it.each(["key.swing", "key.bend", "key.opacity"] as const)(
     }
   },
 );
+
+it("T14 shows affected mask targets and samples a moving sail after apply, restore and undo", async () => {
+  const { f, state, projectId, scope, save, command, read } = setup();
+  const sail = state.model.drawItems!.find((d) => d.name === "船帆")!,
+    waves = state.model.drawItems!.find((d) => d.name === "水纹")!;
+  f.apply(projectId, [
+    { type: "setFormat", before: state.model.formatVersion, after: "1.8.0" },
+    {
+      type: "updateDrawItem",
+      before: waves,
+      after: {
+        ...waves,
+        parentId: sail.parentId!,
+        drawOrder: 99,
+        y: 80,
+        objectMask: {
+          combineMode: "intersect",
+          inputs: [{ sourceId: sail.id }],
+        },
+      },
+    },
+  ]);
+  const base = f.project(projectId);
+  success(f.execute(save()));
+  const plan = success(f.execute(recipePlanRequest(command(base)))).result.plan;
+  expect(plan).toMatchObject({
+    maskTargets: [{ targetId: waves.id, sourceIds: [sail.id] }],
+  });
+  const jobId = f.execute(recipeRunRequest(command(base))).result
+    .jobId as string;
+  await dispatchRecipeJob(f.store, projectId, jobId, compute);
+  const job = read(jobId);
+  expect(job.plan).toEqual(plan);
+  const result = job.result!;
+  if (!("draftId" in result)) throw new Error("missing candidate");
+  const applied = success(
+    f.execute(
+      request(
+        "riloom.project.apply",
+        { draftId: result.draftId, candidateId: result.candidateId },
+        { ...scope(base), expectedDraftVersion: result.draftVersion },
+      ),
+    ),
+  ).result.project as ProjectState;
+  const axis = applied.model.parameters[0]!.id;
+  const sample = (value: number) =>
+    success(
+      f.execute(
+        layersSampleRequest({
+          requestId: randomUUID(),
+          projectId,
+          x: 134.5,
+          y: 83.5,
+          targetId: waves.id,
+          pose: { [axis]: value },
+        }),
+      ),
+    ).result;
+  expect(sample(-1)).toMatchObject({
+    coverage: 0,
+    drawingId: null,
+    rgba: [0, 0, 0, 0],
+  });
+  expect(sample(0)).toMatchObject({ coverage: 1, drawingId: waves.id });
+  const workspaceId = f.store.workspaceId;
+  const backup = success(
+    f.execute(
+      request("riloom.project.backup", scope(applied), { workspaceId }),
+    ),
+  ).result.backup as { backupId: string };
+  success(
+    f.execute(
+      request(
+        "riloom.project.restore",
+        {
+          backupId: backup.backupId,
+          directory: "wind-reopened.riloom",
+          expectedProject: {
+            revision: applied.revision,
+            stateHash: applied.stateHash,
+            storageGeneration: applied.storageGeneration,
+          },
+        },
+        { workspaceId },
+      ),
+    ),
+  );
+  f.reopen();
+  expect(sample(1)).toMatchObject({ coverage: 1, drawingId: waves.id });
+  const current = f.project(projectId);
+  expect(current.model).toEqual(applied.model);
+  success(
+    f.execute(
+      request(
+        "riloom.project.undo",
+        { undoGroupId: current.undoGroupId },
+        { ...scope(current), expectedHistoryVersion: current.historyVersion },
+      ),
+    ),
+  );
+  expect(f.project(projectId).model).toEqual(base.model);
+});

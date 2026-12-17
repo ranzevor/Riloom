@@ -77,6 +77,8 @@ Riloom/
 
 [renderer](../../packages/renderer/src/index.ts) 通过 [WebGL2 索引三角形](../../packages/renderer/src/triangles.ts)绘制可表示的网格。投影精度不足时使用[双精度覆盖和整数纹素地址](../../packages/renderer/src/raster.ts)。两条路径按面片顺序读取工作纹理和链接遮罩，再沿原图层树处理隔离分组。网格场景在同一遍绘制中记录可见图层供点选使用。视口聚焦、缩放及指针预览不改变模型精度。
 
+[分组编辑](../../packages/authoring/src/layers.ts)把操作变成现有对象变更。[内核](../../packages/core/src/composition.ts)将图层树、局部合成和祖先作用范围编成无环的采样顺序，按最后一个消费者复用临时缓冲区。来源可在目标之后绘制。[CPU 采样](../../packages/evaluation/src/composite.ts)、WebGL2 画面和点选共用同一计算顺序。对象遮罩使用 32 位浮点合成缓冲区以保留低 Alpha 交集。接近端点的透明度会被舍入为 0 或 1、重复依赖会放大舍入误差，或设备不支持网格所需的浮点混合时，由 CPU 按视口采样并同时上传颜色与点选结果。显示分辨率随缓冲区用量或逐帧计算量调整，姿态变化只影响当前画面。Studio 的[检查图线程](../../apps/studio/src/inspection-worker.ts)按行采样，切换输入或离开检查时终止。仅含原 PSD 像素遮罩的常规视口沿用图层树绘制路径。
+
 [候选对比](../reference/commands-and-tasks.md#candidate-commands)由[应用服务](../../packages/application/src/comparison.ts)在同一读视图取得基线、当前工程和指定版本的候选或草稿。[制作层](../../packages/authoring/src/comparison.ts)按稳定标识计算净变化，使用内核重放时的操作前缀保持几何手势顺序。重新准备在写事务中重新计算选择结果，沿用草稿、候选、素材引用和回执的存储路径。[Studio](../../apps/studio/src/candidate-session.ts)独立管理正在查看的来源和本地编辑草稿。
 
 衣口分层沿用[制作契约](../../packages/contracts/src/opening.ts)。[authoring](../../packages/authoring/src/opening.ts)划分源纹素、派生前后沿并保留几何关系，[轨迹检查](../../packages/authoring/src/occlusion.ts)使用共享姿态求值和隔离组树计算三幅绘画的相对顺序。折叠网格的重组检查与视口共用 [纹素定位](../../packages/evaluation/src/texels.ts)和[遮罩与颜色合成](../../packages/evaluation/src/composite.ts)。[应用服务](../../packages/application/src/opening.ts)按固定修订派发工作线程生成两份素材，发布独立草稿与候选。Studio 本地预演与服务准备使用相同的切分和几何算法，正式候选预览从服务读取已登记的像素。视觉评审更新草稿版本，只有应用候选才修改工程。

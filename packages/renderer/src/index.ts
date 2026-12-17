@@ -6,12 +6,20 @@ import type {
   EvaluatedMesh,
   Pose,
 } from "@riloom/contracts";
-import { layerTree, workingPixels, type LayerNode } from "@riloom/core";
+import {
+  compositionPlan,
+  layerTree,
+  workingPixels,
+  type LayerNode,
+  type CompositePlan,
+} from "@riloom/core";
 import {
   activeMask,
   maskOrigin,
   pixelCenter,
   evaluateScene,
+  surfaceSampler,
+  type SceneGeometry,
   type ViewTransform,
   type PixelSource,
   type ScenePixels,
@@ -38,6 +46,63 @@ function isolationDepth(nodes: LayerNode[]): number {
           isolationDepth(node.children),
       );
   return max;
+}
+// Track lower bounds for positive alpha and positive (1 - alpha) in
+// each live slot. Intersections multiply the first bound, source-over
+// and unions multiply the second. Inversion exposes a lost complement.
+function needsDoublePrecision(
+  plan: CompositePlan,
+  scene: SceneGeometry,
+  sources: ScenePixels,
+) {
+  const unit = { alpha: 1, gap: 1, paths: 0 };
+  const slots: (typeof unit)[] = [];
+  const epsilon = 2 ** -23;
+  for (const { op, node, a, b, out, invert, union } of plan.steps) {
+    const first = slots[a] ?? unit,
+      second = slots[b] ?? unit;
+    let { alpha, gap } = first;
+    if (invert) {
+      if (gap <= first.paths * epsilon) return true;
+      [alpha, gap] = [gap, alpha];
+    }
+    if (op === "over" || (union && b >= 0)) {
+      alpha = Math.min(alpha, second.alpha);
+      gap *= second.gap;
+    } else {
+      alpha *= second.alpha;
+      gap = Math.min(gap, second.gap);
+    }
+    if (op === "paint" || (op === "gate" && !("assetId" in node))) {
+      const { opacity } = node;
+      if (opacity < 1 && Math.fround(opacity) === 1) return true;
+      alpha *= opacity;
+      if (opacity < 1) gap = Math.min(gap, 1 - opacity);
+      const mask = activeMask(node);
+      if (mask) {
+        const d = mask.density;
+        if (d < 1 && Math.fround(d) === 1) return true;
+        alpha *= d === 1 ? 1 / 255 : 1 - d;
+        gap = Math.min(gap, d / 255);
+      }
+      if ("assetId" in node) {
+        const channel =
+          sources.get(node.assetId)?.asset.bitDepth === 16
+            ? 1 / 65535
+            : 1 / 255;
+        alpha *= channel;
+        // Several faces of a folded mesh can cover one sample.
+        gap = scene.meshes.has(node.id) ? 0 : Math.min(gap, channel);
+      }
+    }
+    // Some devices flush subnormal floats to zero. Count repeated paths
+    // through shared sources when estimating half an sRGB display code.
+    if (alpha < 2 ** -126) return true;
+    const paths = 1 + first.paths + second.paths;
+    if (op === "mask" && paths * epsilon * 12.92 * 255 > 0.5) return true;
+    if (out >= 0) slots[out] = { alpha, gap, paths };
+  }
+  return false;
 }
 const vertex = `#version 300 es
 in vec2 corner;
@@ -151,9 +216,44 @@ void main() {
   if(color.a<=0.0) discard;
   hit=texelFetch(groupHits,ivec2(gl_FragCoord.xy),0);
 }`;
+// Each instruction reads only finished surfaces. Use integer framebuffer
+// addresses so alpha, color and the picked object share the exact same sample.
+const compositionFragment = `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D image;
+uniform highp sampler2D second;
+uniform highp sampler2D frontHits;
+uniform highp sampler2D backHits;
+uniform bool hasSecond;
+uniform bool inverseInput;
+uniform bool useUnion;
+uniform bool preview;
+uniform int operation;
+uniform float opacity;
+layout(location=0) out vec4 color;
+layout(location=1) out vec4 hit;
+${maskShader}
+void main() {
+  ivec2 p=ivec2(gl_FragCoord.xy);
+  vec4 front=texelFetch(image,p,0);
+  vec4 back=texelFetch(second,p,0);
+  if(operation==0) {
+    color=front+back*(1.0-front.a);
+    hit=front.a>0.0?texelFetch(frontHits,p,0):texelFetch(backHits,p,0);
+  } else if(operation==1) {
+    color=front*(opacity*maskFactor()*(hasSecond?back.a:1.0));
+    hit=color.a>0.0?texelFetch(frontHits,p,0):vec4(0.0);
+  } else {
+    float a=inverseInput?1.0-front.a:front.a;
+    if(hasSecond) a=useUnion?a+(1.0-a)*back.a:a*back.a;
+    color=preview?vec4(vec3(a),1.0):vec4(0.0,0.0,0.0,a);
+    hit=vec4(0.0);
+  }
+}`;
 const outputFragment = `#version 300 es
 precision highp float;
-uniform sampler2D image;
+uniform highp sampler2D image;
 in vec2 uv;
 out vec4 color;
 void main() {
@@ -182,6 +282,7 @@ export class SceneRenderer {
   private readonly addresses: WebGLTexture;
   private readonly output: WebGLProgram;
   private readonly groupProgram: WebGLProgram;
+  private readonly compositionProgram: WebGLProgram;
   private readonly groupTargets: {
     texture: WebGLTexture;
     hits: WebGLTexture | null;
@@ -193,6 +294,8 @@ export class SceneRenderer {
   private readonly coordinates: WebGLTexture;
   private coordinateView: ViewTransform | undefined;
   private readonly textures = new Map<string, WebGLTexture>();
+  private readonly floatBlend: boolean;
+  private fullPrecision = false;
   private width = 0;
   private height = 0;
   constructor(readonly canvas: HTMLCanvasElement) {
@@ -205,6 +308,7 @@ export class SceneRenderer {
       throw new Error("视口需要支持浮点合成的 WebGL2");
     if ("drawingBufferColorSpace" in gl) gl.drawingBufferColorSpace = "srgb";
     this.gl = gl;
+    this.floatBlend = !!gl.getExtension("EXT_float_blend");
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
     this.layers = this.program(vertex, fragment);
     this.meshProgram = this.program(vertex, meshFragment);
@@ -214,6 +318,7 @@ export class SceneRenderer {
     this.addresses = gl.createTexture()!;
     this.output = this.program(outputVertex, outputFragment);
     this.groupProgram = this.program(outputVertex, groupFragment);
+    this.compositionProgram = this.program(outputVertex, compositionFragment);
     this.corners = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.corners);
     gl.bufferData(
@@ -321,12 +426,12 @@ export class SceneRenderer {
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
-      gl.RGBA16F,
+      this.fullPrecision ? gl.RGBA32F : gl.RGBA16F,
       width,
       height,
       0,
       gl.RGBA,
-      gl.HALF_FLOAT,
+      this.fullPrecision ? gl.FLOAT : gl.HALF_FLOAT,
       null,
     );
     if (gl.getError() !== gl.NO_ERROR)
@@ -525,6 +630,65 @@ export class SceneRenderer {
       gl.activeTexture(gl.TEXTURE0);
     }
   }
+  private drawPrecise(
+    plan: CompositePlan,
+    scene: SceneGeometry,
+    sources: ScenePixels,
+    masks: MaskPixels | undefined,
+    view: ViewTransform,
+  ) {
+    const gl = this.gl;
+    const { width, height } = view;
+    const colors = new Float32Array(width * height * 4);
+    const hits = new Uint8Array(width * height * 4);
+    const ids = new Map(scene.items.map((n) => [n.id, this.hitIds.push(n.id)]));
+    const sample = surfaceSampler(plan, scene, sources, masks, view);
+    const gray = plan.steps.at(-1)?.op === "mask";
+    for (let y = 0; y < height; y++) {
+      let at = (height - 1 - y) * width * 4;
+      for (let x = 0; x < width; x++, at += 4) {
+        const { color, hit } = sample(x, y);
+        if (gray) {
+          colors.fill(color[3], at, at + 3);
+          colors[at + 3] = 1;
+        } else colors.set(color, at);
+        if (!hit) continue;
+        const id = ids.get(hit)!;
+        hits[at] = id;
+        hits[at + 1] = id >> 8;
+        hits[at + 2] = id >> 16;
+        hits[at + 3] = 255;
+      }
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.activeTexture(gl.TEXTURE0);
+    this.sampling(this.composite);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      0,
+      0,
+      width,
+      height,
+      gl.RGBA,
+      gl.FLOAT,
+      colors,
+    );
+    this.sampling(this.hits!);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      0,
+      0,
+      width,
+      height,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      hits,
+    );
+    if (gl.getError() !== gl.NO_ERROR)
+      throw new Error("无法上传高精度合成结果，请降低显示分辨率");
+  }
   draw(
     model: ProjectModel,
     sources: ScenePixels,
@@ -532,10 +696,13 @@ export class SceneRenderer {
     masks?: MaskPixels,
     pose?: Pose,
     frame?: ViewFrame,
+    previewTarget?: string,
+    only?: ReadonlySet<string>,
+    resolution = 1,
   ): ViewTransform {
     const gl = this.gl,
       canvas = this.canvas;
-    const ratio = Math.min(globalThis.devicePixelRatio || 1, 2);
+    const ratio = Math.min(globalThis.devicePixelRatio || 1, 2) * resolution;
     let width = Math.max(
       1,
       Math.round(canvas.clientWidth * ratio || canvas.width),
@@ -545,23 +712,45 @@ export class SceneRenderer {
       Math.round(canvas.clientHeight * ratio || canvas.height),
     );
     const scene = evaluateScene(model, pose);
-    const tree = layerTree(scene.items, model.groups);
-    const depth = isolationDepth(tree);
+    const plan = compositionPlan(
+      scene.items,
+      model.groups,
+      false,
+      previewTarget,
+      only,
+    );
+    const tree = plan ? [] : layerTree(scene.items, model.groups);
+    // Two nonzero 16-bit input alphas can intersect below the smallest
+    // representable half float. Never use half-float slots for object masks.
+    const fullPrecision = !!plan?.steps.some((s) => s.op === "mask");
+    const precise =
+      fullPrecision &&
+      plan &&
+      (needsDoublePrecision(plan, scene, sources) ||
+        (!this.floatBlend && scene.meshes.size > 0));
+    const depth = precise ? 0 : (plan?.slots ?? isolationDepth(tree));
     this.trimGroups(depth);
+    // Bound the live target bytes, or the work per frame for CPU evaluation.
+    const cost =
+      precise && plan
+        ? Math.max(2, plan.steps.length)
+        : (depth + 1) * (fullPrecision ? 20 / 12 : 1);
     const reduction = Math.min(
       1,
       Math.min(4096, this.maxTextureSize) / width,
       Math.min(4096, this.maxTextureSize) / height,
-      Math.sqrt(8_000_000 / (width * height * (depth + 1))),
+      Math.sqrt(8_000_000 / (width * height * cost)),
     );
     width = Math.max(1, Math.round(width * reduction));
     height = Math.max(1, Math.round(height * reduction));
-    const needsHits = scene.meshes.size > 0;
+    const needsHits = !!plan || scene.meshes.size > 0;
     if (
       width !== this.width ||
       height !== this.height ||
-      needsHits !== !!this.hits
+      needsHits !== !!this.hits ||
+      fullPrecision !== this.fullPrecision
     ) {
+      this.fullPrecision = fullPrecision;
       canvas.width = width;
       canvas.height = height;
       this.trimGroups(0);
@@ -778,7 +967,101 @@ export class SceneRenderer {
         }
       }
     };
-    drawNodes(tree, this.framebuffer, 0);
+    if (plan && precise) {
+      this.drawPrecise(plan, scene, sources, masks, transform);
+    } else if (plan) {
+      const p = this.compositionProgram;
+      this.bind(p);
+      for (const [name, unit] of [
+        ["coordinates", 2],
+        ["second", 3],
+        ["frontHits", 4],
+        ["backHits", 5],
+      ] as const)
+        gl.uniform1i(gl.getUniformLocation(p, name), unit);
+      // Allocate once per live slot, not once per source. A later smaller
+      // graph releases high slots through trimGroups just like legacy groups.
+      const slots = Array.from({ length: plan.slots }, (_, i) =>
+        this.groupTarget(i),
+      );
+      const unavailable = new Set<number>();
+      for (const step of plan.steps) {
+        const { node, out, op, a, b } = step;
+        gl.bindFramebuffer(
+          gl.FRAMEBUFFER,
+          out < 0 ? this.framebuffer : slots[out]!.framebuffer,
+        );
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        unavailable.delete(out);
+        if (op === "paint" && "assetId" in node) {
+          if (!node.visible || !node.opacity) continue;
+          const plane = activeMask(node)?.coverage;
+          if (
+            !sources.has(node.assetId) ||
+            (plane && !masks?.has(plane.hash.digest))
+          ) {
+            unavailable.add(out);
+            continue;
+          }
+          // A single rectangle has no overlapping faces to blend.
+          if (scene.meshes.has(node.id)) gl.enable(gl.BLEND);
+          else gl.disable(gl.BLEND);
+          drawLayer(node);
+          continue;
+        }
+        if (a < 0) continue;
+        // An unloaded source is not transparent: inversion must not reveal
+        // a layer while the source pixels are still being transferred.
+        if (unavailable.has(a) || unavailable.has(b)) {
+          unavailable.add(out);
+          if (op === "mask" || (op === "gate" && unavailable.has(b))) continue;
+        }
+        const first = slots[a]!,
+          second = slots[b] ?? first;
+        gl.disable(gl.BLEND);
+        this.bind(p);
+        this.sampling(first.texture);
+        gl.activeTexture(gl.TEXTURE3);
+        this.sampling(second.texture);
+        gl.activeTexture(gl.TEXTURE4);
+        this.sampling(first.hits!);
+        gl.activeTexture(gl.TEXTURE5);
+        this.sampling(second.hits!);
+        gl.activeTexture(gl.TEXTURE0);
+        const group = op === "gate" && !("assetId" in node);
+        if (group) {
+          if (!node.visible || node.opacity === 0) continue;
+          if (!this.bindMask(node, p, masks, used)) {
+            unavailable.add(out);
+            continue;
+          }
+        } else {
+          gl.uniform1f(gl.getUniformLocation(p, "maskDensity"), 0);
+          gl.uniform1i(gl.getUniformLocation(p, "coverageImage"), 0);
+        }
+        gl.uniform1f(
+          gl.getUniformLocation(p, "opacity"),
+          group ? node.opacity : 1,
+        );
+        gl.uniform1i(gl.getUniformLocation(p, "hasSecond"), b < 0 ? 0 : 1);
+        gl.uniform1i(
+          gl.getUniformLocation(p, "inverseInput"),
+          step.invert ? 1 : 0,
+        );
+        gl.uniform1i(gl.getUniformLocation(p, "useUnion"), step.union ? 1 : 0);
+        gl.uniform1i(
+          gl.getUniformLocation(p, "preview"),
+          out < 0 && op === "mask" ? 1 : 0,
+        );
+        gl.uniform1i(
+          gl.getUniformLocation(p, "operation"),
+          op === "over" ? 0 : op === "gate" ? 1 : 2,
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        if (gl.getError() !== gl.NO_ERROR)
+          throw new Error("对象遮罩合成失败，请缩小视口后重试");
+      }
+    } else drawNodes(tree, this.framebuffer, 0);
     for (const [key, texture] of this.textures)
       if (!used.has(key)) {
         gl.deleteTexture(texture);
@@ -789,7 +1072,12 @@ export class SceneRenderer {
     this.bind(this.output);
     this.sampling(this.composite);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
-    return { ...transform, scene };
+    return {
+      ...transform,
+      scene,
+      renderedHits: needsHits,
+      maskPreview: plan?.steps.at(-1)?.op === "mask",
+    };
   }
   pick(x: number, y: number): string | null {
     const gl = this.gl;
@@ -828,6 +1116,7 @@ export class SceneRenderer {
     this.textures.clear();
     this.trimGroups(0);
     gl.deleteProgram(this.groupProgram);
+    gl.deleteProgram(this.compositionProgram);
     gl.deleteProgram(this.meshProgram);
     gl.deleteProgram(this.indexed);
     gl.deleteTexture(this.hits);

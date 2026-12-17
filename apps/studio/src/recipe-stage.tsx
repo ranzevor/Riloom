@@ -23,9 +23,19 @@ function SharedControls({
   plan: RecipePlan;
   model: ProjectModel | undefined;
 }) {
-  if (!plan.sharedControls.length) return null;
+  if (!plan.sharedControls.length && !plan.maskTargets?.length) return null;
+  const nodes = [...(model?.groups ?? []), ...(model?.drawItems ?? [])];
+  const label = (id: string) => nodes.find((n) => n.id === id)?.name ?? id;
   return (
     <div className="recipe-sharing">
+      {plan.maskTargets?.map(({ targetId, sourceIds }) => (
+        <div key={"mask/" + targetId}>
+          <strong>对象遮罩 · {label(targetId)}</strong>
+          <span>
+            请检查 {sourceIds.map(label).join("、")} 变化后的可见范围。
+          </span>
+        </div>
+      ))}
       {plan.sharedControls.map(({ controllerId, drawingIds }) => (
         <div key={controllerId}>
           <strong>
@@ -124,6 +134,7 @@ export function EditStage({
     if (!drawing || !asset) return null;
     const item = { ...drawing, x: 0, y: 0, visible: true, opacity: 1 };
     delete item.mask;
+    delete item.objectMask;
     delete item.parentId;
     return {
       ...model,

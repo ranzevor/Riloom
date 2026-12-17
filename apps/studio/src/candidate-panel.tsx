@@ -45,7 +45,11 @@ const fields: Record<string, string> = {
   parentId: "所属分组",
   visible: "可见",
   opacity: "不透明度",
-  mask: "遮罩",
+  mask: "PSD 像素遮罩",
+  objectMask: "对象遮罩",
+  "objectMask.disabled": "停用对象遮罩",
+  "objectMask.combineMode": "遮罩合成方式",
+  "objectMask.inputs": "遮罩来源",
   "mask.left": "遮罩横坐标",
   "mask.top": "遮罩纵坐标",
   "mask.disabled": "停用遮罩",
@@ -64,7 +68,34 @@ const fields: Record<string, string> = {
   meshOrder: "网格顺序",
   controllerOrder: "控制顺序",
 };
-const fieldLabel = (d: CandidateDifference) =>
+function linkField(field: string, models: CandidateComparison["models"]) {
+  const match = /^objectMask\.(input|invert|disabled|alphaScope)\.(.+)$/.exec(
+    field,
+  );
+  if (!match) return field;
+  const labels: Record<string, string> = {
+    input: "来源",
+    invert: "反相",
+    disabled: "停用来源",
+    alphaScope: "透明度范围",
+  };
+  const id = match[2];
+  const source =
+    models &&
+    [models.current, models.candidate, models.base]
+      .flatMap((m) => [...(m.drawItems ?? []), ...(m.groups ?? [])])
+      .find((n) => n.id === id);
+  return (
+    "对象遮罩 · " +
+    labels[match[1]!] +
+    " · " +
+    (source ? source.name + " (" + id + ")" : id)
+  );
+}
+const fieldLabel = (
+  d: CandidateDifference,
+  models: CandidateComparison["models"],
+) =>
   d.positions
     ? d.base === null
       ? "新增位置"
@@ -77,7 +108,7 @@ const fieldLabel = (d: CandidateDifference) =>
           : d.current === null
             ? "恢复"
             : "替换"
-      : (fields[d.field] ?? d.field);
+      : (fields[d.field] ?? linkField(d.field, models));
 
 function Value({ value, empty }: { value: Json; empty: string }) {
   if (value === null) return <span className="diff-empty">{empty}</span>;
@@ -189,7 +220,7 @@ function Differences({
                 d.field === "formatVersion" &&
                 format !== undefined &&
                 format !== value;
-              const name = d.name + " · " + fieldLabel(d);
+              const name = d.name + " · " + fieldLabel(d, detail.models);
               const choose = (side: ConflictChoice["choice"]) =>
                 void session.choose({
                   kind: d.kind,
@@ -232,7 +263,7 @@ function Differences({
                 >
                   <th scope="row">
                     <small>
-                      {kinds[d.kind]} · {fieldLabel(d)}
+                      {kinds[d.kind]} · {fieldLabel(d, detail.models)}
                     </small>
                     {d.name}
                     <code title={d.objectId}>{d.objectId}</code>

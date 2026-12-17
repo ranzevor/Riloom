@@ -6,6 +6,8 @@ import {
   type ConflictChoice,
   type ProjectModel,
   type PixelMask,
+  type ObjectMask,
+  type MaskInput,
   RiloomError,
   maxDraftChanges,
 } from "@riloom/contracts";
@@ -50,6 +52,91 @@ type Select = (
 function hasMask(item: object): item is { mask: PixelMask } {
   return "mask" in item && !!item.mask;
 }
+function hasObjectMask(item: object): item is { objectMask: ObjectMask } {
+  return "objectMask" in item && !!item.objectMask;
+}
+
+function mergeObjectMask(
+  kind: Kind,
+  entry: Entry,
+  a: ObjectMask,
+  b: ObjectMask,
+  c: ObjectMask,
+  select: Select,
+): ObjectMask {
+  const { inputs: base, ...old } = a,
+    { inputs: current, ...now } = b,
+    { inputs: proposed, ...incoming } = c;
+  const fields = selectedFields(
+    kind,
+    entry,
+    old,
+    now,
+    incoming,
+    select,
+    "objectMask.",
+  );
+  const index = (list: MaskInput[]) =>
+    new Map(list.map((input) => [input.sourceId, input]));
+  const previous = index(base),
+    live = index(current),
+    next = index(proposed);
+  // Compare shared IDs in order, including a source added by both sides
+  // at different positions. Independent insertions don't move a shared ID.
+  const moved = (a: Map<string, MaskInput>, b: Map<string, MaskInput>) =>
+    !equal(
+      [...a.keys()].filter((id) => b.has(id)),
+      [...b.keys()].filter((id) => a.has(id)),
+    );
+  const distinct = [
+    ...new Set([...live.keys(), ...next.keys(), ...previous.keys()]),
+  ];
+  if (
+    moved(previous, live) ||
+    moved(previous, next) ||
+    moved(live, next) ||
+    distinct.every((id) => previous.has(id) && (!live.has(id) || !next.has(id)))
+  ) {
+    return {
+      ...fields,
+      inputs: select(kind, entry, "objectMask.inputs", base, current, proposed)
+        ? proposed
+        : current,
+    };
+  }
+  const inputs = new Map(live);
+  for (const id of distinct) {
+    const from = previous.get(id),
+      left = live.get(id),
+      right = next.get(id);
+    if (from && left && right) {
+      const choose: Select = (k, o, key, ...values) =>
+        select(k, o, "objectMask." + key + "." + id, ...values);
+      inputs.set(id, selectedFields(kind, entry, from, left, right, choose));
+    } else if (
+      select(kind, entry, "objectMask.input." + id, from, left, right)
+    ) {
+      if (right) inputs.set(id, right);
+      else inputs.delete(id);
+    }
+  }
+  // Insert new sources next to their proposed neighbours without losing
+  // concurrently added sources. Invalid combinations are caught on replay.
+  const ordered = current.map((i) => i.sourceId).filter((id) => inputs.has(id));
+  for (const [i, input] of proposed.entries()) {
+    if (!inputs.has(input.sourceId) || live.has(input.sourceId)) continue;
+    const after = proposed
+      .slice(i + 1)
+      .find((x) => live.has(x.sourceId) && inputs.has(x.sourceId));
+    ordered.splice(
+      after ? ordered.indexOf(after.sourceId) : ordered.length,
+      0,
+      input.sourceId,
+    );
+  }
+  return { ...fields, inputs: ordered.map((id) => inputs.get(id)!) };
+}
+
 function selectedFields<T extends object>(
   kind: Kind,
   entry: Entry,
@@ -67,6 +154,20 @@ function selectedFields<T extends object>(
   }) as (keyof T & string)[]) {
     if (field === "id") continue;
     if (
+      field === "objectMask" &&
+      hasObjectMask(base) &&
+      hasObjectMask(current) &&
+      hasObjectMask(candidate)
+    ) {
+      result[field] = mergeObjectMask(
+        kind,
+        entry,
+        base.objectMask,
+        current.objectMask,
+        candidate.objectMask,
+        select,
+      ) as T[typeof field];
+    } else if (
       field === "mask" &&
       hasMask(base) &&
       hasMask(current) &&

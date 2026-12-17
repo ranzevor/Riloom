@@ -1,4 +1,10 @@
-import { geometryFormat, openingFormat } from "@riloom/contracts";
+import { compositionPlan } from "./composition.js";
+export * from "./composition.js";
+import {
+  geometryFormat,
+  openingFormat,
+  objectMaskFormat,
+} from "@riloom/contracts";
 import { replaceGeometry, validateGeometry } from "./geometry.js";
 export * from "./geometry.js";
 export * from "./keyforms.js";
@@ -270,12 +276,25 @@ export function validateModel(model: ProjectModel): void {
     let parentId = group.parentId;
     while (parentId) {
       const parent = groups.get(parentId);
-      if (!parent || ancestors.has(parentId) || ancestors.size >= maxGroupDepth)
+      if (
+        !parent ||
+        ancestors.has(parentId) ||
+        ancestors.size >= maxGroupDepth
+      ) {
+        const chain = [...ancestors, parentId];
+        const reason = !parent
+          ? "缺少父级分组"
+          : ancestors.has(parentId)
+            ? "分组形成循环"
+            : `分组嵌套超过 ${maxGroupDepth} 层`;
         throw new RiloomError(
           "INVALID_INPUT",
-          `分组“${group.name}”的父级缺失、循环或嵌套超过 ${maxGroupDepth} 层`,
-          { objectId: group.id, parentId },
+          reason +
+            "：" +
+            chain.map((id) => groups.get(id)?.name ?? id).join(" → "),
+          { objectId: group.id, parentId, chain, changes: [] },
         );
+      }
       ancestors.add(parentId);
       parentId = parent.parentId;
     }
@@ -316,6 +335,13 @@ export function validateModel(model: ProjectModel): void {
       throw new RiloomError("INVALID_INPUT", "参数标识重复");
     ids.add(parameter.id);
   }
+  if (
+    model.formatVersion < objectMaskFormat &&
+    (model.groups?.some((g) => g.objectMask) ||
+      model.drawItems?.some((d) => d.objectMask))
+  )
+    throw new RiloomError("INVALID_INPUT", "对象遮罩需要更新工程格式");
+  compositionPlan(model.drawItems ?? [], model.groups, true);
   validateGeometry(model);
 }
 // Both replay and integration use the features of each operation, even if the
@@ -332,10 +358,12 @@ export function requiredFormat(change: Change): ProjectModel["formatVersion"] {
       return change.after.psdLayer === undefined ? "1.1.0" : "1.2.0";
     case "addGroup":
     case "updateGroup":
+      if (change.after.objectMask) return objectMaskFormat;
       if (change.after.document?.profile) return "1.4.0";
       return change.after.mask ? "1.3.0" : "1.2.0";
     case "addDrawItem":
     case "updateDrawItem":
+      if (change.after.objectMask) return objectMaskFormat;
       if (change.after.mask) return "1.3.0";
       return change.after.parentId === undefined ? "1.1.0" : "1.2.0";
     case "removeGroup":
@@ -370,6 +398,12 @@ export function replayChanges(
     if (change.type === "setFormat") {
       if (model.formatVersion !== change.before)
         throw new RiloomError("REVISION_CONFLICT", "工程格式已变化");
+      if (
+        change.after < objectMaskFormat &&
+        (model.groups?.some((g) => g.objectMask) ||
+          model.drawItems?.some((d) => d.objectMask))
+      )
+        throw new RiloomError("INVALID_INPUT", "工程仍包含对象遮罩");
       if (change.after < openingFormat && model.assets?.some((a) => a.opening))
         throw new RiloomError("INVALID_INPUT", "工程仍包含衣口分层素材");
       if (change.after >= geometryFormat) {
@@ -599,35 +633,4 @@ export function changeBlobs(changes: Change[]): BlobRef[] {
         return [];
     }
   });
-}
-export function orderedDrawItems<
-  T extends Pick<DrawItem, "drawOrder" | "orderToken">,
->(items: readonly T[]): T[] {
-  return [...items].sort(
-    (a, b) =>
-      a.drawOrder - b.drawOrder ||
-      (a.orderToken < b.orderToken ? -1 : a.orderToken > b.orderToken ? 1 : 0),
-  );
-}
-export type LayerNode = DrawItem | (LayerGroup & { children: LayerNode[] });
-export function layerTree(
-  drawings: readonly DrawItem[],
-  groups: readonly LayerGroup[] = [],
-): LayerNode[] {
-  const nodes = new Map(
-    groups.map((group) => [
-      group.id,
-      { ...group, children: [] as LayerNode[] },
-    ]),
-  );
-  const roots: LayerNode[] = [];
-  for (const node of orderedDrawItems<LayerNode>([
-    ...nodes.values(),
-    ...drawings,
-  ])) {
-    const siblings = node.parentId ? nodes.get(node.parentId)?.children : roots;
-    if (!siblings) throw new RiloomError("INVALID_INPUT", "图层父级不存在");
-    siblings.push(node);
-  }
-  return roots;
 }

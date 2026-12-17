@@ -19,7 +19,7 @@ Riloom 面向角色美术、模型制作者和自动化工具开发者，将分�
 <a id="status"></a>
 ## 当前阶段
 
-当前推进 **M2 素材与自由制作**。已实现工程创建、PNG 与 8 位 RGB 分层 PSD 导入、ICC 色彩管理、像素与嵌套分组遮罩、分组视口、全画框 PNG 补画往返、网格和 UV 编辑、重布网、旋转与变形笼、多轴关键形、衣口分层与动态遮挡检查、个人工位配方与多部件批量制作、草稿保存、候选对比与冲突处理、候选应用、共享撤销重做、保存重开及工程备份恢复。Studio、MCP、CLI 和 SDK 共用本地工作区服务。
+当前推进 **M2 素材与自由制作**。已实现工程创建、PNG 与 8 位 RGB 分层 PSD 导入、ICC 色彩管理、像素与嵌套分组遮罩、自由分组与动态对象遮罩、全画框 PNG 补画往返、网格和 UV 编辑、重布网、旋转与变形笼、多轴关键形、衣口分层与动态遮挡检查、个人工位配方与多部件批量制作、草稿保存、候选对比与冲突处理、候选应用、共享撤销重做、保存重开及工程备份恢复。Studio、MCP、CLI 和 SDK 共用本地工作区服务。
 
 首版按“工程底座 → 自由制作 → 表现与返修 → 原生适配与独立交付”推进。各阶段的范围和完成条件见[实施路线图](docs/project/roadmap.md)。
 
@@ -52,6 +52,8 @@ pnpm start -- studio --workspace ./.local/workspace
 带 ICC 配置的素材保留原文件和解码像素。选中图层后，可在“比较颜色通道”中查看原始值与 sRGB 工作副本。遇到超色域素材，先查看受影响的图层和像素范围，再选择取消或“裁切到 sRGB 并预览”。[颜色处理与命令参数](docs/reference/commands-and-tasks.md#color-import)
 
 选择“纸舟”的“船帆”，打开“网格与控制”。创建网格并拖动顶点，在“控制”中添加旋转或变形笼。添加参数后，可为顶点位移创建关键形，逐个定位键位并调整形状。拖动预览滑杆查看插值，对照原稿后应用草稿。[几何制作步骤](docs/design/studio.md#geometry-workflow) · [几何命令和 SDK](docs/reference/commands-and-tasks.md#geometry-commands)
+
+打开[纸舟](tests/fixtures/paper-boat.psd)，选择“水纹”后点“分组与遮罩”。将垂直位置改为 80，目标分组选择“纸舟”，点“移入目标”。选择“船帆”作为遮罩源并点“添加来源”。水纹只在帆面内显示。船帆已有摆动关键形时，拖动预览参数即可观察裁切边缘移动。[图层与遮罩操作](docs/design/studio.md#layers-workflow) · [命令和 SDK](docs/reference/commands-and-tasks.md#layers-commands)
 
 批量制作时，选中已应用的“船帆”，打开“工位配方”，再加入“灯芯”。把灯芯的幅度倍数设为 0.5，保存配方并检查计划。运行后拖动“摆动”滑杆，观察两处旋转角度的差别。选择“比较与应用”后可整批应用，撤销一次还原两处。换工程后也能重新绑定绘画。[配方操作](docs/design/studio.md#recipe-workflow) · [命令和 SDK](docs/reference/commands-and-tasks.md#recipe-commands)
 

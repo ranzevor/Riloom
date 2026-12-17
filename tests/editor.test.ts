@@ -87,6 +87,32 @@ async function savedBoatReorder() {
   return { f, editor, projectId, sail, lamp };
 }
 describe("Studio editing", () => {
+  it("keeps layer history on failed import and never replays it across a successful import", async () => {
+    const { editor, f, projectId, base } = await openPaperBoat();
+    const id = base.drawItems![0]!.id;
+    expect(editor.editLayers({ op: "setLayer", id, name: "标记" })).toBe(true);
+    expect(editor.editLayers({ op: "setLayer", id, opacity: 0.25 })).toBe(true);
+    editor.navigateLayers("undo");
+    await editor.importPng("无效", "AAAA");
+    expect(editor.getSnapshot().error).toBeTruthy();
+    expect(editor.canUndoLayers).toBe(true);
+    expect(editor.canRedoLayers).toBe(true);
+    await editor.importPng(
+      "帆影",
+      colorPng([2, 2, 3, 1, 0, 7, 6, 0], []).toString("base64"),
+    );
+    expect(editor.getSnapshot().error).toBeNull();
+    expect(editor.canUndoLayers).toBe(false);
+    expect(editor.canRedoLayers).toBe(false);
+    editor.navigateLayers("undo");
+    editor.navigateLayers("redo");
+    await editor.apply();
+    const saved = f.project(projectId).model;
+    expect(saved.drawItems).toHaveLength(base.drawItems!.length + 1);
+    expect(saved.drawItems!.find((d) => d.id === id)?.name).toBe("标记");
+    expect(saved.drawItems!.some((d) => d.name === "帆影")).toBe(true);
+  });
+
   it.each(["finish", "cancel"])(
     "follows an earlier resumed paint job through %s",
     async (action) => {

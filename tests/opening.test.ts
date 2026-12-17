@@ -963,6 +963,68 @@ it.each([1, 0.5, 0.125])(
   },
 );
 
+it("checks the second application of an object mask even when a fold preserves face order", () => {
+  const { f, projectId, state, fabric, body, recipe, prepare } = setup(
+    false,
+    true,
+  );
+  const mask = {
+    combineMode: "intersect" as const,
+    inputs: [{ sourceId: body.id }],
+  };
+  f.apply(projectId, [
+    { type: "setFormat", before: state().model.formatVersion, after: "1.8.0" },
+    { type: "addParameter", after: parameter("bend") },
+    {
+      type: "updateDrawItem",
+      before: fabric,
+      after: { ...fabric, objectMask: mask },
+    },
+  ]);
+  const mesh = gridMesh(state().model, fabric.id, "cloth", 3, 2);
+  mesh.keyforms = [
+    keyed(
+      "fold",
+      "vertices",
+      [0, 1],
+      [Array(12).fill(0), [0, 0, 0, 0, -4, 0, 0, 0, 0, 0, -4, 0]],
+    ),
+  ];
+  f.apply(
+    projectId,
+    prepareGeometry(state().model, [{ op: "replaceMesh", mesh }]).changes,
+  );
+  const folded = { ...recipe, sampling: { poses: [{ bend: 1 }] } };
+  const setOpacity = (opacity: number) =>
+    f.apply(projectId, [
+      {
+        type: "updateDrawItem",
+        before: state().model.drawItems!.find((d) => d.id === body.id)!,
+        after: { ...body, opacity },
+      },
+    ]);
+  success(f.execute(prepare(folded)));
+  setOpacity(0.5);
+  const original = state();
+  const failure = f.execute(prepare(folded));
+  expect(failure).toMatchObject({
+    error: {
+      code: "INVALID_INPUT",
+      details: {
+        objectId: fabric.id,
+        complete: false,
+        pose: { bend: 1 },
+        before: [0, 0, expect.closeTo(1), 0.5],
+        after: [expect.closeTo(0.6125, 3), 0, expect.closeTo(0.836, 3), 0.75],
+      },
+    },
+    result: { changes: [] },
+  });
+  expect(state().model).toEqual(original.model);
+  setOpacity(0);
+  success(f.execute(prepare(folded)));
+});
+
 it("reports explicit path dependencies, avoids clamping requested poses and lists missing adaptive probes once", () => {
   const { f, projectId, recipe, prepare, scope, source, get } = setup();
   const p = { ...parameter("extra"), min: 0, max: 1 };
@@ -1125,4 +1187,86 @@ it("shares an exact decimal midpoint with its nearest-key transition on forward 
       ),
     ).toBe(true);
   }
+});
+
+it("keeps both opening surfaces connected to the same external mask and rechecks that source", () => {
+  const {
+    f,
+    state,
+    projectId,
+    body,
+    fabric,
+    prepare,
+    apply,
+    get,
+    history,
+    source,
+    scope,
+  } = setup();
+  const stencil = {
+    ...body,
+    id: "stencil",
+    name: "窗格",
+    orderToken: "stencil",
+    drawOrder: 7,
+  };
+  const mask = {
+    combineMode: "intersect" as const,
+    inputs: [{ sourceId: stencil.id }],
+  };
+  f.apply(projectId, [
+    { type: "setFormat", before: state().model.formatVersion, after: "1.8.0" },
+    { type: "addDrawItem", after: stencil },
+    {
+      type: "updateDrawItem",
+      before: fabric,
+      after: { ...fabric, objectMask: mask },
+    },
+  ]);
+  f.apply(
+    projectId,
+    prepareGeometry(state().model, [
+      {
+        op: "grid",
+        meshId: "cloth",
+        drawItemId: fabric.id,
+        columns: 2,
+        rows: 2,
+      },
+    ]).changes,
+  );
+  const draft = success(f.execute(prepare())).result.draft as Draft;
+  f.apply(projectId, [
+    {
+      type: "updateDrawItem",
+      before: stencil,
+      after: { ...stencil, opacity: 0.5 },
+    },
+  ]);
+  expect(get(draft).sourceChanges).toContain("衣料对象遮罩和来源");
+  expect(
+    f.execute(
+      openingPrepareRequest({
+        ...scope(),
+        ...source(),
+        reuse: { draftId: draft.draftId, draftVersion: draft.draftVersion },
+      }),
+    ),
+  ).toMatchObject({
+    error: { code: "REVISION_CONFLICT" },
+    result: { changes: [] },
+  });
+  const before = state();
+  const next = success(f.execute(prepare())).result.draft as Draft;
+  success(apply(next));
+  f.reopen();
+  const after = state();
+  expect(after.model.formatVersion).toBe("1.8.0");
+  for (const id of [fabric.id, next.opening!.backId]) {
+    expect(after.model.drawItems!.find((d) => d.id === id)!.objectMask).toEqual(
+      mask,
+    );
+  }
+  history("undo");
+  expect(state().model).toEqual(before.model);
 });

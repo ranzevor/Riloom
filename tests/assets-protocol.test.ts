@@ -23,6 +23,8 @@ import {
   candidateApplyRequest,
   type CandidateComparison,
   geometryPrepareRequest,
+  layersPrepareRequest,
+  layersSampleRequest,
   openingPrepareRequest,
   openingReviewRequest,
   openingApplyRequest,
@@ -1302,3 +1304,168 @@ it("T14 shares the workspace library, pinned input, worker receipt and resulting
   expect(applied.model).toEqual(detail.models!.candidate);
   expect(applied.revision).toBe(base.revision + 1);
 }, 60000);
+
+it("shares group edits, object coverage, picking, replay and one undo group between CLI, MCP, SDK and Studio", async () => {
+  const { client, mcp, projectId, state, directory } = await setup();
+  const cli = cliEntry(directory, projectId),
+    http = await browserCommands(client);
+  const scope = {
+    projectId,
+    expectedStorageGeneration: state.storageGeneration,
+  };
+  const imported = success(
+    await client.execute(
+      artworkImportRequest({
+        ...scope,
+        requestId: randomUUID(),
+        expectedDraftVersion: 0,
+        format: "psd",
+        name: "双层窗",
+        source: readFileSync("tests/fixtures/masked-window.psd"),
+      }),
+    ),
+  ).result;
+  const draft = imported.draft as Draft,
+    drawings = imported.drawings as DrawItem[];
+  const bottom = drawings.find((d) => d.name === "底色")!,
+    blue = drawings.find((d) => d.name === "蓝光")!;
+  const args = {
+    expectedStorageGeneration: scope.expectedStorageGeneration,
+    draftId: draft.draftId,
+    editorId: draft.editorId,
+    expectedDraftVersion: draft.draftVersion,
+    baseRevision: state.revision,
+    baseStateHash: state.stateHash,
+    edits: [
+      {
+        op: "createGroup" as const,
+        id: "cut",
+        name: "底片",
+        parentId: bottom.parentId!,
+        members: [bottom.id],
+      },
+      { op: "setLayer" as const, id: "cut", opacity: 0.5 },
+      {
+        op: "setObjectMask" as const,
+        id: blue.id,
+        mask: {
+          combineMode: "intersect" as const,
+          inputs: [{ sourceId: "cut" }],
+        },
+      },
+    ],
+  };
+  const input = path.join(directory, "layers.json");
+  writeFileSync(input, JSON.stringify(args));
+  const requestId = randomUUID();
+  const receipt = success(
+    await cli([
+      "layers",
+      "prepare",
+      "--input",
+      input,
+      "--request-id",
+      requestId,
+    ]),
+  );
+  const replay = layersPrepareRequest({ ...args, projectId, requestId });
+  expect(success(await client.execute(replay))).toEqual(receipt);
+  const { command, ...params } = replay;
+  expect(
+    (await mcp.callTool({ name: command, arguments: params }))
+      .structuredContent,
+  ).toEqual(receipt);
+  const version = (receipt.result.draft as Draft).draftVersion;
+  const sample = {
+    x: 46.5,
+    y: 22.5,
+    targetId: blue.id,
+    draftId: draft.draftId,
+    draftVersion: version,
+  };
+  const { command: query, ...body } = layersSampleRequest({
+    ...sample,
+    projectId,
+    requestId: randomUUID(),
+  });
+  const preview = (await mcp.callTool({ name: query, arguments: body }))
+    .structuredContent as unknown as Receipt;
+  expect(success(preview).result).toMatchObject({
+    coverage: 0.5,
+    drawingId: blue.id,
+    draftVersion: version,
+  });
+  writeFileSync(input, JSON.stringify(sample));
+  expect(
+    success(await cli(["layers", "sample", "--input", input])).result,
+  ).toEqual(preview.result);
+  const loop = await client.execute(
+    layersPrepareRequest({
+      ...args,
+      ...scope,
+      expectedDraftVersion: version,
+      requestId: randomUUID(),
+      edits: [
+        {
+          op: "setObjectMask",
+          id: "cut",
+          mask: { combineMode: "union", inputs: [{ sourceId: blue.id }] },
+        },
+      ],
+    }),
+  );
+  expect(loop).toMatchObject({
+    status: "failed",
+    error: { code: "INVALID_INPUT" },
+    result: { changes: [] },
+  });
+  const response = await http(
+    request(
+      "riloom.project.apply",
+      {
+        draftId: draft.draftId,
+        candidateId: (receipt.result.candidate as Candidate).candidateId,
+      },
+      {
+        ...scope,
+        expectedDraftVersion: version,
+        expectedRevision: state.revision,
+        expectedStateHash: state.stateHash,
+      },
+    ),
+  );
+  const applied = success((await response.json()) as Receipt).result
+    .project as ProjectState;
+  expect(applied.revision).toBe(state.revision + 1);
+  const read = success(
+    await client.execute(
+      layersSampleRequest({
+        projectId,
+        requestId: randomUUID(),
+        x: sample.x,
+        y: sample.y,
+        targetId: blue.id,
+      }),
+    ),
+  );
+  expect(read.result).toMatchObject({
+    coverage: 0.5,
+    drawingId: blue.id,
+    rgba: preview.result.rgba,
+  });
+  const undo = success(
+    await client.execute(
+      request(
+        "riloom.project.undo",
+        { undoGroupId: applied.undoGroupId },
+        {
+          ...scope,
+          expectedHistoryVersion: applied.historyVersion,
+          expectedStateHash: applied.stateHash,
+          expectedRevision: applied.revision,
+        },
+      ),
+    ),
+  );
+  expect((undo.result.project as ProjectState).model).toEqual(state.model);
+});

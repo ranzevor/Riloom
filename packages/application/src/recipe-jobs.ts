@@ -14,7 +14,13 @@ import {
   type RecipeRunArgs,
   type RecipeSource,
 } from "@riloom/contracts";
-import { canonicalJson, changeBlobs, replayChanges } from "@riloom/core";
+import {
+  canonicalJson,
+  changeBlobs,
+  replayChanges,
+  enabledInputs,
+  maskScope,
+} from "@riloom/core";
 import { planRecipe } from "@riloom/plugin-api";
 import {
   type RecipeOutput,
@@ -35,6 +41,31 @@ import {
   verifyRecipeMeasurements,
 } from "./recipe-results.js";
 import { publishCandidate } from "./comparison.js";
+
+function planWithMasks(...args: Parameters<typeof planRecipe>) {
+  const plan = planRecipe(...args);
+  const [recipe, bindings, model] = args;
+  const changes = new Set(
+    plan.operations.flatMap((op) => {
+      if (
+        recipe.steps.find((s) => s.id === op.stepId)?.station === "check.pose"
+      )
+        return [];
+      return [bindings.find((b) => b.partId === op.partId)!.drawingId];
+    }),
+  );
+  for (const { drawingIds } of plan.sharedControls)
+    for (const id of drawingIds) changes.add(id);
+  if (changes.size)
+    for (const n of [...(model.groups ?? []), ...(model.drawItems ?? [])]) {
+      if (!enabledInputs(n.objectMask).length) continue;
+      const scope = maskScope(model, [n.id]);
+      const sourceIds = [...changes].filter((id) => scope.local.has(id));
+      if (sourceIds.length)
+        (plan.maskTargets ??= []).push({ targetId: n.id, sourceIds });
+    }
+  return plan;
+}
 
 export function recipePlan(
   workspace: WorkspacePersistence,
@@ -68,7 +99,7 @@ export function recipePlan(
     revision: state.revision,
     stateHash: state.stateHash,
   };
-  return { source, plan: planRecipe(saved.recipe, bindings, state.model) };
+  return { source, plan: planWithMasks(saved.recipe, bindings, state.model) };
 }
 
 function persist(
@@ -315,7 +346,7 @@ export function checkRecipeRecord(
     job.attempts < 0 ||
     job.attempts > 3 ||
     job.leaseEpoch !== job.attempts ||
-    canonicalJson(planRecipe(recipe, source.bindings, base)) !==
+    canonicalJson(planWithMasks(recipe, source.bindings, base)) !==
       canonicalJson(job.plan)
   )
     invalid();

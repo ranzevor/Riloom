@@ -57,6 +57,8 @@
             "contracts",
             "core",
             "image",
+            "authoring",
+            "evaluation",
             "application",
             "storage",
             "adapters/psd",
@@ -218,11 +220,20 @@
       "designDocuments": [
         "docs/reference/authoring-and-evaluation.md",
         "docs/reference/project-format.md",
+        "docs/reference/commands-and-tasks.md",
         "docs/design/studio.md"
       ],
       "plannedModules": [
+        "contracts",
+        "core",
+        "authoring",
         "evaluation",
-        "renderer"
+        "renderer",
+        "application",
+        "apps/studio",
+        "apps/cli",
+        "apps/mcp",
+        "sdk"
       ],
       "acceptanceIds": [
         "T08"

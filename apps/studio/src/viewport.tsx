@@ -1,3 +1,4 @@
+import { Inspection } from "./inspection.js";
 import { createPortal } from "react-dom";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -23,7 +24,10 @@ export function Viewport({
   focusPoints,
   controlsHost,
   previewBuffers,
+  previewTarget,
+  only,
   onPick,
+  inspection = false,
   label = "模型画布",
 }: {
   model: ProjectModel;
@@ -33,9 +37,12 @@ export function Viewport({
   overlay?: (view: ViewTransform) => ReactNode;
   pose?: Pose;
   controlsHost?: HTMLElement | null;
+  previewTarget?: string | undefined;
+  only?: ReadonlySet<string> | undefined;
   previewBuffers?: ReadonlyMap<string, Uint8Array> | undefined;
   focusPoints?: (view: ViewTransform) => Iterable<[number, number]>;
   onPick?: (id: string) => void;
+  inspection?: boolean;
   label?: string;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -59,10 +66,33 @@ export function Viewport({
   const [renderError, setRenderError] = useState<string | null>(null);
   const error = loadError ?? renderError;
   const [zoom, setZoom] = useState(1);
+  const [resolution, setResolution] = useState(1);
+  const [retry, setRetry] = useState(0);
+  const [inspect, setInspect] = useState(false);
   const [frame, setFrame] = useState<ViewFrame>();
   const [view, setView] = useState<ViewTransform | null>(null);
-  const scene = useRef({ model, images, zoom, buffers, pose, frame });
-  scene.current = { model, images, zoom, buffers, pose, frame };
+  const scene = useRef({
+    model,
+    images,
+    zoom,
+    buffers,
+    pose,
+    frame,
+    previewTarget,
+    only,
+    resolution,
+  });
+  scene.current = {
+    model,
+    images,
+    zoom,
+    buffers,
+    pose,
+    frame,
+    previewTarget,
+    only,
+    resolution,
+  };
   useEffect(() => {
     let active = true;
     const references = new Map(
@@ -132,6 +162,9 @@ export function Viewport({
             current.buffers,
             current.pose,
             current.frame,
+            current.previewTarget,
+            current.only,
+            current.resolution,
           ),
         );
         setRenderError(null);
@@ -146,6 +179,7 @@ export function Viewport({
       event.preventDefault();
       renderer.current?.dispose();
       renderer.current = null;
+      setView(null);
       setRenderError("图形上下文已丢失，正在等待恢复");
     };
     const restored = () => {
@@ -164,12 +198,22 @@ export function Viewport({
       renderer.current?.dispose();
       renderer.current = null;
     };
-  }, [model.projectId]);
+  }, [model.projectId, retry]);
   useEffect(() => {
     if (renderer.current) {
       try {
         setView(
-          renderer.current.draw(model, images, zoom, buffers, pose, frame),
+          renderer.current.draw(
+            model,
+            images,
+            zoom,
+            buffers,
+            pose,
+            frame,
+            previewTarget,
+            only,
+            resolution,
+          ),
         );
         setRenderError(null);
       } catch (reason) {
@@ -179,7 +223,17 @@ export function Viewport({
         );
       }
     }
-  }, [model, images, zoom, buffers, pose, frame]);
+  }, [
+    model,
+    images,
+    zoom,
+    buffers,
+    pose,
+    frame,
+    previewTarget,
+    only,
+    resolution,
+  ]);
   const item = model.drawItems?.find((drawing) => drawing.id === selected);
   const asset = model.assets?.find((source) => source.id === item?.assetId);
   function focus() {
@@ -218,8 +272,30 @@ export function Viewport({
     highlightedFace === undefined
       ? undefined
       : mesh?.triangles[highlightedFace];
+  const loaded =
+    !loadError && masksReady && images.size === (assets?.length ?? 0);
   const tools = (
     <div className="viewport-controls">
+      {(inspection || renderError || resolution !== 1) && (
+        <>
+          <select
+            aria-label="显示分辨率"
+            disabled={inspect}
+            value={resolution}
+            onChange={(e) => setResolution(Number(e.target.value))}
+          >
+            <option value="1">分辨率 1×</option>
+            <option value="0.5">分辨率 ½</option>
+            <option value="0.25">分辨率 ¼</option>
+          </select>
+          <button
+            disabled={!loaded || inspect}
+            onClick={() => setInspect(true)}
+          >
+            离线检查
+          </button>
+        </>
+      )}
       {focusPoints && (
         <button
           aria-label="聚焦选中对象"
@@ -270,20 +346,15 @@ export function Viewport({
       <canvas
         ref={canvas}
         aria-label={label}
-        data-ready={
-          !!view &&
-          !error &&
-          masksReady &&
-          images.size === (assets?.length ?? 0)
-        }
+        data-ready={!!view && !error && loaded}
         onPointerDown={(event) => {
-          if (!view) return;
+          if (!view || view.maskPreview) return;
           const bounds = event.currentTarget.getBoundingClientRect();
           if (!bounds.width || !bounds.height) return;
           const x = ((event.clientX - bounds.left) * view.width) / bounds.width;
           const y =
             ((event.clientY - bounds.top) * view.height) / bounds.height;
-          const id = view.scene?.meshes.size
+          const id = view.renderedHits
             ? renderer.current?.pick(x, y)
             : hitTest(
                 model.drawItems ?? [],
@@ -301,7 +372,7 @@ export function Viewport({
         }}
       />
       {view && overlay?.(view)}
-      {view && item && asset && !overlay && (
+      {view && !view.maskPreview && item && asset && !overlay && (
         <svg
           className="selection-overlay"
           viewBox={`0 0 ${view.width} ${view.height}`}
@@ -353,9 +424,18 @@ export function Viewport({
           )}
         </svg>
       )}
+      {inspect && loaded && (
+        <Inspection
+          {...{ model, images, buffers, pose, previewTarget, only }}
+          close={() => setInspect(false)}
+        />
+      )}
       {error && (
         <p className="viewport-message" role="alert">
           {error}
+          {renderError && !loadError && (
+            <button onClick={() => setRetry((t) => t + 1)}>重建视口</button>
+          )}
           {loadError && (
             <button onClick={() => setLoadAttempt((attempt) => attempt + 1)}>
               重新加载素材
