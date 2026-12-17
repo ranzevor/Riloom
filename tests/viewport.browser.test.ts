@@ -2016,7 +2016,7 @@ it("uses indexed WebGL triangles and falls back to exact addresses for vertices 
   }
 });
 
-async function otherEdit(
+async function otherCandidate(
   client: RiloomClient,
   before: ProjectState,
   changes: Change[],
@@ -2052,11 +2052,23 @@ async function otherEdit(
       ),
     ),
   ).result.candidate as Candidate;
+  return { draftScope, candidate, draftId: draft.draftId };
+}
+async function otherEdit(
+  client: RiloomClient,
+  before: ProjectState,
+  changes: Change[],
+) {
+  const { draftScope, candidate, draftId } = await otherCandidate(
+    client,
+    before,
+    changes,
+  );
   success(
     await client.execute(
       request(
         "riloom.project.apply",
-        { draftId: draft.draftId, candidateId: candidate.candidateId },
+        { draftId, candidateId: candidate.candidateId },
         {
           ...draftScope,
           expectedRevision: before.revision,
@@ -2066,7 +2078,7 @@ async function otherEdit(
     ),
   );
 }
-it("S1 carries a joint pose, selection and camera through editing, masks, opening inspection and reload", async () => {
+async function wingStudio() {
   const { page, projectId, client } = await setup();
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
@@ -2087,6 +2099,33 @@ it("S1 carries a joint pose, selection and camera through editing, masks, openin
   );
   const start = await read();
   const [inner, tip] = start.model.drawItems!;
+  return {
+    page,
+    client,
+    projectId,
+    button,
+    canvas,
+    read,
+    errors,
+    start,
+    inner: inner!,
+    tip: tip!,
+  };
+}
+
+it("S1 carries a joint pose, selection and camera through editing, masks, opening inspection and reload", async () => {
+  const {
+    page,
+    client,
+    projectId,
+    button,
+    canvas,
+    read,
+    errors,
+    start,
+    inner,
+    tip,
+  } = await wingStudio();
   const axes = ["展翼", "发光"].map((name, i) => ({
     ...parameter("wing" + i, name),
     min: 0,
@@ -2095,8 +2134,8 @@ it("S1 carries a joint pose, selection and camera through editing, masks, openin
     value: 0,
   }));
   const geometry = prepareGeometry({ ...start.model, parameters: axes }, [
-    { op: "grid", drawItemId: inner!.id, meshId: "inner", columns: 2, rows: 2 },
-    { op: "grid", drawItemId: tip!.id, meshId: "tip", columns: 2, rows: 2 },
+    { op: "grid", drawItemId: inner.id, meshId: "inner", columns: 2, rows: 2 },
+    { op: "grid", drawItemId: tip.id, meshId: "tip", columns: 2, rows: 2 },
     {
       op: "setKeyform",
       id: "inner",
@@ -2150,9 +2189,14 @@ it("S1 carries a joint pose, selection and camera through editing, masks, openin
       commandVersion: "1.1.0",
     }),
   ).result;
-  expect(point.drawingId).toBe(inner!.id);
+  expect(point.drawingId).toBe(inner.id);
   expect(point.rgba).toEqual([0, 0, expect.closeTo(1, 6), 0.5]);
   const blue = [0, 0, expect.closeTo(0.5, 3), expect.closeTo(0.5, 3)];
+  // The first WebGL readback can still be in flight after assets are ready.
+  const posedPixel = (label = "模型画布") =>
+    expect
+      .poll(() => samplePixel(page, 178, 128, 1.25, label), { timeout: 10000 })
+      .toEqual(blue);
   await expect.poll(() => samplePixel(page, 128, 128)).toEqual(blue);
   await button("暂看原值").click();
   await expect.poll(() => samplePixel(page, 128, 128)).toEqual([1, 0, 0, 1]);
@@ -2171,9 +2215,7 @@ it("S1 carries a joint pose, selection and camera through editing, masks, openin
   await canvas("几何预览画布").waitFor();
   expect(await page.getByLabel("展翼 预览").inputValue()).toBe("1");
   expect(await button("适合画布").textContent()).toBe("125%");
-  await expect
-    .poll(() => samplePixel(page, 178, 128, 1.25, "几何预览画布"))
-    .toEqual(blue);
+  await posedPixel("几何预览画布");
   // Pick through the transparent tip without turning off its geometry overlay.
   const geometryItem = (name: string) =>
     page
@@ -2201,9 +2243,7 @@ it("S1 carries a joint pose, selection and camera through editing, masks, openin
   await canvas("分组与遮罩画布").waitFor();
   expect(await button("绘画 内翼").getAttribute("aria-pressed")).toBe("true");
   await page.getByLabel("显示分辨率").selectOption("0.5");
-  await expect
-    .poll(() => samplePixel(page, 178, 128, 1.25, "分组与遮罩画布"))
-    .toEqual(blue);
+  await posedPixel("分组与遮罩画布");
   await button("绘画 翼尖").click();
   const layer = canvas("分组与遮罩画布");
   const box = (await layer.boundingBox())!;
@@ -2218,15 +2258,17 @@ it("S1 carries a joint pose, selection and camera through editing, masks, openin
   await button("衣口分层").click();
   await button("原稿").click();
   await canvas("衣口合成画布").waitFor();
-  await expect
-    .poll(() => samplePixel(page, 178, 128, 1.25, "衣口合成画布"))
-    .toEqual(blue);
+  await posedPixel("衣口合成画布");
+  await button("加入当前姿态").click();
+  await button("自动范围").click();
+  expect(await page.getByLabel("展翼 预览").inputValue()).toBe("1");
+  expect(await page.getByLabel("发光 预览").inputValue()).toBe("1");
   await button("关闭衣口分层").click();
   await page.reload();
   await stage.waitFor();
   expect(await page.getByLabel("试调 发光").inputValue()).toBe("1");
   expect(await page.locator(".layer-row .selected").textContent()).toBe("内翼");
-  await expect.poll(() => samplePixel(page, 178, 128, 1.25)).toEqual(blue);
+  await posedPixel();
   expect(await button("应用草稿").isDisabled()).toBe(true);
   await button("复位试姿").click();
   await button("适合画布").click();
@@ -2236,6 +2278,224 @@ it("S1 carries a joint pose, selection and camera through editing, masks, openin
   expect(after.historyVersion).toBe(initial.historyVersion);
   expect(after.model).toEqual(initial.model);
   expect(errors).toEqual([]);
+});
+
+it("S1 focuses a control and its direct and indirect meshes at the displayed pose", async () => {
+  const { page, client, button, canvas, start, inner, tip } =
+    await wingStudio();
+  const left = { ...inner, x: 20 },
+    right = { ...tip, x: 172 };
+  const parent = {
+    id: "pair",
+    name: "双翼",
+    algorithm: "riloom.deformation/1",
+    kernel: "riloom.binary64/1",
+    binding: [1, 0, 0, 1, 0, 0],
+    mode: "rotate",
+    angle: 0,
+    translation: [0, 0],
+    pivot: [128, 128],
+    keyforms: [],
+  } satisfies import("../packages/contracts/dist/index.js").Rotate;
+  const axis = { ...parameter("extension", "收翼"), min: 0, max: 1, unit: "" };
+  const geometry = prepareGeometry(
+    { ...start.model, drawItems: [left, right], parameters: [axis] },
+    [
+      { op: "grid", drawItemId: left.id, meshId: "left", columns: 2, rows: 2 },
+      {
+        op: "grid",
+        drawItemId: right.id,
+        meshId: "right",
+        columns: 2,
+        rows: 2,
+      },
+      { op: "replaceController", controller: parent },
+      {
+        op: "replaceController",
+        controller: { ...parent, id: "child", name: "翼端", parent: parent.id },
+      },
+      { op: "reparent", id: "left", parent: parent.id },
+      { op: "reparent", id: "right", parent: "child" },
+      {
+        op: "setKeyform",
+        id: "child",
+        target: "translation",
+        keyform: {
+          id: "shift",
+          algorithm: "riloom.deformation/1",
+          target: "translation",
+          mode: "grid-linear",
+          axes: [axis.id],
+          coordinates: [[0, 1]],
+          values: [
+            [0, 0],
+            [-24, 0],
+          ],
+          outside: "clamp-axis",
+        },
+      },
+    ],
+  );
+  await otherEdit(client, start, [
+    { type: "updateDrawItem", before: inner, after: left },
+    { type: "updateDrawItem", before: tip, after: right },
+    { type: "addParameter", after: axis },
+    ...geometry.changes,
+  ]);
+  await page.getByLabel("试调 收翼").fill("1");
+  await button("选择控制 双翼").click();
+  const focus = async (label: string) => {
+    await canvas(label).waitFor();
+    await button("聚焦选中对象").click();
+    // Left edge 20, right edge 236 - 24. The framing margin adds half the span.
+    const zoom = 256 / (1.5 * (212 - 20));
+    await expect
+      .poll(() => button("适合画布").textContent(), { timeout: 10000 })
+      .toBe(Math.round(zoom * 100) + "%");
+    for (const [x, rgba] of [
+      [64, [0, 0, 1, 1]],
+      [192, [1, 0, 0, 1]],
+    ] as const)
+      await expect
+        .poll(() => samplePixel(page, x, 128, zoom, label), { timeout: 10000 })
+        .toEqual(rgba);
+  };
+  await focus("模型画布");
+  await button("网格与控制").click();
+  await button("适合画布").click();
+  await focus("几何预览画布");
+});
+
+it("S1 compares a local opening sample at the same pose without publishing it", async () => {
+  const { page, client, button, canvas, read, start, tip } = await wingStudio();
+  const axis = { ...parameter("show", "遮挡"), min: 0, max: 1, unit: "" };
+  const geometry = prepareGeometry({ ...start.model, parameters: [axis] }, [
+    { op: "grid", drawItemId: tip.id, meshId: "fold", columns: 2, rows: 2 },
+    {
+      op: "setKeyform",
+      id: "fold",
+      target: "opacity",
+      keyform: {
+        id: "fade",
+        algorithm: "riloom.deformation/1",
+        target: "opacity",
+        mode: "grid-linear",
+        axes: [axis.id],
+        coordinates: [[0, 1]],
+        values: [[1], [0]],
+        outside: "clamp-axis",
+      },
+    },
+  ]);
+  await otherEdit(client, start, [
+    { type: "addParameter", after: axis },
+    ...geometry.changes,
+  ]);
+  await page.getByLabel("试调 遮挡").waitFor();
+  await button("翼尖").click();
+  await button("衣口分层").click();
+  const dialog = page.getByRole("dialog", { name: "衣口分层" });
+  const slider = dialog.getByLabel("遮挡 预览");
+  for (const value of ["1", "0.25"]) {
+    await slider.fill(value);
+    await button("加入当前姿态").click();
+  }
+  await button("复位姿态").click();
+  await button("检查并准备分层").click();
+  await button("应用分层候选").waitFor();
+  const pixel = async (expected: number[]) => {
+    await canvas("衣口合成画布").waitFor();
+    await expect
+      .poll(() => samplePixel(page, 128, 144, 1, "衣口合成画布"), {
+        timeout: 10000,
+      })
+      .toEqual(expected);
+  };
+  await button("原稿").click();
+  expect(await slider.inputValue()).toBe("1");
+  await pixel([0, 0, 1, 1]);
+  await otherEdit(client, await read(), [
+    { type: "addParameter", after: parameter("other", "风") },
+  ]);
+  await button("当前修订").click();
+  expect(await dialog.getByLabel("试调 遮挡").inputValue()).toBe("1");
+  await dialog.getByText("风 · 新参数，使用本版数值").waitFor();
+  await pixel([0, 0, 1, 1]);
+  await button("原稿").click();
+  expect(await slider.inputValue()).toBe("1");
+  await button("当前修订").click();
+  await button("返回自由试姿").click();
+  await pixel([1, 0, 0, 1]);
+  await button("关闭衣口分层").click();
+  expect(await page.getByLabel("试调 遮挡").inputValue()).toBe("0");
+  expect(await button("复位试姿").count()).toBe(0);
+});
+
+it("S2 locates group members in the displayed version when a candidate replaces them", async () => {
+  const { page, client, button, canvas, read, start, inner, tip } =
+    await wingStudio();
+  const group = {
+    id: "winggroup",
+    name: "翼组",
+    orderToken: "winggroup",
+    drawOrder: 0,
+    opacity: 1,
+    visible: true,
+    compositeMode: "isolated" as const,
+  };
+  const left = { ...inner, x: 20, parentId: group.id },
+    right = { ...tip, x: 172 };
+  await otherEdit(client, start, [
+    { type: "setFormat", before: start.model.formatVersion, after: "1.8.0" },
+    { type: "addGroup", after: group },
+    { type: "updateDrawItem", before: inner, after: left },
+    { type: "updateDrawItem", before: tip, after: right },
+  ]);
+  const base = await read();
+  await otherEdit(client, base, [
+    { type: "updateGroup", before: group, after: { ...group, name: "新翼组" } },
+  ]);
+  await otherCandidate(client, base, [
+    { type: "updateDrawItem", before: left, after: { ...inner, x: left.x } },
+    {
+      type: "updateDrawItem",
+      before: right,
+      after: { ...right, parentId: group.id },
+    },
+  ]);
+  await page.locator(".comparison-trigger span", { hasText: "1" }).waitFor();
+  await button("候选对比").click();
+  const dialog = page.getByRole("dialog", { name: "候选对比" });
+  const jump = button("定位画面 · 新翼组 · 名称");
+  await jump.waitFor();
+  for (const [name, member] of [
+    ["基线", "内翼"],
+    ["当前工程", "内翼"],
+    ["原候选", "翼尖"],
+    ["合并结果", "翼尖"],
+  ] as const) {
+    await button(name).click();
+    await canvas(name + "画布").waitFor();
+    await jump.click();
+    expect(
+      await dialog.locator(".comparison-scene .comparison-note").textContent(),
+    ).toContain(member);
+  }
+  await button("基线").click();
+  expect(
+    await dialog.locator(".comparison-scene .comparison-note").textContent(),
+  ).toContain("内翼");
+  const baseCanvas = canvas("基线画布"),
+    box = (await baseCanvas.boundingBox())!;
+  await baseCanvas.click({
+    position: {
+      x: box.width / 2 + (76 * Math.min(box.width, box.height)) / 256,
+      y: box.height / 2,
+    },
+  });
+  expect(
+    await dialog.locator('tr[data-highlight="true"] th').first().textContent(),
+  ).toContain("翼尖");
 });
 
 it("makes an opening, locates dynamic occlusion, previews both sides, resumes after another edit and undoes the split", async () => {
@@ -2641,6 +2901,18 @@ it("T14 binds two PSD parts, saves a reusable recipe, previews the result and un
   await recipe
     .getByLabel("添加绘画")
     .selectOption(before.model.drawItems!.find((d) => d.name === "灯芯")!.id);
+  const selected = () => page.locator(".layer-row .selected").textContent();
+  expect(await selected()).toBe("灯芯");
+  const binding = recipe.getByRole("combobox", {
+    name: "对应绘画",
+    exact: true,
+  });
+  for (const name of ["船身", "灯芯"]) {
+    await binding.selectOption(
+      before.model.drawItems!.find((d) => d.name === name)!.id,
+    );
+    expect(await selected()).toBe(name);
+  }
   await recipe.getByLabel("摆动与变形幅度倍数").fill("0.5");
   await button("保存配方").click();
   await button("检查计划").click();

@@ -72,6 +72,31 @@ function preferences(raw: string | null): Preferences {
   };
 }
 
+// Resolve a sparse sample against the revision that recorded it. A subsequent
+// gesture changes only the touched axes, even across incompatible revisions.
+export function sampleTrial(
+  model: Pick<ProjectModel, "parameters">,
+  values: Pose,
+  previous: Trial = neutral,
+): Trial {
+  const axes = new Map(previous.axes.map((a) => [a.id, a]));
+  for (const {
+    id,
+    name,
+    unit,
+    value: original,
+    min,
+    max,
+  } of model.parameters) {
+    const changed = Object.hasOwn(values, id);
+    if (!changed && previous.enabled && axes.has(id)) continue;
+    const value = changed ? values[id]! : original;
+    if (Number.isFinite(value) && value >= min && value <= max)
+      axes.set(id, { id, name, unit, value });
+  }
+  return { enabled: true, axes: [...axes.values()] };
+}
+
 // Keep the requested coordinates intact across revisions. A missing axis in one
 // comparison view can still be meaningful in another one, or after undo.
 export function projectTrial(
@@ -112,6 +137,10 @@ export function projectTrial(
 export class PreviewSession {
   private scope = "";
   private state = preferences(null);
+  private gesture = 0;
+  get selectionAndPoseVersion() {
+    return this.gesture;
+  }
   private readonly listeners = new Set<() => void>();
   constructor(
     private readonly storage: Pick<Storage, "getItem" | "setItem">,
@@ -128,6 +157,7 @@ export class PreviewSession {
       ]);
     if (scope === this.scope) return;
     this.scope = scope;
+    this.gesture++;
     try {
       this.state = preferences(this.storage.getItem(scope));
     } catch {
@@ -147,6 +177,9 @@ export class PreviewSession {
   target = () => this.state.target;
 
   private update(change: Partial<Preferences>) {
+    // A camera move can coexist with a pending inspection. A later pick or
+    // trial must win, even if the user returns to the same coordinates.
+    if ("target" in change || "trial" in change) this.gesture++;
     this.state = { ...this.state, ...change };
     try {
       if (this.scope)
@@ -169,43 +202,29 @@ export class PreviewSession {
       this.update({ trial: { ...trial, enabled: !trial.enabled } });
   };
 
-  // Inspection samples can omit unchanged axes. Resolve them against
-  // the sampled model without losing coordinates exclusive to other versions.
   visit(model: ProjectModel, sample: Pose) {
-    const values = Object.fromEntries(
-      model.parameters.map((p) => [
-        p.id,
-        Object.hasOwn(sample, p.id) ? sample[p.id]! : p.value,
-      ]),
-    );
-    this.adjust(model, values);
+    this.adjust(model, sample, { from: neutral });
   }
 
-  // A gesture fixes *all* axes of this model, including those left untouched.
-  // Otherwise switching versions would change the pose under the pointer.
   adjust(
     model: Pick<ProjectModel, "parameters">,
     values: Pose,
-    replace = false,
+    { from, replace }: { from?: Trial | null; replace?: boolean } = {},
   ) {
-    const trial = this.state.trial;
-    const axes = new Map((replace ? [] : trial.axes).map((a) => [a.id, a]));
-    for (const {
-      id,
-      name,
-      unit,
-      value: original,
-      min,
-      max,
-    } of model.parameters) {
-      const changed = Object.hasOwn(values, id);
-      if (!changed && trial.enabled && axes.has(id)) continue;
-      const value = changed ? values[id]! : original;
-      if (Number.isFinite(value) && value >= min && value <= max)
-        axes.set(id, { id, name, unit, value });
+    const shared = this.state.trial;
+    const trial = sampleTrial(
+      model,
+      values,
+      replace ? neutral : (from ?? shared),
+    );
+    // Starting from an inspection must also keep coordinates unique to other
+    // versions. Only an explicit reset or replacement drops them.
+    if (from && !replace) {
+      const captured = new Set(trial.axes.map((a) => a.id));
+      for (const axis of shared.axes)
+        if (!captured.has(axis.id)) trial.axes.push(axis);
     }
-    if (axes.size)
-      this.update({ trial: { enabled: true, axes: [...axes.values()] } });
+    if (trial.axes.length) this.update({ trial });
     else if (replace) this.reset();
   }
 }

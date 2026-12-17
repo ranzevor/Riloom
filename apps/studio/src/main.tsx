@@ -47,12 +47,18 @@ function ModelScene({
     target?.kind === "group"
       ? model.groups?.find((g) => g.id === target.id)
       : null;
+  const control =
+    target?.kind === "control"
+      ? model.controllers?.find((c) => c.id === target.id)
+      : undefined;
   const drawing = model.drawItems?.find((d) => d.id === selected);
   return (
     <>
       <div className="scene-dock">
         <div className="scene-location">
-          <span>{group?.name ?? drawing?.name ?? "全画布"}</span>
+          <span>
+            {group?.name ?? control?.name ?? drawing?.name ?? "全画布"}
+          </span>
           {trial.enabled && (
             <strong>
               {issues.length ? "试姿 · 部分参数未同步" : "联动试姿"}
@@ -66,6 +72,7 @@ function ModelScene({
           editor={editor}
           model={model}
           selected={group?.id ?? selected}
+          controlId={control?.id}
           pose={pose}
           controlsHost={host}
           inspection

@@ -25,6 +25,7 @@ import { PaintCanvas, type Tool } from "./paint-canvas.js";
 import { OpeningPreview, SceneView } from "./opening-preview.js";
 import { CutTools, PoseTools, straight, type Mark } from "./opening-tools.js";
 import { TrialBar, TrialPanel, useTrial } from "./trial-panel.js";
+import { sampleTrial } from "./preview-session.js";
 import "./opening.css";
 
 type Look =
@@ -222,11 +223,15 @@ export default function OpeningPanel({
   const [mark, setMark] = useState<Mark>("cut");
   const [points, setPoints] = useState<PaintPoint[]>([]);
   const { pose: sharedPose } = useTrial(editor, base);
-  const { pose: currentPose } = useTrial(editor, current.model);
   // Loading a result may show a recorded sample; only an explicit jump or
   // gesture takes its coordinates out of this inspector.
   const [sample, setSample] = useState<Pose | null>(null);
   const pose = sample ?? sharedPose;
+  const local = useMemo(
+    () => (sample ? sampleTrial(base, sample) : null),
+    [base, sample],
+  );
+  const { pose: currentPose } = useTrial(editor, current.model, local);
   const [index, setIndex] = useState(0);
   const [free, setFree] = useState(false);
   const [picked, setPicked] = useState("");
@@ -378,6 +383,10 @@ export default function OpeningPanel({
     if (points.length) setPoints(points.slice(0, -1));
     else if (mark !== "cut" && settings)
       change({ ...settings, [mark]: settings[mark]?.slice(0, -1) ?? [] });
+  }
+  function freeTrial() {
+    setSample(null);
+    setFree(true);
   }
   function pickSample(n: number) {
     if (!record?.check.samples[n]) return;
@@ -783,46 +792,36 @@ export default function OpeningPanel({
             )}
             <section>
               <h3>预览姿态</h3>
+              {sample &&
+                (base.parameters.length > 0 || selectedView === "current") && (
+                  <div className="op-row">
+                    <small>正在查看检查样本</small>
+                    <button
+                      onClick={() => {
+                        editor.preview.visit(base, sample);
+                        setSample(null);
+                      }}
+                    >
+                      沿用检查姿态
+                    </button>
+                    <button onClick={freeTrial}>返回自由试姿</button>
+                  </div>
+                )}
               {selectedView === "current" ? (
                 <TrialPanel
                   editor={editor}
                   model={current.model}
-                  onChange={() => {
-                    setSample(null);
-                    setFree(true);
-                  }}
+                  local={local}
+                  onChange={freeTrial}
                 />
               ) : (
                 <>
-                  {sample && base.parameters.length ? (
-                    <div className="op-row">
-                      <small>正在查看检查样本</small>
-                      <button
-                        onClick={() => {
-                          editor.preview.visit(base, sample);
-                          setSample(null);
-                        }}
-                      >
-                        沿用检查姿态
-                      </button>
-                      <button
-                        onClick={() => {
-                          setSample(null);
-                          setFree(true);
-                        }}
-                      >
-                        返回自由试姿
-                      </button>
-                    </div>
-                  ) : (
+                  {(!sample || !base.parameters.length) && (
                     <TrialBar
                       editor={editor}
                       model={base}
                       resetLabel="复位姿态"
-                      onChange={() => {
-                        setSample(null);
-                        setFree(true);
-                      }}
+                      onChange={freeTrial}
                     />
                   )}
                   <PoseTools
@@ -830,15 +829,12 @@ export default function OpeningPanel({
                     pose={pose}
                     recipe={recipe}
                     onPose={(p, changedAxis) => {
-                      setFree(true);
-                      setSample(null);
+                      freeTrial();
                       if (changedAxis && !sample)
                         editor.preview.adjust(base, {
                           [changedAxis]: p[changedAxis]!,
                         });
-                      else if (Object.keys(p).length)
-                        editor.preview.visit(base, p);
-                      else editor.preview.reset();
+                      else editor.preview.visit(base, p);
                       setLook(detail ? "candidate" : "live");
                     }}
                     {...(!detail ? { change } : {})}

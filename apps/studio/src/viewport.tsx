@@ -11,12 +11,14 @@ import {
 } from "@riloom/renderer";
 import type { ReactNode } from "react";
 import type { ProjectModel, Pose } from "@riloom/contracts";
-import { workingPixels } from "@riloom/core";
+import { controllerChain, workingPixels } from "@riloom/core";
+import { controlHandles, geometryContext } from "@riloom/evaluation";
 import type { Editor } from "./editor.js";
 
 export function Viewport({
   model,
   selected,
+  controlId,
   highlightedFace,
   editor,
   overlay,
@@ -33,6 +35,7 @@ export function Viewport({
 }: {
   model: ProjectModel;
   selected: string | null;
+  controlId?: string | undefined;
   highlightedFace?: number | undefined;
   editor: Editor;
   overlay?: (
@@ -243,6 +246,16 @@ export function Viewport({
   const asset = model.assets?.find((source) => source.id === item?.assetId);
   const selectedGroup = groups?.find((g) => g.id === selected);
   function* points(transform: ViewTransform): Iterable<[number, number]> {
+    if (controlId) {
+      if (!transform.scene) return;
+      const ctx = geometryContext(model, pose);
+      yield* controlHandles(ctx, controlId);
+      for (const m of model.meshes ?? []) {
+        if (controllerChain(m, ctx.controls).some((c) => c.id === controlId))
+          yield* transform.scene.meshes.get(m.drawItemId)?.vertices ?? [];
+      }
+      return;
+    }
     const parents = new Map(groups?.map((g) => [g.id, g.parentId]));
     const art = new Map(assets?.map((a) => [a.id, a]));
     for (const drawing of model.drawItems ?? []) {
@@ -332,7 +345,7 @@ export function Viewport({
         平移
       </button>
       {(focusPoints ||
-        ((selectedGroup || (item && asset)) && !textureSpace)) && (
+        ((controlId || selectedGroup || (item && asset)) && !textureSpace)) && (
         <button aria-label="聚焦选中对象" onClick={focus}>
           聚焦
         </button>

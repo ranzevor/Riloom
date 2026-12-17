@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { Editor, type Execute } from "../apps/studio/src/editor.js";
-import { projectTrial } from "../apps/studio/src/preview-session.js";
+import {
+  projectTrial,
+  sampleTrial,
+} from "../apps/studio/src/preview-session.js";
 import { compareChanges } from "../packages/authoring/dist/index.js";
 import {
   dispatchPaintJob,
@@ -792,6 +795,42 @@ describe("Studio editing", () => {
       ...base,
       parameters: [external],
     });
+  });
+
+  it("resolves sparse local samples against their own revision and preserves foreign axes on a visit", async () => {
+    const { editor } = setup();
+    await editor.create("衣口", "neck.riloom");
+    const a = parameter("turn", "转头"),
+      b = { ...parameter("tilt", "倾斜"), value: 5 };
+    const base = { ...editor.viewModel(), parameters: [a, b] };
+    const other = parameter("wind", "风");
+    const v = editor.preview;
+    v.adjust({ parameters: [other] }, { wind: 7 });
+    const local = sampleTrial(base, { turn: 1 });
+    const changed = {
+      parameters: [{ ...b, value: 0 }, { ...a, unit: "弧度" }, other],
+    };
+    const projected = projectTrial(local, changed);
+    expect(projected.pose).toEqual({ tilt: 5 });
+    expect(projected.issues).toEqual([
+      "转头 · 单位已变，使用本版数值",
+      "风 · 新参数，使用本版数值",
+    ]);
+    expect(
+      projectTrial(local, { parameters: [{ ...a, max: 0 }] }).pose,
+    ).toEqual({});
+    expect(projectTrial(local, base).pose).toEqual({ turn: 1, tilt: 5 });
+    expect(v.trial().axes.map((p) => p.id)).toEqual(["wind"]);
+    v.adjust(changed, { tilt: 6 }, { from: local });
+    expect(projectTrial(v.trial(), base).pose).toEqual({ turn: 1, tilt: 6 });
+    expect(projectTrial(v.trial(), changed).pose).toEqual({ tilt: 6, wind: 0 });
+    v.adjust({ parameters: [other] }, { wind: 7 });
+    v.visit(base, {});
+    expect(projectTrial(v.trial(), { parameters: [a, b, other] }).pose).toEqual(
+      { turn: 0, tilt: 5, wind: 7 },
+    );
+    v.reset();
+    expect(v.trial().axes).toEqual([]);
   });
 
   it("keeps the camera and valid axes across drafts without carrying them into another project", async () => {

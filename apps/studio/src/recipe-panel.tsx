@@ -58,7 +58,10 @@ export default function RecipePanel({
     comparison.source.draftStatus === "editing" &&
     comparison.source.draftVersion === comparison.source.currentDraftVersion;
   const pick = (id: string) => {
-    const drawingId = view.bindings.find((b) => b.partId === id)?.drawingId;
+    // Adding or rebinding a part can precede the next React render.
+    const drawingId = session
+      .getSnapshot()
+      .bindings.find((b) => b.partId === id)?.drawingId;
     if (drawingId) editor.selectDrawing(drawingId);
     select(id);
     chooseTool("pick");

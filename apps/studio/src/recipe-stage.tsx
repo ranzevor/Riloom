@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import type {
   ProjectModel,
   RecipeJob,
@@ -358,11 +358,15 @@ export function BatchStage({
   const inspection = view.inspection,
     visit = inspection?.visit;
   const [before, setBefore] = useState(false);
-  const [selected, select] = useState<string | null>(
-    visit?.drawingId ?? editor.getSnapshot().selectedDrawing,
+  const target = useSyncExternalStore(
+    editor.preview.subscribe,
+    editor.preview.target,
   );
+  const selected =
+    target?.kind === "drawing"
+      ? target.id
+      : editor.getSnapshot().selectedDrawing;
   function pick(id: string) {
-    select(id);
     editor.selectDrawing(id);
   }
   const models = inspection
@@ -396,6 +400,10 @@ export function BatchStage({
         </div>
       </div>
     );
+  function showFull(original: boolean) {
+    session.showCandidate();
+    setBefore(original);
+  }
   const model = before ? models.base : models.candidate;
   const issue = visit?.check?.firstIssue;
   const locating =
@@ -421,10 +429,10 @@ export function BatchStage({
           </>
         ) : (
           <>
-            <button aria-pressed={before} onClick={() => setBefore(true)}>
+            <button aria-pressed={before} onClick={() => showFull(true)}>
               批次原稿
             </button>
-            <button aria-pressed={!before} onClick={() => setBefore(false)}>
+            <button aria-pressed={!before} onClick={() => showFull(false)}>
               批次候选
             </button>
           </>
@@ -468,7 +476,7 @@ export function BatchStage({
             " · 采样 " +
             (issue.sample + 1) +
             "。"
-          : "预览参数只影响这张画布。"}
+          : "试调只改变预览，跨工位保留。"}
         {view.comparison
           ? "可在候选对比中检查与当前工程的差异。"
           : "本次没有需要应用的修改。"}

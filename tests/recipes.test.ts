@@ -1174,6 +1174,84 @@ it("T14 compares a published batch after manual edits and rejects altered result
   expect(f.project(projectId).revision).toBe(state.revision);
 });
 
+it("T14 keeps later picks and trial edits when a step preview arrives late", async () => {
+  const { f, projectId, recipe, step, state, start, read } = setup();
+  const wick = state.model.drawItems!.find((d) => d.name === "灯芯")!;
+  const sail = state.model.drawItems!.find((d) => d.name === "船帆")!;
+  const asset = state.model.assets!.find((a) => a.id === wick.assetId)!;
+  recipe.parts = [{ id: "wick", label: wick.name, pivot: [0, 0], gain: 1 }];
+  recipe.steps = [
+    { ...step("grid"), station: "mesh.grid", columns: 2, rows: 2 },
+    { ...step("warp"), station: "control.warp", columns: 2, rows: 2 },
+    { ...step("bend"), station: "key.bend", offset: [0, asset.height * 2.5] },
+    { ...step("check"), station: "check.pose", samples: 5, rejectFold: false },
+  ];
+  const id = start();
+  await dispatchRecipeJob(f.store, projectId, id, compute);
+  const job = read(id);
+  expect(job.status, job.error?.message).toBe("succeeded");
+  const visit = job.steps.at(-1)!.visits[0]!;
+  expect(visit.check?.firstIssue?.value).toBe(0.5);
+  const axis = visit.parameterId!;
+  let delay: Promise<void> | null = null;
+  const editor = new Editor(
+    async (cmd) => {
+      const receipt = f.execute(cmd);
+      if (cmd.command === "riloom.authoring.recipe.preview" && delay)
+        await delay;
+      return receipt;
+    },
+    f.store.workspaceId,
+    {
+      getItem: () => null,
+      setItem: () => undefined,
+      removeItem: () => undefined,
+    },
+  );
+  try {
+    await editor.open(projectId);
+    const session = editor.recipeSession();
+    await session.select(id);
+    const candidate = session.getSnapshot().comparison!.models!.candidate;
+    const wind = () =>
+      editor.preview.trial().axes.find((a) => a.id === axis)?.value;
+    async function delayed(gesture: () => void) {
+      let release!: () => void;
+      delay = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const loading = session.preview("check", visit);
+      try {
+        expect(session.getSnapshot().busy).toBe("读取步骤画面");
+        gesture();
+      } finally {
+        release();
+        delay = null;
+        await loading;
+      }
+      expect(session.getSnapshot().error).toBe("");
+    }
+    await session.preview("bend");
+    await delayed(() => session.showCandidate());
+    expect(session.getSnapshot().inspection).toBeNull();
+    await delayed(() => editor.selectDrawing(sail.id));
+    expect(editor.getSnapshot().selectedDrawing).toBe(sail.id);
+    expect(session.getSnapshot().inspection).toBeNull();
+    await delayed(() => editor.preview.adjust(candidate, { [axis]: -0.5 }));
+    expect(wind()).toBe(-0.5);
+    expect(session.getSnapshot().inspection).toBeNull();
+    await delayed(() => editor.preview.move({ zoom: 1.25 }));
+    expect(session.getSnapshot().inspection?.stepId).toBe("check");
+    expect(editor.getSnapshot().selectedDrawing).toBe(wick.id);
+    expect(wind()).toBe(0.5);
+    expect(editor.preview.camera().zoom).toBe(1.25);
+    expect(f.project(projectId).revision).toBe(state.revision);
+    session.dispose();
+  } finally {
+    editor.dispose();
+  }
+});
+
 it("T14 follows the current batch after a lost pause response and a resume in another client", async () => {
   const { f, projectId, start, control, read } = setup();
   const jobId = start();

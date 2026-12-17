@@ -1,18 +1,24 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
 import type { ProjectModel } from "@riloom/contracts";
 import type { Editor } from "./editor.js";
-import { projectTrial } from "./preview-session.js";
+import { projectTrial, type Trial } from "./preview-session.js";
 
 type Inputs = {
   editor: Editor;
   model: ProjectModel;
   resetLabel?: string;
+  local?: Trial | null;
   onChange?: () => void;
 };
 
-export function useTrial(editor: Editor, model: ProjectModel) {
+export function useTrial(
+  editor: Editor,
+  model: ProjectModel,
+  local?: Trial | null,
+) {
   const session = editor.preview;
-  const trial = useSyncExternalStore(session.subscribe, session.trial);
+  const shared = useSyncExternalStore(session.subscribe, session.trial);
+  const trial = local ?? shared;
   const parameters = model.parameters;
   const projected = useMemo(
     () => projectTrial(trial, { parameters }),
@@ -25,49 +31,52 @@ export function TrialBar({
   editor,
   model,
   resetLabel = "复位试姿",
+  local,
   onChange,
 }: Inputs) {
   const session = editor.preview;
-  const { trial, issues, pose } = useTrial(editor, model);
+  const { trial, issues, pose } = useTrial(editor, model, local);
   if (!model.parameters.length && !trial.axes.length) return null;
   return (
     <>
-      <div className="trial-toolbar">
-        <strong>{trial.enabled ? "联动试姿" : "本版原值"}</strong>
-        {trial.axes.length ? (
-          <>
+      {!local && (
+        <div className="trial-toolbar">
+          <strong>{trial.enabled ? "联动试姿" : "本版原值"}</strong>
+          {trial.axes.length ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  session.toggle();
+                  onChange?.();
+                }}
+              >
+                {trial.enabled ? "暂看原值" : "恢复试姿"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  session.reset();
+                  onChange?.();
+                }}
+              >
+                {resetLabel}
+              </button>
+            </>
+          ) : (
             <button
               type="button"
+              title="用当前各轴的值对照其他版本"
               onClick={() => {
-                session.toggle();
+                session.adjust(model, {}, { replace: true });
                 onChange?.();
               }}
             >
-              {trial.enabled ? "暂看原值" : "恢复试姿"}
+              锁定试姿
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                session.reset();
-                onChange?.();
-              }}
-            >
-              {resetLabel}
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            title="用当前各轴的值对照其他版本"
-            onClick={() => {
-              session.adjust(model, {}, true);
-              onChange?.();
-            }}
-          >
-            锁定试姿
-          </button>
-        )}
-      </div>
+          )}
+        </div>
+      )}
       {issues.length > 0 && (
         <div className="trial-warning" role="status">
           <strong>部分参数无法同步</strong>
@@ -80,7 +89,7 @@ export function TrialBar({
             type="button"
             title="舍弃本版缺失的参数，无法使用的坐标改用本版数值"
             onClick={() => {
-              session.adjust(model, pose, true);
+              session.adjust(model, pose, { replace: true });
               onChange?.();
             }}
           >
@@ -97,9 +106,10 @@ export function TrialPanel({
   model,
   resetLabel,
   geometry = false,
+  local = null,
   onChange,
 }: Inputs & { geometry?: boolean }) {
-  const { pose, trial } = useTrial(editor, model);
+  const { pose, trial } = useTrial(editor, model, local);
   const [filter, setFilter] = useState("");
   const parameters = model.parameters;
   if (!parameters.length && !trial.axes.length) return null;
@@ -116,10 +126,15 @@ export function TrialPanel({
       <TrialBar
         editor={editor}
         model={model}
+        local={local}
         {...(resetLabel ? { resetLabel } : {})}
         {...(onChange ? { onChange } : {})}
       />
-      <small>试调只改变预览，跨工位保留。</small>
+      <small>
+        {local
+          ? "调节参数后，试姿将跨工位保留。"
+          : "试调只改变预览，跨工位保留。"}
+      </small>
       {parameters.length > 6 && (
         <input
           className="trial-search"
@@ -141,7 +156,7 @@ export function TrialPanel({
           Number.isFinite(p.max) &&
           p.min < p.max;
         const set = (n: number) => {
-          editor.preview.adjust(model, { [p.id]: n });
+          editor.preview.adjust(model, { [p.id]: n }, { from: local });
           onChange?.();
         };
         return (

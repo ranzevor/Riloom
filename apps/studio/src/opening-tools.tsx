@@ -280,7 +280,6 @@ export function PoseTools({
     const edited = { ...recipe };
     delete edited.sampling;
     change?.(edited);
-    onPose({});
   }
   if (!parameters.length)
     return (
