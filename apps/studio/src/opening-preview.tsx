@@ -179,9 +179,12 @@ export function SceneView({
         selected={null}
         label="衣口合成画布"
         previewBuffers={buffers}
-        onPick={(id) =>
-          onPick(model.drawItems?.find((d) => d.id === id)?.name ?? id)
-        }
+        onPick={(id) => {
+          editor.selectDrawing(
+            buffers && id === backId && !recipe.repair ? recipe.fabricId : id,
+          );
+          onPick(model.drawItems?.find((d) => d.id === id)?.name ?? id);
+        }}
         focusPoints={(view) => {
           const mesh = view.scene?.meshes.get(recipe.fabricId);
           if (mesh) return mesh.vertices;

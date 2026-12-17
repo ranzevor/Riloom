@@ -1,5 +1,6 @@
 import {
   applyChanges,
+  controllerChain,
   replayChanges,
   orderedDrawItems,
   validateGeometry,
@@ -54,6 +55,7 @@ import { CandidateSession } from "./candidate-session.js";
 import { RecipeSession } from "./recipe-session.js";
 import { PaintSession } from "./paint-session.js";
 import { OpeningSession } from "./opening-session.js";
+import { PreviewSession, type Target } from "./preview-session.js";
 
 export interface EditorState {
   psdReview: PsdInspection | null;
@@ -126,6 +128,7 @@ export class Editor {
   private baseHash: ProjectState["stateHash"] | null = null;
   private draftId: string = crypto.randomUUID();
   private draftVersion = 0;
+  readonly preview: PreviewSession;
   private readonly editorId: string;
   private draftEditorId: string;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -146,6 +149,7 @@ export class Editor {
       "getItem" | "setItem" | "removeItem"
     >,
   ) {
+    this.preview = new PreviewSession(storage, workspaceId);
     this.editorId = storage.getItem("riloom.editor") ?? crypto.randomUUID();
     this.draftEditorId = this.editorId;
     storage.setItem("riloom.editor", this.editorId);
@@ -346,6 +350,7 @@ export class Editor {
         this.draftVersion = draft?.draftVersion ?? 0;
         this.versionConflict = false;
         this.pendingSave = null;
+        this.preview.open(project);
         this.storage.setItem("riloom.project", projectId);
         this.storage.setItem("riloom.draft." + projectId, this.draftId);
         this.publish({
@@ -356,11 +361,10 @@ export class Editor {
           assets: structuredClone(viewModel.assets ?? []),
           groups: structuredClone(viewModel.groups ?? []),
           drawItems: structuredClone(viewModel.drawItems ?? []),
-          selectedDrawing: null,
+          ...this.selection(viewModel),
           recoverableDrafts: choices.filter(
             (choice) => choice.draftId !== this.draftId && choice.changes > 0,
           ),
-          selected: parameters[0]?.id ?? null,
           generation,
           savedGeneration: generation,
         });
@@ -373,8 +377,55 @@ export class Editor {
       this.opening = false;
     }
   }
+  private selection(model: ProjectModel) {
+    const target = this.preview.target();
+    if (target?.kind === "control") {
+      const controls = new Map(model.controllers?.map((c) => [c.id, c]));
+      if (controls.has(target.id)) {
+        const driven = model.meshes?.filter((mesh) =>
+          controllerChain(mesh, controls).some((c) => c.id === target.id),
+        );
+        const member =
+          driven?.find((m) => m.drawItemId === target.drawingId) ?? driven?.[0];
+        return { selectedDrawing: member?.drawItemId ?? null, selected: null };
+      }
+    }
+    if (
+      target?.kind === "group" &&
+      model.groups?.some((g) => g.id === target.id)
+    )
+      return { selectedDrawing: null, selected: null };
+    const drawing = target?.kind === "drawing" ? target.id : target?.drawingId;
+    const selectedDrawing =
+      model.drawItems?.find((d) => d.id === drawing)?.id ?? null;
+    const selected =
+      target?.kind === "parameter"
+        ? model.parameters.find((p) => p.id === target.id)?.id
+        : undefined;
+    return {
+      selectedDrawing,
+      selected: selectedDrawing
+        ? null
+        : (selected ?? model.parameters[0]?.id ?? null),
+    };
+  }
+  private locate(target: Target | null) {
+    this.preview.locate(target);
+    this.publish(this.selection(this.viewModel()));
+  }
   select(id: string) {
-    this.publish({ selected: id, selectedDrawing: null });
+    this.locate({ kind: "parameter", id });
+  }
+  selectGroup(id: string) {
+    this.locate({ kind: "group", id });
+  }
+  selectControl(id: string, preferred = this.state.selectedDrawing) {
+    this.locate({
+      kind: "control",
+      id,
+      ...(preferred ? { drawingId: preferred } : {}),
+    });
+    return this.state.selectedDrawing;
   }
   addParameter() {
     const parameter: Parameter = {
@@ -387,7 +438,7 @@ export class Editor {
       value: 0,
     };
     if (this.edited([...this.state.parameters, parameter]))
-      this.publish({ selected: parameter.id });
+      this.select(parameter.id);
   }
   updateParameter(id: string, update: Partial<Parameter>) {
     this.edited(
@@ -402,7 +453,11 @@ export class Editor {
         this.state.parameters.filter((parameter) => parameter.id !== id),
       )
     )
-      this.publish({ selected: this.state.parameters[0]?.id ?? null });
+      this.locate(
+        this.state.parameters[0]
+          ? { kind: "parameter", id: this.state.parameters[0].id }
+          : null,
+      );
   }
   private edited(
     parameters: Parameter[],
@@ -595,6 +650,7 @@ export class Editor {
     undo.push(this.geometry?.changes ?? null);
     this.geometry = step;
     this.scheduleEdit({
+      ...this.selection(model),
       formatVersion,
       meshes: model.meshes ?? [],
       controllers: model.controllers ?? [],
@@ -669,7 +725,7 @@ export class Editor {
     this.scheduleEdit(next, true);
   }
   selectDrawing(id: string) {
-    this.publish({ selectedDrawing: id, selected: null });
+    this.locate({ kind: "drawing", id });
   }
   updateDrawing(id: string, fields: Partial<DrawItem>) {
     this.edited(
@@ -744,7 +800,7 @@ export class Editor {
         this.state.drawItems.filter((item) => item.id !== id),
       )
     )
-      this.publish({ selectedDrawing: null });
+      this.locate(null);
   }
   moveDrawing(id: string, direction: -1 | 1) {
     const selected = this.state.drawItems.find((drawing) => drawing.id === id);
@@ -930,6 +986,8 @@ export class Editor {
       this.pendingImport = null;
       // Layer snapshots predate the imported drawings and their assets.
       this.clearLayerHistory();
+      const imported = (result.result.drawing as DrawItem | null)?.id;
+      if (imported) this.preview.locate({ kind: "drawing", id: imported });
       this.publish({
         formatVersion: model.formatVersion,
         meshes: model.meshes ?? [],
@@ -938,8 +996,7 @@ export class Editor {
         assets: model.assets ?? [],
         groups: model.groups ?? [],
         drawItems: model.drawItems ?? [],
-        selected: null,
-        selectedDrawing: (result.result.drawing as DrawItem | null)?.id ?? null,
+        ...this.selection(model),
         generation: draft.editGeneration,
         savedGeneration: draft.editGeneration,
       });
@@ -1285,6 +1342,7 @@ export class Editor {
   }
   private acceptProject(project: ProjectState, rememberDraft = true) {
     this.viewGeneration++;
+    this.preview.open(project);
     this.base = project.model;
     this.baseRevision = project.revision;
     this.baseHash = project.stateHash;
@@ -1306,7 +1364,7 @@ export class Editor {
       assets: structuredClone(project.model.assets ?? []),
       groups: structuredClone(project.model.groups ?? []),
       drawItems: structuredClone(project.model.drawItems ?? []),
-      selectedDrawing: null,
+      ...this.selection(project.model),
       generation: 0,
       savedGeneration: 0,
       error: null,
@@ -1399,6 +1457,7 @@ export class Editor {
       this.acceptProject(project, false);
       this.publish({
         ...this.resumeGeometry(model, step.changes),
+        ...this.selection(model),
         formatVersion: model.formatVersion,
         parameters: model.parameters,
         assets: model.assets ?? [],

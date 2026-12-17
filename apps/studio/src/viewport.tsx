@@ -1,4 +1,5 @@
 import { Inspection } from "./inspection.js";
+import { useCamera } from "./camera.js";
 import { createPortal } from "react-dom";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -7,16 +8,17 @@ import {
   type PixelSource,
   type ScenePixels,
   type ViewTransform,
-  type ViewFrame,
 } from "@riloom/renderer";
 import type { ReactNode } from "react";
 import type { ProjectModel, Pose } from "@riloom/contracts";
-import { workingPixels } from "@riloom/core";
+import { controllerChain, workingPixels } from "@riloom/core";
+import { controlHandles, geometryContext } from "@riloom/evaluation";
 import type { Editor } from "./editor.js";
 
 export function Viewport({
   model,
   selected,
+  controlId,
   highlightedFace,
   editor,
   overlay,
@@ -28,13 +30,18 @@ export function Viewport({
   only,
   onPick,
   inspection = false,
+  textureSpace = false,
   label = "模型画布",
 }: {
   model: ProjectModel;
   selected: string | null;
+  controlId?: string | undefined;
   highlightedFace?: number | undefined;
   editor: Editor;
-  overlay?: (view: ViewTransform) => ReactNode;
+  overlay?: (
+    view: ViewTransform,
+    pickAt: (x: number, y: number) => void,
+  ) => ReactNode;
   pose?: Pose;
   controlsHost?: HTMLElement | null;
   previewTarget?: import("@riloom/core").CoverageTarget | undefined;
@@ -43,6 +50,7 @@ export function Viewport({
   focusPoints?: (view: ViewTransform) => Iterable<[number, number]>;
   onPick?: (id: string) => void;
   inspection?: boolean;
+  textureSpace?: boolean;
   label?: string;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -65,11 +73,11 @@ export function Viewport({
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
   const error = loadError ?? renderError;
-  const [zoom, setZoom] = useState(1);
+  const camera = useCamera(editor.preview, model.canvas, textureSpace);
+  const { zoom, frame } = camera.camera;
   const [resolution, setResolution] = useState(1);
   const [retry, setRetry] = useState(0);
   const [inspect, setInspect] = useState(false);
-  const [frame, setFrame] = useState<ViewFrame>();
   const [view, setView] = useState<ViewTransform | null>(null);
   const scene = useRef({
     model,
@@ -236,29 +244,39 @@ export function Viewport({
   ]);
   const item = model.drawItems?.find((drawing) => drawing.id === selected);
   const asset = model.assets?.find((source) => source.id === item?.assetId);
-  function focus() {
-    if (!view || !focusPoints) return;
-    let left = Infinity,
-      right = -Infinity,
-      top = Infinity,
-      bottom = -Infinity;
-    for (const [x, y] of focusPoints(view)) {
-      left = Math.min(left, x);
-      right = Math.max(right, x);
-      top = Math.min(top, y);
-      bottom = Math.max(bottom, y);
-    }
-    if (!Number.isFinite(right - left) || !Number.isFinite(bottom - top))
+  const selectedGroup = groups?.find((g) => g.id === selected);
+  function* points(transform: ViewTransform): Iterable<[number, number]> {
+    if (controlId) {
+      if (!transform.scene) return;
+      const ctx = geometryContext(model, pose);
+      yield* controlHandles(ctx, controlId);
+      for (const m of model.meshes ?? []) {
+        if (controllerChain(m, ctx.controls).some((c) => c.id === controlId))
+          yield* transform.scene.meshes.get(m.drawItemId)?.vertices ?? [];
+      }
       return;
-    const width = Math.max(1, right - left) * 1.5,
-      height = Math.max(1, bottom - top) * 1.5;
-    setFrame({
-      left: left + (right - left - width) / 2,
-      top: top + (bottom - top - height) / 2,
-      width,
-      height,
-    });
-    setZoom(1);
+    }
+    const parents = new Map(groups?.map((g) => [g.id, g.parentId]));
+    const art = new Map(assets?.map((a) => [a.id, a]));
+    for (const drawing of model.drawItems ?? []) {
+      if (drawing !== item) {
+        if (!selectedGroup) continue;
+        let p = drawing.parentId;
+        while (p && p !== selectedGroup.id) p = parents.get(p);
+        if (!p) continue;
+      }
+      const mesh = transform.scene?.meshes.get(drawing.id);
+      if (mesh) yield* mesh.vertices;
+      else {
+        const source = art.get(drawing.assetId);
+        if (!source) continue;
+        yield [drawing.x, drawing.y];
+        yield [drawing.x + source.width, drawing.y + source.height];
+      }
+    }
+  }
+  function focus() {
+    if (view) camera.focus(focusPoints ? focusPoints(view) : points(view));
   }
   const masksReady = [...(drawItems ?? []), ...(groups ?? [])].every(
     ({ mask }) =>
@@ -274,6 +292,27 @@ export function Viewport({
       : mesh?.triangles[highlightedFace];
   const loaded =
     !loadError && masksReady && images.size === (assets?.length ?? 0);
+  function pickAt(clientX: number, clientY: number) {
+    if (!view || view.maskPreview || textureSpace || !canvas.current) return;
+    const bounds = canvas.current.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const x = ((clientX - bounds.left) * view.width) / bounds.width;
+    const y = ((clientY - bounds.top) * view.height) / bounds.height;
+    const id = view.renderedHits
+      ? renderer.current?.pick(x, y)
+      : hitTest(
+          model.drawItems ?? [],
+          images,
+          x,
+          y,
+          model.groups,
+          buffers,
+          view,
+        );
+    if (!id) return;
+    if (onPick) onPick(id);
+    else editor.selectDrawing(id);
+  }
   const tools = (
     <div className="viewport-controls">
       {(inspection || renderError || resolution !== 1) && (
@@ -296,29 +335,25 @@ export function Viewport({
           </button>
         </>
       )}
-      {focusPoints && (
-        <button
-          aria-label="聚焦选中对象"
-          aria-pressed={!!frame}
-          onClick={focus}
-        >
+      <button
+        aria-label="平移视口"
+        aria-pressed={camera.pan}
+        title="拖动画面或按鼠标中键拖动。画布获焦时可用方向键平移，Shift 加速。"
+        onClick={camera.toggle}
+        onKeyDown={camera.keys}
+      >
+        平移
+      </button>
+      {(focusPoints ||
+        ((controlId || selectedGroup || (item && asset)) && !textureSpace)) && (
+        <button aria-label="聚焦选中对象" onClick={focus}>
           聚焦
         </button>
       )}
-      <button
-        onClick={() => setZoom((value) => Math.max(0.25, value / 1.25))}
-        aria-label="缩小视口"
-      >
+      <button onClick={() => camera.scale(0.8)} aria-label="缩小视口">
         −
       </button>
-      <button
-        onClick={() => {
-          setFrame(undefined);
-          setZoom(1);
-        }}
-        aria-label="适合画布"
-        title="适合画布"
-      >
+      <button onClick={camera.fit} aria-label="适合画布" title="适合画布">
         {Math.round(
           (frame && view
             ? view.scale /
@@ -330,48 +365,32 @@ export function Viewport({
         )}
         %
       </button>
-      <button
-        onClick={() => setZoom((value) => Math.min(8, value * 1.25))}
-        aria-label="放大视口"
-      >
+      <button onClick={() => camera.scale(1.25)} aria-label="放大视口">
         ＋
       </button>
     </div>
   );
   return (
-    <div className="viewport-area">
+    <div
+      className="viewport-area"
+      data-pan={camera.pan}
+      {...camera.events(view)}
+    >
       {controlsHost === undefined
         ? tools
         : controlsHost && createPortal(tools, controlsHost)}
       <canvas
         ref={canvas}
+        tabIndex={0}
+        onKeyDown={camera.keys}
+        title="方向键平移，+ / − 缩放，0 适合画布"
         aria-label={label}
         data-ready={!!view && !error && loaded}
         onPointerDown={(event) => {
-          if (!view || view.maskPreview) return;
-          const bounds = event.currentTarget.getBoundingClientRect();
-          if (!bounds.width || !bounds.height) return;
-          const x = ((event.clientX - bounds.left) * view.width) / bounds.width;
-          const y =
-            ((event.clientY - bounds.top) * view.height) / bounds.height;
-          const id = view.renderedHits
-            ? renderer.current?.pick(x, y)
-            : hitTest(
-                model.drawItems ?? [],
-                images,
-                x,
-                y,
-                model.groups,
-                buffers,
-                view,
-              );
-          if (id) {
-            if (onPick) onPick(id);
-            else editor.selectDrawing(id);
-          }
+          if (event.button === 0) pickAt(event.clientX, event.clientY);
         }}
       />
-      {view && overlay?.(view)}
+      {view && overlay?.(view, pickAt)}
       {view && !view.maskPreview && item && asset && !overlay && (
         <svg
           className="selection-overlay"

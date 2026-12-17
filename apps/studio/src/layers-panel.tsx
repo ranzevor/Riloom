@@ -3,7 +3,6 @@ import type {
   LayerEdit,
   MaskInput,
   ObjectMask,
-  Pose,
   ProjectModel,
 } from "@riloom/contracts";
 import {
@@ -16,6 +15,7 @@ import {
 import { clippingMembers, maskUsers } from "@riloom/authoring";
 import type { Editor, EditorState } from "./editor.js";
 import { Viewport } from "./viewport.js";
+import { TrialPanel, useTrial } from "./trial-panel.js";
 import "./layers.css";
 
 function rows(
@@ -389,63 +389,6 @@ function LayerValues({
   );
 }
 
-function PreviewPose({
-  model,
-  pose,
-  set,
-}: {
-  model: ProjectModel;
-  pose: Pose;
-  set: (value: Pose) => void;
-}) {
-  if (!model.parameters.length) return null;
-  return (
-    <div className="lc-poses">
-      <div className="lc-heading">
-        <h3>预览姿态</h3>
-        <button onClick={() => set({})}>复位参数</button>
-      </div>
-      {model.parameters.map((p) => {
-        const value = pose[p.id] ?? p.value;
-        function change(n: number) {
-          if (Number.isFinite(n) && n >= p.min && n <= p.max)
-            set({ ...pose, [p.id]: n });
-        }
-        return (
-          <div className="lc-axis" key={p.id}>
-            <span title={p.name}>{p.name}</span>
-            <input
-              type="range"
-              aria-label={"试调 " + p.name}
-              min={p.min}
-              max={p.max}
-              step="any"
-              value={value}
-              onChange={(e) => change(e.target.valueAsNumber)}
-            />
-            <input
-              type="number"
-              aria-label={"预览值 " + p.name}
-              min={p.min}
-              max={p.max}
-              step="any"
-              key={value}
-              defaultValue={value}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") e.currentTarget.blur();
-              }}
-              onBlur={(e) => {
-                if (!e.currentTarget.value || !e.currentTarget.validity.valid)
-                  e.currentTarget.value = String(value);
-                else change(e.currentTarget.valueAsNumber);
-              }}
-            />
-          </div>
-        );
-      })}
-    </div>
-  );
-}
 export default function LayersPanel({
   editor,
   state,
@@ -464,8 +407,12 @@ export default function LayersPanel({
   compare: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const start = editor.preview.target();
   const [id, setId] = useState(
-    state.selectedDrawing ??
+    (start?.kind === "group"
+      ? state.groups.find((g) => g.id === start.id)?.id
+      : undefined) ??
+      state.selectedDrawing ??
       state.drawItems[0]?.id ??
       state.groups[0]?.id ??
       "",
@@ -473,7 +420,6 @@ export default function LayersPanel({
   const [marked, setMarked] = useState<string[]>([]);
   const [destination, setDestination] = useState("");
   const [newName, setNewName] = useState("新分组");
-  const [pose, setPose] = useState<Pose>({});
   const [mode, setMode] = useState<"draft" | "mask" | "clip" | "base">("draft");
   const [tab, setTab] = useState<"list" | "view" | "settings">("list");
   const [query, setQuery] = useState("");
@@ -544,26 +490,22 @@ export default function LayersPanel({
     const node = byId.get(key)!;
     return "document" in node && node.document;
   });
-  const shownPose = useMemo(
-    () =>
-      Object.fromEntries(
-        visibleModel.parameters.flatMap((p) => {
-          const v = pose[p.id];
-          return v !== undefined && v >= p.min && v <= p.max ? [[p.id, v]] : [];
-        }),
-      ),
-    [visibleModel, pose],
-  );
+  const { pose: shownPose } = useTrial(editor, visibleModel);
   useEffect(() => {
     const d = dialog.current!;
     d.showModal();
+    d.querySelector(".lc-name[aria-pressed=true]")?.scrollIntoView({
+      block: "nearest",
+    });
     return () => d.close();
   }, []);
   function select(next: string, locate = false) {
     setId(next);
     if (!original) setMode("draft");
-    if (byId.get(next) && "assetId" in byId.get(next)!)
+    if (editor.getSnapshot().drawItems.some((d) => d.id === next))
       editor.selectDrawing(next);
+    else if (editor.getSnapshot().groups.some((g) => g.id === next))
+      editor.selectGroup(next);
     if (locate) {
       setQuery("");
       requestAnimationFrame(() => {
@@ -893,7 +835,7 @@ export default function LayersPanel({
               inspection
               model={visibleModel}
               editor={editor}
-              selected={original ? null : id}
+              selected={id}
               pose={shownPose}
               controlsHost={toolbar}
               label="分组与遮罩画布"
@@ -918,7 +860,11 @@ export default function LayersPanel({
               </div>
             )}
           </div>
-          <PreviewPose model={visibleModel} pose={shownPose} set={setPose} />
+          <TrialPanel
+            editor={editor}
+            model={visibleModel}
+            resetLabel="复位参数"
+          />
         </section>
         <section className="lc-inspector" aria-label="图层与遮罩属性">
           {target ? (

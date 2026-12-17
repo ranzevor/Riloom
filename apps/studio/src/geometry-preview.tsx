@@ -14,8 +14,6 @@ import type {
 } from "@riloom/contracts";
 import { planGeometry } from "@riloom/authoring";
 import { controlHandles, geometryContext } from "@riloom/evaluation";
-import type { ViewTransform } from "@riloom/renderer";
-import { controllerChain } from "@riloom/core";
 import type { Editor } from "./editor.js";
 import { GeometryOverlay, OutlineOverlay } from "./geometry-overlay.js";
 import type { Commit, Inform } from "./geometry-fields.js";
@@ -177,29 +175,19 @@ export function GeometryPreview({
       controllers: [],
     };
   }
-  function* focusPoints(view: ViewTransform): Iterable<Vec2> {
-    if (!view.scene) return;
-    if (control) {
-      const ctx = geometryContext(live, pose);
-      yield* controlHandles(ctx, control.id);
-      for (const m of live.meshes ?? []) {
-        if (controllerChain(m, ctx.controls).some((c) => c.id === control.id))
-          yield* view.scene.meshes.get(m.drawItemId)?.vertices ?? [];
-      }
-    } else if (mesh)
-      yield* view.scene.meshes.get(mesh.drawItemId)?.vertices ?? [];
-  }
+
   return (
     <Viewport
       controlsHost={controlsHost}
-      {...(object && !uv && !locked ? { focusPoints } : {})}
+      controlId={locked ? undefined : control?.id}
+      textureSpace={uv || !!outlining}
       label="几何预览画布"
       editor={editor}
       model={display}
-      selected={null}
+      selected={drawing?.id ?? null}
       pose={pose}
       onPick={pick}
-      overlay={(view) => {
+      overlay={(view, pickAt) => {
         if (outlining && asset)
           return <OutlineOverlay {...{ view, asset, outline, inform }} />;
         if (!wire || !object || locked) return null;
@@ -227,6 +215,7 @@ export function GeometryPreview({
             face={control ? -1 : face}
             pinned={control ? [] : (actual?.pinned ?? [])}
             rotation={control?.mode === "rotate"}
+            pickAt={pickAt}
             step={move}
             cancel={() => setPreview(null)}
             label={

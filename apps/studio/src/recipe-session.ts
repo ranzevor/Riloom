@@ -147,6 +147,7 @@ export class RecipeSession {
   private closed = false;
   private pollInFlight = false;
   private sequence = 0;
+  private stageVersion = 0;
   private plannedAt?: number;
   private pending: {
     request: CommandRequest;
@@ -694,14 +695,40 @@ export class RecipeSession {
     sequence: number,
     visit?: RecipeVisit,
   ) {
-    const { model } = await this.send(
-      this.command("authoring.recipe.preview", { jobId, stepId }, "project"),
-    );
-    if (sequence === this.sequence && this.view.selected?.jobId === jobId) {
+    const version = this.stageVersion;
+    const preview = this.editor.preview;
+    const gesture = preview.selectionAndPoseVersion;
+    const current = () =>
+      !this.closed &&
+      sequence === this.sequence &&
+      this.view.selected?.jobId === jobId &&
+      version === this.stageVersion &&
+      gesture === preview.selectionAndPoseVersion;
+    let result: Receipt["result"];
+    try {
+      result = await this.send(
+        this.command("authoring.recipe.preview", { jobId, stepId }, "project"),
+      );
+    } catch (error) {
+      if (current()) throw error;
+      return;
+    }
+    if (current()) {
+      const model = result.model as ProjectModel;
+      if (visit?.check?.firstIssue) {
+        this.current();
+        this.editor.selectDrawing(visit.drawingId);
+        preview.visit(
+          model,
+          visit.parameterId
+            ? { [visit.parameterId]: visit.check.firstIssue.value }
+            : {},
+        );
+      }
       this.update({
         inspection: {
           stepId,
-          model: model as ProjectModel,
+          model,
           ...(visit ? { visit } : {}),
         },
       });
@@ -715,6 +742,8 @@ export class RecipeSession {
     );
   }
   showCandidate() {
+    // Returning to a full version supersedes even a still-pending step.
+    this.stageVersion++;
     this.update({ inspection: null });
   }
   select(jobId: string) {

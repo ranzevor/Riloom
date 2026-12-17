@@ -175,6 +175,7 @@ export function PartFields({
     else delete record[key];
     if (record.drawingId) next.push(record);
     session.bind(next);
+    if (key === "drawingId") select(item.id);
   }
   function remove() {
     if (!item) return;

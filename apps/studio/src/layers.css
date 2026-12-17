@@ -324,22 +324,6 @@
   max-width: 94%;
   overflow-wrap: anywhere;
 }
-.lc-poses {
-  padding: 10px 16px;
-  max-height: min(24dvh, 220px);
-  overflow: auto;
-  border-top: 1px solid var(--edge);
-}
-.lc-axis {
-  display: grid;
-  align-items: center;
-  grid-template-columns: minmax(54px, 1fr) minmax(45px, 3fr) 80px;
-  gap: 12px;
-  margin-top: 7px;
-}
-.lc-axis input[type="range"] {
-  margin: 0;
-}
 .lc-tabs {
   display: none;
 }

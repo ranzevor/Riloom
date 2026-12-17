@@ -1,6 +1,5 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import type {
-  Pose,
   ProjectModel,
   RecipeJob,
   RecipePart,
@@ -14,6 +13,7 @@ import type { Editor } from "./editor.js";
 import type { RecipeSession } from "./recipe-session.js";
 import { linkParts, updatePart, boundPart } from "./recipe-fields.js";
 import { Viewport } from "./viewport.js";
+import { TrialPanel, useTrial } from "./trial-panel.js";
 type View = ReturnType<RecipeSession["getSnapshot"]>;
 
 function SharedControls({
@@ -132,6 +132,7 @@ export function EditStage({
   tool: "pick" | "pivot" | "outline";
   chooseTool: (value: "pick" | "pivot" | "outline") => void;
 }) {
+  const { pose } = useTrial(editor, model);
   const selected = view.bindings.find((b) => b.partId === part?.id)?.drawingId;
   const drawing = model.drawItems?.find((d) => d.id === selected);
   const asset = model.assets?.find((a) => a.id === drawing?.assetId);
@@ -190,6 +191,7 @@ export function EditStage({
             model={isolated}
             editor={editor}
             selected={selected ?? null}
+            textureSpace
             label="配方部件原图"
             overlay={(v) => {
               const w = asset.width * v.scale,
@@ -266,9 +268,11 @@ export function EditStage({
             editor={editor}
             model={model}
             selected={selected ?? null}
+            pose={pose}
             label="配方绑定画布"
             onPick={(id) => {
               if (view.busy || view.retry) return;
+              editor.selectDrawing(id);
               if (
                 part &&
                 !drawing &&
@@ -288,16 +292,6 @@ export function EditStage({
                 if (partId) select(partId);
               }
             }}
-            {...(drawing && asset
-              ? {
-                  focusPoints: (v) =>
-                    v.scene?.meshes.get(drawing.id)?.vertices ??
-                    ([
-                      [drawing.x, drawing.y],
-                      [drawing.x + asset.width, drawing.y + asset.height],
-                    ] as Vec2[]),
-                }
-              : {})}
           />
         )}
       </div>
@@ -333,6 +327,7 @@ export function EditStage({
             ? "点击原图设置转轴，也可按百分比输入坐标。"
             : "沿部件边界逐点绘制，至少三个点，末端自动闭合。"}
       </small>
+      {!local && <TrialPanel editor={editor} model={model} />}
       {view.plan && (
         <PlanDetails plan={view.plan} recipe={view.definition} model={model} />
       )}
@@ -363,12 +358,17 @@ export function BatchStage({
   const inspection = view.inspection,
     visit = inspection?.visit;
   const [before, setBefore] = useState(false);
-  const [pose, setPose] = useState<Pose>(() =>
-    visit?.check?.firstIssue && visit.parameterId
-      ? { [visit.parameterId]: visit.check.firstIssue.value }
-      : {},
+  const target = useSyncExternalStore(
+    editor.preview.subscribe,
+    editor.preview.target,
   );
-  const [selected, select] = useState<string | null>(visit?.drawingId ?? null);
+  const selected =
+    target?.kind === "drawing"
+      ? target.id
+      : editor.getSnapshot().selectedDrawing;
+  function pick(id: string) {
+    editor.selectDrawing(id);
+  }
   const models = inspection
     ? { base: inspection.model, candidate: inspection.model }
     : view.comparison?.models;
@@ -377,6 +377,11 @@ export function BatchStage({
     view.selected?.source.saved.recipe.steps.find(
       (s) => s.id === inspection.stepId,
     );
+  const { pose } = useTrial(
+    editor,
+    (before ? models?.base : models?.candidate) ??
+      editor.getSnapshot().project!.model,
+  );
   if (!models)
     return (
       <div className="recipe-stage">
@@ -395,6 +400,10 @@ export function BatchStage({
         </div>
       </div>
     );
+  function showFull(original: boolean) {
+    session.showCandidate();
+    setBefore(original);
+  }
   const model = before ? models.base : models.candidate;
   const issue = visit?.check?.firstIssue;
   const locating =
@@ -420,10 +429,10 @@ export function BatchStage({
           </>
         ) : (
           <>
-            <button aria-pressed={before} onClick={() => setBefore(true)}>
+            <button aria-pressed={before} onClick={() => showFull(true)}>
               批次原稿
             </button>
-            <button aria-pressed={!before} onClick={() => setBefore(false)}>
+            <button aria-pressed={!before} onClick={() => showFull(false)}>
               批次候选
             </button>
           </>
@@ -431,8 +440,9 @@ export function BatchStage({
         {issue && visit && !locating && (
           <button
             onClick={() => {
-              select(visit.drawingId);
-              setPose(
+              pick(visit.drawingId);
+              editor.preview.visit(
+                model,
                 visit.parameterId ? { [visit.parameterId]: issue.value } : {},
               );
             }}
@@ -440,7 +450,6 @@ export function BatchStage({
             回到异常姿态
           </button>
         )}
-        <button onClick={() => setPose({})}>复位姿态</button>
       </div>
       <div className="recipe-stage-window">
         <Viewport
@@ -448,7 +457,7 @@ export function BatchStage({
           model={model}
           selected={selected}
           highlightedFace={locating ? issue?.face : undefined}
-          onPick={select}
+          onPick={pick}
           label={
             inspection
               ? "步骤预览画布"
@@ -456,47 +465,10 @@ export function BatchStage({
                 ? "批次原稿画布"
                 : "批次候选画布"
           }
-          {...(selected
-            ? {
-                focusPoints: (v) =>
-                  v.scene?.meshes.get(selected)?.vertices ?? [],
-              }
-            : {})}
-          pose={
-            before
-              ? Object.fromEntries(
-                  models.base.parameters.flatMap((p) =>
-                    pose[p.id] !== undefined ? [[p.id, pose[p.id]!]] : [],
-                  ),
-                )
-              : pose
-          }
+          pose={pose}
         />
       </div>
-      {!!models.candidate.parameters.length && (
-        <div className="recipe-axes">
-          {models.candidate.parameters.map((p) => {
-            const value = pose[p.id] ?? p.value;
-            return (
-              <label key={p.id} title={p.id}>
-                <span>{p.name}</span>
-                <input
-                  type="range"
-                  aria-label={"试调 " + p.name}
-                  value={value}
-                  min={p.min}
-                  max={p.max}
-                  step="any"
-                  onChange={(e) =>
-                    setPose({ ...pose, [p.id]: e.currentTarget.valueAsNumber })
-                  }
-                />
-                <output>{Number(value.toFixed(3))}</output>
-              </label>
-            );
-          })}
-        </div>
-      )}
+      <TrialPanel editor={editor} model={model} resetLabel="复位姿态" />
       <small>
         {issue && locating
           ? "已定位首次异常 · 面片 " +
@@ -504,7 +476,7 @@ export function BatchStage({
             " · 采样 " +
             (issue.sample + 1) +
             "。"
-          : "预览参数只影响这张画布。"}
+          : "试调只改变预览，跨工位保留。"}
         {view.comparison
           ? "可在候选对比中检查与当前工程的差异。"
           : "本次没有需要应用的修改。"}

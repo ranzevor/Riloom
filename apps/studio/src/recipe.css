@@ -394,35 +394,9 @@
   color: #c0d1df;
   line-height: 1.5;
 }
-.recipe-axes {
-  overflow: auto;
+.recipe-stage .trial-panel {
+  flex-shrink: 0;
   max-height: 170px;
-  padding: 12px;
-  border-radius: 10px;
-  background: #222838;
-}
-.recipe-dialog .recipe-axes label {
-  display: grid;
-  grid-template-columns: minmax(72px, 1fr) minmax(65px, 2fr) 64px;
-  align-items: center;
-  gap: 8px;
-}
-.recipe-axes label + label {
-  margin-top: 12px;
-}
-.recipe-axes span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.recipe-axes input {
-  width: 100%;
-  accent-color: #b5a8ff;
-  padding: 0;
-}
-.recipe-axes output {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
 }
 .recipe-report {
   overflow-wrap: anywhere;
