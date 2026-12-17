@@ -193,13 +193,14 @@ export function GeometryPreview({
     <Viewport
       controlsHost={controlsHost}
       {...(object && !uv && !locked ? { focusPoints } : {})}
+      textureSpace={uv || !!outlining}
       label="几何预览画布"
       editor={editor}
       model={display}
-      selected={null}
+      selected={drawing?.id ?? null}
       pose={pose}
       onPick={pick}
-      overlay={(view) => {
+      overlay={(view, pickAt) => {
         if (outlining && asset)
           return <OutlineOverlay {...{ view, asset, outline, inform }} />;
         if (!wire || !object || locked) return null;
@@ -227,6 +228,7 @@ export function GeometryPreview({
             face={control ? -1 : face}
             pinned={control ? [] : (actual?.pinned ?? [])}
             rotation={control?.mode === "rotate"}
+            pickAt={pickAt}
             step={move}
             cancel={() => setPreview(null)}
             label={

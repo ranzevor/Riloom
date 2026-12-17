@@ -14,6 +14,7 @@ type Props = {
   face: number;
   select: (i: number) => void;
   selectFace: (i: number) => void;
+  pickAt: (x: number, y: number) => void;
   step: (i: number, world: Vec2, commit: boolean) => void;
   cancel: () => void;
   label: string;
@@ -42,6 +43,7 @@ export function GeometryOverlay({
   face,
   select,
   selectFace,
+  pickAt,
   step,
   cancel,
   label,
@@ -57,6 +59,10 @@ export function GeometryOverlay({
   const selected = screen[index];
   function pick(event: PointerEvent<SVGSVGElement>) {
     if (drag.current || event.button !== 0) return;
+    if (event.altKey) {
+      pickAt(event.clientX, event.clientY);
+      return;
+    }
     const p = coordinates(view, event);
     const scale =
       view.width /
@@ -84,9 +90,10 @@ export function GeometryOverlay({
           sign * orient(c, a, p) >= 0
         ) {
           selectFace(i);
-          break;
+          return;
         }
       }
+      pickAt(event.clientX, event.clientY);
       return;
     }
     select(nearest);

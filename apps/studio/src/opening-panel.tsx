@@ -24,6 +24,7 @@ import { Field } from "./geometry-fields.js";
 import { PaintCanvas, type Tool } from "./paint-canvas.js";
 import { OpeningPreview, SceneView } from "./opening-preview.js";
 import { CutTools, PoseTools, straight, type Mark } from "./opening-tools.js";
+import { TrialBar, TrialPanel, useTrial } from "./trial-panel.js";
 import "./opening.css";
 
 type Look =
@@ -220,7 +221,12 @@ export default function OpeningPanel({
   const [tool, setTool] = useState<Tool>("rectangle");
   const [mark, setMark] = useState<Mark>("cut");
   const [points, setPoints] = useState<PaintPoint[]>([]);
-  const [pose, setPose] = useState<Pose>({});
+  const { pose: sharedPose } = useTrial(editor, base);
+  const { pose: currentPose } = useTrial(editor, current.model);
+  // Loading a result may show a recorded sample; only an explicit jump or
+  // gesture takes its coordinates out of this inspector.
+  const [sample, setSample] = useState<Pose | null>(null);
+  const pose = sample ?? sharedPose;
   const [index, setIndex] = useState(0);
   const [free, setFree] = useState(false);
   const [picked, setPicked] = useState("");
@@ -297,17 +303,20 @@ export default function OpeningPanel({
   }, [view.applied]);
   useEffect(() => {
     if (!detail) return;
-    setFree(false);
+    const active = editor.preview.trial().enabled;
+    setFree(active);
     setLook("candidate");
     setIndex(0);
-    setPose(detail.draft.opening.check.samples[0]?.pose ?? {});
+    setSample(
+      active ? null : (detail.draft.opening.check.samples[0]?.pose ?? null),
+    );
     setPicked("");
     setPoints([]);
     setConfirm(false);
   }, [detail?.draft.draftId]);
   useEffect(() => {
     if (!view.diagnostic?.pose) return;
-    setPose(view.diagnostic.pose as Pose);
+    setSample(view.diagnostic.pose as Pose);
     setLook("live");
   }, [view.diagnostic]);
   useEffect(() => {
@@ -326,7 +335,7 @@ export default function OpeningPanel({
       next.bodyId === saved.bodyId;
     setSettings(canReuse ? structuredClone(saved) : next);
     setPast(canReuse && saved.repair ? (axes ?? priorAxes) : []);
-    setPose({});
+    setSample(null);
     setIndex(0);
     setTool("rectangle");
     setMark("cut");
@@ -351,7 +360,8 @@ export default function OpeningPanel({
     if (updated) change(updated);
     setPast([]);
     setMark("cut");
-    setPose({});
+    setSample(null);
+    if (updated) editor.selectDrawing(fabricId);
   }
   function protect(path: PaintPoint[]) {
     if (!settings || mark === "cut") return;
@@ -373,7 +383,8 @@ export default function OpeningPanel({
     if (!record?.check.samples[n]) return;
     setFree(false);
     setIndex(n);
-    setPose(record.check.samples[n]!.pose);
+    setSample(null);
+    editor.preview.visit(base, record.check.samples[n]!.pose);
     setLook("candidate");
   }
   async function applyEdits() {
@@ -502,7 +513,7 @@ export default function OpeningPanel({
                     editor={editor}
                     backId={record?.backId ?? recipe.repair?.backId}
                     recipe={recipe}
-                    pose={pose}
+                    pose={selectedView === "current" ? currentPose : pose}
                     model={
                       selectedView === "current"
                         ? current.model
@@ -772,17 +783,68 @@ export default function OpeningPanel({
             )}
             <section>
               <h3>预览姿态</h3>
-              <PoseTools
-                model={base}
-                pose={pose}
-                recipe={recipe}
-                onPose={(p) => {
-                  setFree(true);
-                  setPose(p);
-                  setLook(detail ? "candidate" : "live");
-                }}
-                {...(!detail ? { change } : {})}
-              />
+              {selectedView === "current" ? (
+                <TrialPanel
+                  editor={editor}
+                  model={current.model}
+                  onChange={() => {
+                    setSample(null);
+                    setFree(true);
+                  }}
+                />
+              ) : (
+                <>
+                  {sample && base.parameters.length ? (
+                    <div className="op-row">
+                      <small>正在查看检查样本</small>
+                      <button
+                        onClick={() => {
+                          editor.preview.visit(base, sample);
+                          setSample(null);
+                        }}
+                      >
+                        沿用检查姿态
+                      </button>
+                      <button
+                        onClick={() => {
+                          setSample(null);
+                          setFree(true);
+                        }}
+                      >
+                        返回自由试姿
+                      </button>
+                    </div>
+                  ) : (
+                    <TrialBar
+                      editor={editor}
+                      model={base}
+                      resetLabel="复位姿态"
+                      onChange={() => {
+                        setSample(null);
+                        setFree(true);
+                      }}
+                    />
+                  )}
+                  <PoseTools
+                    model={base}
+                    pose={pose}
+                    recipe={recipe}
+                    onPose={(p, changedAxis) => {
+                      setFree(true);
+                      setSample(null);
+                      if (changedAxis && !sample)
+                        editor.preview.adjust(base, {
+                          [changedAxis]: p[changedAxis]!,
+                        });
+                      else if (Object.keys(p).length)
+                        editor.preview.visit(base, p);
+                      else editor.preview.reset();
+                      setLook(detail ? "candidate" : "live");
+                    }}
+                    {...(!detail ? { change } : {})}
+                  />
+                </>
+              )}
             </section>
           </div>
         </div>

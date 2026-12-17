@@ -265,7 +265,7 @@ export function PoseTools({
 }: {
   model: ProjectModel;
   pose: Pose;
-  onPose: (p: Pose) => void;
+  onPose: (p: Pose, changedAxis?: string) => void;
   recipe: OpeningRecipe;
   change?: (r: OpeningRecipe) => void;
 }) {
@@ -298,7 +298,7 @@ export function PoseTools({
             value={pose[p.id] ?? p.value}
             min={p.min}
             max={p.max}
-            onValue={(n) => onPose({ ...pose, [p.id]: n })}
+            onValue={(n) => onPose({ ...pose, [p.id]: n }, p.id)}
           />
           <input
             aria-label={p.name + " 预览"}
@@ -308,13 +308,12 @@ export function PoseTools({
             min={p.min}
             max={p.max}
             onChange={(e) =>
-              onPose({ ...pose, [p.id]: e.target.valueAsNumber })
+              onPose({ ...pose, [p.id]: e.target.valueAsNumber }, p.id)
             }
           />
         </div>
       ))}
       <div className="op-row">
-        <button onClick={() => onPose({})}>复位姿态</button>
         {change && (
           <button
             onClick={() =>

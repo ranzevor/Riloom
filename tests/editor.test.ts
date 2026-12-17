@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { Editor, type Execute } from "../apps/studio/src/editor.js";
+import { projectTrial } from "../apps/studio/src/preview-session.js";
 import { compareChanges } from "../packages/authoring/dist/index.js";
 import {
   dispatchPaintJob,
@@ -793,6 +794,43 @@ describe("Studio editing", () => {
     });
   });
 
+  it("keeps the camera and valid axes across drafts without carrying them into another project", async () => {
+    const { editor, f } = setup();
+    await editor.create("折纸", "origami.riloom");
+    const id = editor.getSnapshot().project!.model.projectId;
+    editor.addParameter();
+    const first = editor.getSnapshot().selected!;
+    editor.addParameter();
+    const second = editor.getSnapshot().selected!;
+    await editor.apply();
+    const v = editor.preview;
+    const projected = () => projectTrial(v.trial(), editor.viewModel());
+    v.adjust(editor.viewModel(), { [first]: 0.8, [second]: 0.4 });
+    v.move({
+      zoom: 1.25,
+      frame: { left: 18, top: -2, width: 256, height: 256 },
+    });
+    editor.updateParameter(first, { name: "小翼", max: 0.5 });
+    await editor.save();
+    expect(projected().issues[0]).toContain("小翼");
+    expect(projected().pose).toEqual({ [second]: 0.4 });
+    v.adjust(editor.viewModel(), { [second]: 0.6 });
+    await editor.create("纸船", "boat.riloom");
+    expect(v.camera()).toEqual({ zoom: 1 });
+    expect(v.trial().axes).toEqual([]);
+    await editor.open(id);
+    expect(v.camera().frame?.left).toBe(18);
+    expect(projected().pose).toEqual({ [second]: 0.6 });
+    editor.updateParameter(first, { max: 1 });
+    expect(projected().pose).toEqual({ [first]: 0.8, [second]: 0.6 });
+    editor.updateParameter(second, { unit: "度" });
+    expect(projected().pose).toEqual({ [first]: 0.8 });
+    await editor.apply();
+    expect(f.project(id).model.parameters.map((p) => p.value)).toEqual([0, 0]);
+    await editor.navigate("undo");
+    expect(projected().pose).toEqual({ [first]: 0.8, [second]: 0.6 });
+  });
+
   it("creates, saves a parameter, applies and restores after reopening", async () => {
     const { editor, f, storage, base } = setup();
     await editor.create("工作台工程", "studio.riloom");
@@ -1160,7 +1198,13 @@ describe("Studio editing", () => {
       old = editor.getSnapshot().project!;
     editor.updateParameter(editor.getSnapshot().selected!, { value: 0.5 });
     await editor.apply();
+    editor.preview.adjust(editor.viewModel(), {
+      [old.model.parameters[0]!.id]: 0.8,
+    });
+    editor.preview.move({ zoom: 2 });
     await editor.restoreBackup(saved.backupId, "restored-editor.riloom");
+    expect(editor.preview.trial().axes).toEqual([]);
+    expect(editor.preview.camera()).toEqual({ zoom: 1 });
     expect(editor.getSnapshot().error).toBeNull();
     expect(editor.getSnapshot().parameters[0]!.value).toBe(0);
     expect(editor.getSnapshot().project!.storageGeneration).not.toBe(

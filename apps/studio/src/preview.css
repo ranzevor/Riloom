@@ -1,0 +1,320 @@
+.trial-panel,
+.linked-parts {
+  min-width: 0;
+  font-size: 12px;
+  color: #edf0f8;
+  overflow-wrap: anywhere;
+}
+.trial-panel {
+  max-height: clamp(120px, 26dvh, 290px);
+  overflow: auto;
+  padding: 12px;
+  background: #222735;
+  border: 1px solid #3c4359;
+  border-radius: 9px;
+}
+.properties > .trial-panel,
+.properties > .linked-parts {
+  margin-bottom: 16px;
+}
+.linked-parts {
+  border-bottom: 1px solid #383f52;
+  padding: 0 2px 14px;
+  max-height: 27dvh;
+  overflow: auto;
+}
+.linked-parts h3 {
+  margin: 10px 0 7px;
+  color: #b1b9d0;
+  font-size: 12px;
+  font-weight: 500;
+}
+.linked-parts h3:first-child {
+  margin-top: 0;
+}
+.linked-parts div,
+.trial-toolbar {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.trial-toolbar {
+  margin-bottom: 5px;
+}
+.trial-toolbar strong {
+  margin-right: auto;
+  font-size: 13px;
+  color: #d4ccff;
+}
+.trial-toolbar button,
+.trial-warning button,
+.linked-parts button {
+  background: #2c3043;
+  color: #e7e2ff;
+  border: 1px solid #474e68;
+  padding: 5px 7px;
+  font-size: 12px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+}
+.trial-panel small,
+.value-hint {
+  color: #b5bfd7;
+  font-size: 11px;
+  line-height: 1.6;
+}
+.trial-axis {
+  display: grid;
+  grid-template-columns: minmax(55px, 1fr) minmax(50px, 2fr) 72px;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.trial-axis > span {
+  color: #e6e9f7;
+}
+.trial-panel .trial-axis input,
+.trial-panel .trial-search {
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+  accent-color: #b5a8ff;
+}
+.trial-panel .trial-axis input[type="number"],
+.trial-panel .trial-search {
+  background: #171b27;
+  color: #edf0f8;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid #484e64;
+  border-radius: 5px;
+  padding: 5px;
+}
+.trial-panel .trial-search {
+  margin-top: 6px;
+}
+.properties .trial-axis,
+.geo-group .trial-axis {
+  grid-template-columns: minmax(72px, 1fr) 76px;
+  gap: 2px 6px;
+}
+.properties .trial-axis > span,
+.geo-group .trial-axis > span {
+  grid-column: 1 / -1;
+}
+.trial-panel .trial-axis input[type="range"] {
+  min-height: 24px;
+  padding: 0;
+}
+.trial-warning {
+  color: #ffd196;
+  background: #362e28;
+  padding: 9px;
+  margin: 7px 0;
+  font-size: 12px;
+  border-left: 2px solid #ffb668;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.trial-warning ul {
+  margin: 4px 0 8px;
+  padding-left: 16px;
+}
+.layer-group > summary.selected {
+  color: #ded6ff;
+  background: #373353;
+}
+.canvas:has(.model-stage) {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+.model-stage {
+  flex: 1;
+  position: relative;
+  min-height: 200px;
+}
+.scene-dock,
+.scene-location {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.scene-dock {
+  justify-content: space-between;
+  background: #1b1f2a;
+  border-bottom: 1px solid #34394a;
+  padding: 6px 14px;
+}
+.scene-dock > div {
+  min-width: 0;
+}
+.scene-dock .viewport-controls {
+  position: static;
+  max-width: 100%;
+}
+.scene-location span {
+  max-width: 15ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #c3cbe0;
+}
+.scene-location strong {
+  color: #c8baff;
+  font-weight: 500;
+}
+.control-tree {
+  border-top: 1px solid #34394a;
+  margin-top: 18px;
+  padding-top: 15px;
+}
+.control-tree summary {
+  font-size: 13px;
+  font-weight: 600;
+}
+.control-tree nav {
+  margin-top: 8px;
+}
+.control-tree button {
+  padding: 7px 4px;
+  min-width: 0;
+}
+.control-tree button span {
+  color: inherit;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.control-tree button small {
+  font-size: 11px;
+  flex-shrink: 0;
+  color: #b6c0dc;
+}
+.control-tree [data-driven="true"] small {
+  color: #d1c4ff;
+}
+.control-tree [aria-current="true"] {
+  background: #393454;
+  border-color: #665a96;
+}
+.lc-scene-tools .viewport-controls select {
+  width: auto;
+}
+main > .trial-panel {
+  flex-shrink: 0;
+  border-radius: 0;
+  max-height: 155px;
+}
+.viewport-area[data-pan="true"] > :is(canvas, svg) {
+  cursor: grab;
+  touch-action: none;
+}
+.viewport-area[data-pan="true"] > :is(canvas, svg):active {
+  cursor: grabbing;
+}
+.viewport-area > canvas:focus-visible {
+  outline: 2px solid #b5a8ff;
+  outline-offset: -2px;
+}
+.viewport-controls button[aria-pressed="true"] {
+  color: #f3f0ff;
+  border-color: #b5a8ff;
+  background: #493e79;
+}
+.viewport-controls {
+  flex-wrap: wrap;
+  justify-content: end;
+  max-width: calc(100% - 12px);
+  font-size: 12px;
+}
+.viewport-controls button {
+  min-height: 28px;
+  white-space: nowrap;
+}
+.geo-toolbar .viewport-controls,
+.lc-scene-tools .viewport-controls {
+  max-width: 100%;
+}
+.geo-group .trial-panel {
+  padding: 5px 3px;
+  background: transparent;
+  border: 0;
+  max-height: none;
+  overflow: visible;
+}
+.lc-center .trial-panel {
+  border-radius: 0;
+  border-width: 1px 0 0;
+}
+.comparison-scene .trial-panel {
+  flex: 0 1 auto;
+  max-height: max(100px, 20dvh);
+  min-height: 70px;
+}
+.comparison-scene .comparison-stage {
+  min-height: 144px;
+}
+.comparison .comparison-scene {
+  overflow: auto;
+}
+.comparison .diff-locate {
+  display: block;
+  color: #d9d1ff;
+  padding: 4px 7px;
+  margin-top: 5px;
+  font-size: 12px;
+}
+@media (max-width: 780px) {
+  .studio:has(.model-stage) {
+    grid-template-rows: auto max(530px, calc(100dvh - 108px)) auto;
+  }
+  .studio:has(.model-stage) > .projects {
+    min-height: 0;
+    overflow: auto;
+  }
+  .canvas:has(.model-stage) {
+    min-height: 260px;
+  }
+  .control-tree button small {
+    white-space: normal;
+    max-width: 5em;
+  }
+  .canvas-toolbar {
+    padding: 8px 12px;
+  }
+  .scene-dock {
+    padding: 4px 8px;
+  }
+  .scene-location {
+    font-size: 11px;
+  }
+  main > .trial-panel {
+    max-height: max(115px, min(25dvh, 165px));
+    padding: 8px 12px;
+  }
+  main > .trial-panel > small {
+    display: none;
+  }
+  main > .trial-panel .trial-axis {
+    margin-top: 6px;
+  }
+  .properties > .linked-parts {
+    max-height: none;
+  }
+
+  .viewport-controls {
+    top: 6px;
+    right: 6px;
+    gap: 3px;
+  }
+  .viewport-controls button {
+    padding: 4px 6px;
+  }
+  .trial-panel {
+    max-height: max(120px, 26dvh);
+  }
+}

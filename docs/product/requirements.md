@@ -88,7 +88,7 @@
 
 层级环、悬空引用和未定义的必需组合给出具体关联对象。修正关系或选择明确的回退策略后重新准备。
 
-[姿态求值](../reference/commands-and-tasks.md#geometry-commands)支持已应用修订和指定版本草稿。预览参数与持久编辑分离。见 [T04 验收场景](../testing/strategy.md#t04)。
+[姿态求值](../reference/commands-and-tasks.md#geometry-commands)支持已应用修订和指定版本草稿。[联动试姿](../design/studio.md#shared-preview)按参数标识驱动多个部件，预览参数与持久编辑分离。见 [T04 验收场景](../testing/strategy.md#t04)。
 
 <a id="req-05"></a>
 
@@ -146,7 +146,7 @@ M2 的[对象遮罩](../reference/project-format.md#object-masks)随当前姿态
 
 加载失败、图形上下文丢失或显示资源不足时，提供重载、显示分辨率调整及离线检查入口。
 
-[T08 验收场景](../testing/strategy.md#t08)。
+[统一视口](../design/studio.md#shared-preview)以同一姿态绘制网格、合成遮罩并点选。平移、缩放和显示分辨率变化保持工程坐标语义。见 [T08 验收场景](../testing/strategy.md#t08)。
 
 <a id="req-09"></a>
 
@@ -220,7 +220,7 @@ Web、MCP、CLI 与 SDK 调用同一制作操作时，入口统一映射到 Comm
 
 冲突、失败候选和禁用操作显示具体对象、原因与恢复入口。草稿按[独立版本与编辑代次](../reference/commands-and-tasks.md#draft-persistence)持久确认，刷新恢复已确认草稿与后台任务，保存状态对应当前编辑代次。
 
-[T13 验收场景](../testing/strategy.md#t13)。
+M2 的[制作工作台](../design/studio.md#shared-preview)在主画布、工位和候选对照之间传递选中对象、视角与试调值。切换版本时提示无法沿用的参数，保留仍适用的输入。见 [T13 验收场景](../testing/strategy.md#t13)。
 
 <a id="req-14"></a>
 

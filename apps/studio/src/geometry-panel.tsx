@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { KeyTarget, Pose, ProjectModel } from "@riloom/contracts";
+import type { KeyTarget, Pose } from "@riloom/contracts";
+import { TrialPanel, useTrial } from "./trial-panel.js";
 import { keyPose } from "@riloom/authoring";
 import { keyValues, resolvedPose } from "@riloom/core";
 import type { Editor, EditorState } from "./editor.js";
@@ -7,7 +8,7 @@ import { BindingPanel, ControlPanel, CreateControl } from "./control-panel.js";
 import { CreateMesh } from "./create-mesh.js";
 import { MeshPanel } from "./mesh-panel.js";
 import { RemeshPanel } from "./remesh-panel.js";
-import { Field, type Commit } from "./geometry-fields.js";
+import { type Commit } from "./geometry-fields.js";
 import { GeometryPreview, type Tab } from "./geometry-preview.js";
 import { targets } from "./key-layout.js";
 import { KeyPanel } from "./key-panel.js";
@@ -21,16 +22,6 @@ const tabs: [Tab, string][] = [
   ["remesh", "重布网"],
 ];
 type Compare = "draft" | "base" | "current";
-function poseOf(model: ProjectModel, values: Pose) {
-  return resolvedPose(
-    model.parameters,
-    Object.fromEntries(
-      model.parameters
-        .filter((p) => Object.hasOwn(values, p.id))
-        .map((p) => [p.id, values[p.id]!]),
-    ),
-  );
-}
 type Props = {
   editor: Editor;
   state: EditorState;
@@ -48,9 +39,15 @@ export default function GeometryPanel({
   const dialog = useRef<HTMLDialogElement>(null);
   const [controlsHost, setControlsHost] = useState<HTMLDivElement | null>(null);
   const [drawingId, setDrawingId] = useState(state.selectedDrawing);
-  const [controlId, setControlId] = useState<string | null>(null);
+  const targetObject = editor.preview.target();
+  const initialControl =
+    targetObject?.kind === "control" &&
+    state.controllers.some((c) => c.id === targetObject.id)
+      ? targetObject.id
+      : null;
+  const [controlId, setControlId] = useState<string | null>(initialControl);
   const [tab, setTab] = useState<Tab>(
-    state.drawItems.length ? "mesh" : "control",
+    initialControl || !state.drawItems.length ? "control" : "mesh",
   );
   const [text, setText] = useState<string | null>(null);
   const outline = { text, setText };
@@ -58,7 +55,6 @@ export default function GeometryPanel({
     [triangle, setFace] = useState(0);
   const [targetId, setTarget] = useState<KeyTarget>("vertices"),
     [key, setKey] = useState(0);
-  const [preview, setPreview] = useState<Pose>({});
   const [compare, setCompare] = useState<Compare>("draft");
   const [wire, setWire] = useState(true),
     [message, inform] = useState("");
@@ -79,7 +75,8 @@ export default function GeometryPanel({
     : (available[0] ?? "vertices");
   const block = object?.keyforms.find((k) => k.target === target);
   const keyIndex = block ? Math.min(key, keyValues(block).length - 1) : 0;
-  const pose = poseOf(model, preview);
+  const active = useTrial(editor, model);
+  const pose = resolvedPose(model.parameters, active.pose);
   const atKey =
     !!block &&
     Object.entries(keyPose(block, keyIndex)).every(
@@ -100,12 +97,16 @@ export default function GeometryPanel({
       : compare === "current"
         ? current.model
         : model;
+  const shown = useTrial(editor, display);
   const changes = editor.changes();
   const locked = busy || compare !== "draft";
   const error = message || state.error;
   useEffect(() => {
     const node = dialog.current!;
     node.showModal();
+    node
+      .querySelector(".geo-item[aria-pressed=true]")
+      ?.scrollIntoView({ block: "nearest" });
     return () => node.close();
   }, []);
   function reset() {
@@ -129,17 +130,22 @@ export default function GeometryPanel({
     reset();
     setTab("control");
     setControlId(id);
+    const driven = editor.selectControl(id, drawing?.id);
+    if (driven) setDrawingId(driven);
   }
   function changeTab(next: Tab) {
     setTab(next);
     setCompare("draft");
     inform("");
     setDiagnostic("");
-    if (next !== "control" && next !== "key") setControlId(null);
+    if (next !== "control" && next !== "key") {
+      setControlId(null);
+      if (drawing) editor.selectDrawing(drawing.id);
+    }
   }
   function chooseKey(i: number, q: Pose) {
     setKey(i);
-    setPreview({ ...preview, ...q });
+    editor.preview.adjust(model, q);
   }
   const commit: Commit = (edits) => {
     inform("");
@@ -304,33 +310,12 @@ export default function GeometryPanel({
             {!state.controllers.length && <p>在控制面板中添加旋转或变形笼。</p>}
           </div>
           <div className="geo-group">
-            <div className="geo-heading">
-              <h3>预览姿态</h3>
-              <button onClick={() => setPreview({})}>复位</button>
-            </div>
-            <p>滑动查看插值。预览值只用于查看和定位键位。</p>
-            {state.parameters.map((p) => (
-              <div className="geo-axis" key={p.id}>
-                <Field
-                  name={p.name}
-                  value={pose[p.id]!}
-                  min={p.min}
-                  max={p.max}
-                  onValue={(x) => setPreview({ ...preview, [p.id]: x })}
-                />
-                <input
-                  aria-label={p.name + " 预览"}
-                  type="range"
-                  step="any"
-                  min={p.min}
-                  max={p.max}
-                  value={pose[p.id]!}
-                  onChange={(e) =>
-                    setPreview({ ...preview, [p.id]: e.target.valueAsNumber })
-                  }
-                />
-              </div>
-            ))}
+            <TrialPanel
+              editor={editor}
+              model={display}
+              geometry
+              resetLabel="复位"
+            />
             <button
               className="geo-wide"
               disabled={locked}
@@ -397,7 +382,7 @@ export default function GeometryPanel({
                 outline,
                 controlsHost,
               }}
-              pose={compare === "draft" ? pose : poseOf(display, preview)}
+              pose={compare === "draft" ? pose : shown.pose}
               model={display}
               select={setVertex}
               selectFace={setFace}

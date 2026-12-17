@@ -216,20 +216,6 @@
 .geo-item small {
   display: block;
 }
-.geo-axis {
-  display: grid;
-  gap: 8px;
-  padding: 5px 0;
-}
-.geo-axis label {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.geo-axis input[type="number"] {
-  width: 48%;
-  padding: 5px;
-}
 .geo-center {
   display: flex;
   flex-direction: column;

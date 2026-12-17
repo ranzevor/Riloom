@@ -11,9 +11,12 @@ import {
   RiloomError,
   type CommandRequest,
   type Receipt,
+  type ProjectModel,
 } from "@riloom/contracts";
 import { Editor } from "./editor.js";
 import { Viewport } from "./viewport.js";
+import { TrialPanel, useTrial } from "./trial-panel.js";
+import { LinkedParts, ControlTree } from "./linked-parts.js";
 import { DrawingPanel, DrawingProperties } from "./drawing-panel.js";
 import { BackupPanel } from "./backup-panel.js";
 import { PaintButton, PaintDialog } from "./paint-panel.js";
@@ -21,15 +24,65 @@ import type { PaintSession } from "./paint-session.js";
 import type { CandidateSession } from "./candidate-session.js";
 import type { RecipeSession } from "./recipe-session.js";
 import "./style.css";
+import "./preview.css";
 
 const LayersPanel = lazy(() => import("./layers-panel.js"));
 const RecipePanel = lazy(() => import("./recipe-panel.js"));
 const CandidatePanel = lazy(() => import("./candidate-panel.js"));
 const OpeningPanel = lazy(() => import("./opening-panel.js"));
 const GeometryPanel = lazy(() => import("./geometry-panel.js"));
+function ModelScene({
+  editor,
+  model,
+  selected,
+}: {
+  editor: Editor;
+  model: ProjectModel;
+  selected: string | null;
+}) {
+  const { pose, trial, issues } = useTrial(editor, model);
+  const [host, setHost] = useState<HTMLDivElement | null>(null);
+  const target = editor.preview.target();
+  const group =
+    target?.kind === "group"
+      ? model.groups?.find((g) => g.id === target.id)
+      : null;
+  const drawing = model.drawItems?.find((d) => d.id === selected);
+  return (
+    <>
+      <div className="scene-dock">
+        <div className="scene-location">
+          <span>{group?.name ?? drawing?.name ?? "全画布"}</span>
+          {trial.enabled && (
+            <strong>
+              {issues.length ? "试姿 · 部分参数未同步" : "联动试姿"}
+            </strong>
+          )}
+        </div>
+        <div ref={setHost} />
+      </div>
+      <div className="model-stage">
+        <Viewport
+          editor={editor}
+          model={model}
+          selected={group?.id ?? selected}
+          pose={pose}
+          controlsHost={host}
+          inspection
+        />
+      </div>
+    </>
+  );
+}
 function Workbench({ editor }: { editor: Editor }) {
   const state = useSyncExternalStore(editor.subscribe, editor.getSnapshot);
   const [layers, setLayers] = useState(false);
+  const [narrow, setNarrow] = useState(() => window.innerWidth <= 780);
+  useEffect(() => {
+    const change = () => setNarrow(window.innerWidth <= 780);
+    window.addEventListener("resize", change);
+    return () => window.removeEventListener("resize", change);
+  }, []);
   const [geometry, setGeometry] = useState(false);
   const [recipe, setRecipe] = useState<RecipeSession | null>(null);
   const [opening, setOpening] = useState<boolean | string>(false);
@@ -44,6 +97,14 @@ function Workbench({ editor }: { editor: Editor }) {
   const [count, setCount] = useState(0);
   const compare = (local = false) =>
     setComparison({ session: editor.candidateSession(), local });
+  const inStudio = !layers && !geometry && !opening && !comparison && !recipe;
+  const canPreview =
+    inStudio &&
+    !!(
+      state.drawItems.length ||
+      state.controllers.length ||
+      editor.preview.trial().axes.length
+    );
   const [showBackups, setShowBackups] = useState(false);
   const [creating, setCreating] = useState(false),
     [name, setName] = useState("新工程"),
@@ -437,6 +498,7 @@ function Workbench({ editor }: { editor: Editor }) {
           ))}
         </nav>
         <DrawingPanel editor={editor} state={state} busy={busy} />
+        {model && <ControlTree editor={editor} model={model} />}
         <div className="panel-heading parameter-heading">
           <h2>参数</h2>
           <button
@@ -460,7 +522,30 @@ function Workbench({ editor }: { editor: Editor }) {
           ))}
         </nav>
       </aside>
-      <main>
+      <main
+        onFocusCapture={(event) => {
+          const field = event.target;
+          if (
+            !narrow ||
+            !(field instanceof HTMLInputElement) ||
+            !field.closest(".trial-panel") ||
+            field.matches(":active")
+          )
+            return;
+          // A browser may centre a newly focused slider by scrolling the
+          // artwork off screen. Reveal as much of both as the window allows.
+          const canvas = event.currentTarget.querySelector(".canvas");
+          if (!canvas) return;
+          const { top } = canvas.getBoundingClientRect();
+          const room =
+            window.innerHeight - field.getBoundingClientRect().bottom - 12;
+          if (top < 0 && room > 0)
+            window.scrollBy({
+              top: -Math.min(-top, room),
+              behavior: "instant",
+            });
+        }}
+      >
         {(state.error || (editor.hasNewRevision && !!changes.length)) &&
           !showBackups && (
             <div className="error" role="alert">
@@ -549,19 +634,21 @@ function Workbench({ editor }: { editor: Editor }) {
           {state.project &&
           model &&
           (state.assets.length || state.groups.length) ? (
-            <Viewport
-              key={state.project.model.projectId}
-              model={model}
-              selected={state.selectedDrawing}
-              editor={editor}
-            />
+            inStudio && (
+              <ModelScene
+                key={model.projectId + ":" + state.project.storageGeneration}
+                model={model}
+                selected={state.selectedDrawing}
+                editor={editor}
+              />
+            )
           ) : state.project ? (
             <div className="parameter-card">
               <span className="eyebrow">PARAMETER</span>
               <h1>{parameter?.name ?? state.project.model.name}</h1>
               <p>
                 {parameter
-                  ? "调整右侧属性，草稿将自动保存。"
+                  ? "调整此处的参数值会写入草稿。"
                   : "添加参数，开始编辑工程。"}
               </p>
               {parameter && (
@@ -603,6 +690,9 @@ function Workbench({ editor }: { editor: Editor }) {
             </div>
           )}
         </section>
+        {model && canPreview && narrow && (
+          <TrialPanel key={model.projectId} editor={editor} model={model} />
+        )}
         <footer>
           <span>
             {state.drawItems.length} 个图层 · {state.parameters.length} 个参数
@@ -654,6 +744,18 @@ function Workbench({ editor }: { editor: Editor }) {
         </footer>
       </main>
       <aside className="properties">
+        {model && canPreview && !narrow && (
+          <TrialPanel key={model.projectId} editor={editor} model={model} />
+        )}
+        {model && inStudio && (
+          <LinkedParts
+            editor={editor}
+            state={state}
+            model={model}
+            geometry={() => setGeometry(true)}
+            layers={() => setLayers(true)}
+          />
+        )}
         {state.selectedDrawing ? (
           <DrawingProperties editor={editor} state={state} busy={busy} />
         ) : (
@@ -697,8 +799,12 @@ function Workbench({ editor }: { editor: Editor }) {
                 ).map(([key, label]) => (
                   <label key={key}>
                     {label}
+                    {key === "value" && (
+                      <small className="value-hint"> · 写入草稿</small>
+                    )}
                     <input
                       type="number"
+                      aria-label={label}
                       step="any"
                       value={
                         Number.isFinite(parameter[key]) ? parameter[key] : ""

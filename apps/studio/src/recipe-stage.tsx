@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import type {
-  Pose,
   ProjectModel,
   RecipeJob,
   RecipePart,
@@ -14,6 +13,7 @@ import type { Editor } from "./editor.js";
 import type { RecipeSession } from "./recipe-session.js";
 import { linkParts, updatePart, boundPart } from "./recipe-fields.js";
 import { Viewport } from "./viewport.js";
+import { TrialPanel, useTrial } from "./trial-panel.js";
 type View = ReturnType<RecipeSession["getSnapshot"]>;
 
 function SharedControls({
@@ -132,6 +132,7 @@ export function EditStage({
   tool: "pick" | "pivot" | "outline";
   chooseTool: (value: "pick" | "pivot" | "outline") => void;
 }) {
+  const { pose } = useTrial(editor, model);
   const selected = view.bindings.find((b) => b.partId === part?.id)?.drawingId;
   const drawing = model.drawItems?.find((d) => d.id === selected);
   const asset = model.assets?.find((a) => a.id === drawing?.assetId);
@@ -190,6 +191,7 @@ export function EditStage({
             model={isolated}
             editor={editor}
             selected={selected ?? null}
+            textureSpace
             label="配方部件原图"
             overlay={(v) => {
               const w = asset.width * v.scale,
@@ -266,9 +268,11 @@ export function EditStage({
             editor={editor}
             model={model}
             selected={selected ?? null}
+            pose={pose}
             label="配方绑定画布"
             onPick={(id) => {
               if (view.busy || view.retry) return;
+              editor.selectDrawing(id);
               if (
                 part &&
                 !drawing &&
@@ -288,16 +292,6 @@ export function EditStage({
                 if (partId) select(partId);
               }
             }}
-            {...(drawing && asset
-              ? {
-                  focusPoints: (v) =>
-                    v.scene?.meshes.get(drawing.id)?.vertices ??
-                    ([
-                      [drawing.x, drawing.y],
-                      [drawing.x + asset.width, drawing.y + asset.height],
-                    ] as Vec2[]),
-                }
-              : {})}
           />
         )}
       </div>
@@ -333,6 +327,7 @@ export function EditStage({
             ? "点击原图设置转轴，也可按百分比输入坐标。"
             : "沿部件边界逐点绘制，至少三个点，末端自动闭合。"}
       </small>
+      {!local && <TrialPanel editor={editor} model={model} />}
       {view.plan && (
         <PlanDetails plan={view.plan} recipe={view.definition} model={model} />
       )}
@@ -363,12 +358,13 @@ export function BatchStage({
   const inspection = view.inspection,
     visit = inspection?.visit;
   const [before, setBefore] = useState(false);
-  const [pose, setPose] = useState<Pose>(() =>
-    visit?.check?.firstIssue && visit.parameterId
-      ? { [visit.parameterId]: visit.check.firstIssue.value }
-      : {},
+  const [selected, select] = useState<string | null>(
+    visit?.drawingId ?? editor.getSnapshot().selectedDrawing,
   );
-  const [selected, select] = useState<string | null>(visit?.drawingId ?? null);
+  function pick(id: string) {
+    select(id);
+    editor.selectDrawing(id);
+  }
   const models = inspection
     ? { base: inspection.model, candidate: inspection.model }
     : view.comparison?.models;
@@ -377,6 +373,11 @@ export function BatchStage({
     view.selected?.source.saved.recipe.steps.find(
       (s) => s.id === inspection.stepId,
     );
+  const { pose } = useTrial(
+    editor,
+    (before ? models?.base : models?.candidate) ??
+      editor.getSnapshot().project!.model,
+  );
   if (!models)
     return (
       <div className="recipe-stage">
@@ -431,8 +432,9 @@ export function BatchStage({
         {issue && visit && !locating && (
           <button
             onClick={() => {
-              select(visit.drawingId);
-              setPose(
+              pick(visit.drawingId);
+              editor.preview.visit(
+                model,
                 visit.parameterId ? { [visit.parameterId]: issue.value } : {},
               );
             }}
@@ -440,7 +442,6 @@ export function BatchStage({
             回到异常姿态
           </button>
         )}
-        <button onClick={() => setPose({})}>复位姿态</button>
       </div>
       <div className="recipe-stage-window">
         <Viewport
@@ -448,7 +449,7 @@ export function BatchStage({
           model={model}
           selected={selected}
           highlightedFace={locating ? issue?.face : undefined}
-          onPick={select}
+          onPick={pick}
           label={
             inspection
               ? "步骤预览画布"
@@ -456,47 +457,10 @@ export function BatchStage({
                 ? "批次原稿画布"
                 : "批次候选画布"
           }
-          {...(selected
-            ? {
-                focusPoints: (v) =>
-                  v.scene?.meshes.get(selected)?.vertices ?? [],
-              }
-            : {})}
-          pose={
-            before
-              ? Object.fromEntries(
-                  models.base.parameters.flatMap((p) =>
-                    pose[p.id] !== undefined ? [[p.id, pose[p.id]!]] : [],
-                  ),
-                )
-              : pose
-          }
+          pose={pose}
         />
       </div>
-      {!!models.candidate.parameters.length && (
-        <div className="recipe-axes">
-          {models.candidate.parameters.map((p) => {
-            const value = pose[p.id] ?? p.value;
-            return (
-              <label key={p.id} title={p.id}>
-                <span>{p.name}</span>
-                <input
-                  type="range"
-                  aria-label={"试调 " + p.name}
-                  value={value}
-                  min={p.min}
-                  max={p.max}
-                  step="any"
-                  onChange={(e) =>
-                    setPose({ ...pose, [p.id]: e.currentTarget.valueAsNumber })
-                  }
-                />
-                <output>{Number(value.toFixed(3))}</output>
-              </label>
-            );
-          })}
-        </div>
-      )}
+      <TrialPanel editor={editor} model={model} resetLabel="复位姿态" />
       <small>
         {issue && locating
           ? "已定位首次异常 · 面片 " +

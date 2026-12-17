@@ -697,7 +697,21 @@ export class RecipeSession {
     const { model } = await this.send(
       this.command("authoring.recipe.preview", { jobId, stepId }, "project"),
     );
-    if (sequence === this.sequence && this.view.selected?.jobId === jobId) {
+    if (
+      !this.closed &&
+      sequence === this.sequence &&
+      this.view.selected?.jobId === jobId
+    ) {
+      if (visit?.check?.firstIssue) {
+        this.current();
+        this.editor.selectDrawing(visit.drawingId);
+        this.editor.preview.visit(
+          model as ProjectModel,
+          visit.parameterId
+            ? { [visit.parameterId]: visit.check.firstIssue.value }
+            : {},
+        );
+      }
       this.update({
         inspection: {
           stepId,

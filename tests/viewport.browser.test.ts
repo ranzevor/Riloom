@@ -101,21 +101,28 @@ afterEach(async () => {
 afterAll(async () => {
   if (!browserServer) return;
   const child = browserServer.process();
-  // Chromium helpers on Windows can retain the stdout/stderr handles after
-  // the browser exits. Playwright awaits 'close', including both read ends.
-  if (process.platform === "win32")
-    child.once("exit", () => {
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-    });
-  const stop = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  }, 10000);
+  // Playwright awaits the child 'close' event, including the protocol pipes.
+  // On Windows a helper may retain a pipe after Chromium itself has exited.
+  if (process.platform === "win32") {
+    const releasePipes = () => {
+      for (const stream of child.stdio) stream?.destroy();
+    };
+    if (child.exitCode !== null || child.signalCode !== null) releasePipes();
+    else child.once("exit", releasePipes);
+  }
   try {
-    await browserServer.close();
-    expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+    // Disconnect our client before closing the server that owns the process.
+    if (browser?.isConnected()) await browser.close();
   } finally {
-    clearTimeout(stop);
+    const stop = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }, 10000);
+    try {
+      await browserServer.close();
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+    } finally {
+      clearTimeout(stop);
+    }
   }
 });
 
@@ -601,13 +608,7 @@ it("imports PNG through Studio and renders real WebGL layers with linear alpha",
       (await page.locator("body").innerText()) + "\\n" + errors.join("\\n"),
     );
   }
-  await expect
-    .poll(() =>
-      page
-        .getByRole("button", { name: "导入 PSD 或 PNG", exact: true })
-        .isEnabled(),
-    )
-    .toBe(true);
+  await waitForImporter(page);
   await page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
     name: "红色.png",
     mimeType: "image/png",
@@ -691,13 +692,17 @@ it("imports PNG through Studio and renders real WebGL layers with linear alpha",
 async function openProject(page: Page) {
   await page.goto(await client!.browserLink());
   await page.getByRole("button", { name: "画布", exact: false }).click();
-  await expect
-    .poll(() =>
-      page
-        .getByRole("button", { name: "导入 PSD 或 PNG", exact: true })
-        .isEnabled(),
-    )
-    .toBe(true);
+  await waitForImporter(page);
+}
+async function waitForImporter(page: Page) {
+  // Opening a project can require several service round trips.
+  await page
+    .getByRole("button", {
+      name: "导入 PSD 或 PNG",
+      exact: true,
+      disabled: false,
+    })
+    .waitFor({ state: "visible" });
 }
 async function importImage(page: Page, name: string, buffer: Buffer) {
   await page.getByLabel("PSD 或 PNG 文件", { exact: true }).setInputFiles({
@@ -1296,7 +1301,9 @@ it("imports a layered PSD in Studio, toggles one layer and reopens the saved hie
     .setInputFiles(path.resolve("tests/fixtures/paper-boat.psd"));
   const hull = page.getByRole("button", { name: "船身", exact: true });
   await hull.waitFor();
-  const ship = page.getByText("纸舟", { exact: true });
+  const ship = page
+    .getByRole("navigation", { name: "图层列表" })
+    .getByText("纸舟", { exact: true });
   await ship.click();
   expect(await hull.isVisible()).toBe(false);
   await ship.click();
@@ -1629,10 +1636,10 @@ it("drags a real mesh, edits mirrored UV and a local key, samples a retopology a
   await button("水平镜像 UV").click();
   await button("网格").click();
   await expect
-    .poll(async () => await samplePixel(page, 104, 144))
+    .poll(async () => await samplePixel(page, 104, 144, 1, "几何预览画布"))
     .toEqual([0, 0, 1, 1]);
   await expect
-    .poll(async () => await samplePixel(page, 104, 102))
+    .poll(async () => await samplePixel(page, 104, 102, 1, "几何预览画布"))
     .toEqual([0, 0, 0, 0]);
   await button("＋ 添加参数").click();
   await button("关键形").click();
@@ -1695,6 +1702,12 @@ it("drags a real mesh, edits mirrored UV and a local key, samples a retopology a
         y: bounds.height / 2 + (v - 128) * scale,
       },
     });
+  // Reopening restores the working selection. Select a parameter before
+  // testing that the transparent area leaves that selection untouched.
+  await page
+    .getByRole("navigation", { name: "参数列表" })
+    .getByRole("button", { name: /参数 1/ })
+    .click();
   await pick(116, 102);
   expect(await page.getByLabel("图层不透明度").count()).toBe(0);
   await pick(116, 144);
@@ -1944,7 +1957,7 @@ it("uses indexed WebGL triangles and falls back to exact addresses for vertices 
   await expect.poll(async () => (await calls()).indexed).toBeGreaterThan(0);
   expect((await calls()).pages).toBe(0);
   await expect
-    .poll(async () => samplePixel(page, 112, 144))
+    .poll(async () => samplePixel(page, 112, 144, 1, "几何预览画布"))
     .toEqual([0, 1, 0, 1]);
   await dialog.locator("summary").filter({ hasText: "网格数据" }).click();
   const input = dialog.getByLabel("网格数据", { exact: true });
@@ -1959,7 +1972,7 @@ it("uses indexed WebGL triangles and falls back to exact addresses for vertices 
     );
     await button("校验并写入草稿").click();
     await expect
-      .poll(() => samplePixel(page, 112, 105))
+      .poll(() => samplePixel(page, 112, 105, 1, "几何预览画布"))
       .toEqual(u === 0.5 ? [1, 0, 0, 1] : [0, 1, 0, 1]);
     expect((await calls()).pages).toBe(0);
   }
@@ -1974,7 +1987,9 @@ it("uses indexed WebGL triangles and falls back to exact addresses for vertices 
     expect.closeTo(128 / 255, 3),
     1,
   ];
-  await expect.poll(() => samplePixel(page, 112, 144)).toEqual(expected);
+  await expect
+    .poll(() => samplePixel(page, 112, 144, 1, "几何预览画布"))
+    .toEqual(expected);
   await button("应用草稿").click();
   await dialog.getByText("工程已保存", { exact: true }).waitFor();
   await button("完成").click();
@@ -2051,6 +2066,178 @@ async function otherEdit(
     ),
   );
 }
+it("S1 carries a joint pose, selection and camera through editing, masks, opening inspection and reload", async () => {
+  const { page, projectId, client } = await setup();
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  const canvas = (label: string) =>
+    page.locator('canvas[aria-label="' + label + '"][data-ready="true"]');
+  const read = async () =>
+    success(
+      await client.execute(request("riloom.project.get", {}, { projectId })),
+    ).result.project as ProjectState;
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await openProject(page);
+  await importImage(page, "内翼", image(0, 0, 255, 255));
+  await importImage(page, "翼尖", image(255, 0, 0, 255));
+  await button("应用草稿").click();
+  await page.waitForFunction(
+    () => document.querySelector(".save-state")?.textContent === "工程已保存",
+  );
+  const start = await read();
+  const [inner, tip] = start.model.drawItems!;
+  const axes = ["展翼", "发光"].map((name, i) => ({
+    ...parameter("wing" + i, name),
+    min: 0,
+    max: 1,
+    default: 0,
+    value: 0,
+  }));
+  const geometry = prepareGeometry({ ...start.model, parameters: axes }, [
+    { op: "grid", drawItemId: inner!.id, meshId: "inner", columns: 2, rows: 2 },
+    { op: "grid", drawItemId: tip!.id, meshId: "tip", columns: 2, rows: 2 },
+    {
+      op: "setKeyform",
+      id: "inner",
+      target: "opacity",
+      keyform: {
+        id: "fade",
+        algorithm: "riloom.deformation/1",
+        target: "opacity",
+        mode: "grid-linear",
+        axes: ["wing0"],
+        coordinates: [[0, 1]],
+        values: [[1], [0.5]],
+        outside: "clamp-axis",
+      },
+    },
+    {
+      op: "setKeyform",
+      id: "tip",
+      target: "opacity",
+      keyform: {
+        id: "reveal",
+        algorithm: "riloom.deformation/1",
+        target: "opacity",
+        mode: "grid-linear",
+        axes: ["wing0", "wing1"],
+        coordinates: [
+          [0, 1],
+          [0, 1],
+        ],
+        values: [[1], [1], [1], [0]],
+        outside: "clamp-axis",
+      },
+    },
+  ]);
+  await otherEdit(client, start, [
+    ...axes.map((after) => ({ type: "addParameter" as const, after })),
+    ...geometry.changes,
+  ]);
+  const initial = await read();
+  await button("翼尖").click();
+  await page.getByLabel("试调 展翼").fill("1");
+  await page.getByLabel("预览值 发光").fill("1");
+  await page.getByLabel("预览值 发光").press("Enter");
+  const point = success(
+    await client.execute({
+      ...request(
+        "riloom.evaluate.layers",
+        { x: 128.5, y: 128.5, pose: { wing0: 1, wing1: 1 } },
+        { projectId },
+      ),
+      commandVersion: "1.1.0",
+    }),
+  ).result;
+  expect(point.drawingId).toBe(inner!.id);
+  expect(point.rgba).toEqual([0, 0, expect.closeTo(1, 6), 0.5]);
+  const blue = [0, 0, expect.closeTo(0.5, 3), expect.closeTo(0.5, 3)];
+  await expect.poll(() => samplePixel(page, 128, 128)).toEqual(blue);
+  await button("暂看原值").click();
+  await expect.poll(() => samplePixel(page, 128, 128)).toEqual([1, 0, 0, 1]);
+  await button("恢复试姿").click();
+  const stage = canvas("模型画布");
+  await stage.click();
+  await expect
+    .poll(() => page.locator(".layer-row .selected").textContent())
+    .toBe("内翼");
+  await button("放大视口").click();
+  for (let i = 0; i < 5; i++) await stage.press("Shift+ArrowRight");
+  await expect
+    .poll(() => samplePixel(page, 128, 128, 1.25))
+    .toEqual([0, 0, 0, 0]);
+  await button("网格与控制").click();
+  await canvas("几何预览画布").waitFor();
+  expect(await page.getByLabel("展翼 预览").inputValue()).toBe("1");
+  expect(await button("适合画布").textContent()).toBe("125%");
+  await expect
+    .poll(() => samplePixel(page, 178, 128, 1.25, "几何预览画布"))
+    .toEqual(blue);
+  // Pick through the transparent tip without turning off its geometry overlay.
+  const geometryItem = (name: string) =>
+    page
+      .getByRole("dialog", { name: "网格与控制" })
+      .getByRole("button", { name, exact: true });
+  await geometryItem("翼尖").click();
+  await canvas("几何预览画布").waitFor();
+  const overlay = page.getByLabel("网格编辑画布", { exact: true });
+  const area = (await overlay.boundingBox())!;
+  await overlay.click({
+    modifiers: ["Alt"],
+    position: {
+      x: area.width / 2 + (50 * 1.25 * Math.min(area.width, area.height)) / 256,
+      y: area.height / 2,
+    },
+  });
+  expect(await geometryItem("内翼").getAttribute("aria-pressed")).toBe("true");
+  await button("UV").click();
+  expect(await button("适合画布").textContent()).toBe("100%");
+  await button("缩小视口").click();
+  await button("网格").click();
+  expect(await button("适合画布").textContent()).toBe("125%");
+  await button("完成").click();
+  await button("分组与遮罩").click();
+  await canvas("分组与遮罩画布").waitFor();
+  expect(await button("绘画 内翼").getAttribute("aria-pressed")).toBe("true");
+  await page.getByLabel("显示分辨率").selectOption("0.5");
+  await expect
+    .poll(() => samplePixel(page, 178, 128, 1.25, "分组与遮罩画布"))
+    .toEqual(blue);
+  await button("绘画 翼尖").click();
+  const layer = canvas("分组与遮罩画布");
+  const box = (await layer.boundingBox())!;
+  await layer.click({
+    position: {
+      x: box.width / 2 + (50 * 1.25 * Math.min(box.width, box.height)) / 256,
+      y: box.height / 2,
+    },
+  });
+  expect(await button("绘画 内翼").getAttribute("aria-pressed")).toBe("true");
+  await button("返回工作台").click();
+  await button("衣口分层").click();
+  await button("原稿").click();
+  await canvas("衣口合成画布").waitFor();
+  await expect
+    .poll(() => samplePixel(page, 178, 128, 1.25, "衣口合成画布"))
+    .toEqual(blue);
+  await button("关闭衣口分层").click();
+  await page.reload();
+  await stage.waitFor();
+  expect(await page.getByLabel("试调 发光").inputValue()).toBe("1");
+  expect(await page.locator(".layer-row .selected").textContent()).toBe("内翼");
+  await expect.poll(() => samplePixel(page, 178, 128, 1.25)).toEqual(blue);
+  expect(await button("应用草稿").isDisabled()).toBe(true);
+  await button("复位试姿").click();
+  await button("适合画布").click();
+  await expect.poll(() => samplePixel(page, 128, 128)).toEqual([1, 0, 0, 1]);
+  const after = await read();
+  expect(after.revision).toBe(initial.revision);
+  expect(after.historyVersion).toBe(initial.historyVersion);
+  expect(after.model).toEqual(initial.model);
+  expect(errors).toEqual([]);
+});
+
 it("makes an opening, locates dynamic occlusion, previews both sides, resumes after another edit and undoes the split", async () => {
   const { page, client, projectId } = await setup();
   const errors: string[] = [];
@@ -2261,8 +2448,10 @@ it("S2 compares an old MCP candidate in Studio, preserves the manual edit and ap
     );
   await openProject(page);
   await importImage(page, "灯片", image(255, 0, 0, 255));
+  await button("添加参数").click();
   await button("应用草稿").click();
   await saved();
+  await page.getByLabel("试调 参数 1").fill("0.75");
   const baseline = await read(),
     drawing = baseline.model.drawItems![0]!;
   await button("灯片").click();
@@ -2360,10 +2549,20 @@ it("S2 compares an old MCP candidate in Studio, preserves the manual edit and ap
   await keep.waitFor();
   expect(await button("重新准备候选").isDisabled()).toBe(true);
   await pixel("原候选", 175, 45);
+  const axis = dialog.getByLabel("试调 参数 1");
+  expect(await axis.inputValue()).toBe("0.75");
+  await button("定位画面 · 手调灯片 · 横坐标").click();
+  await button("基线").click();
+  expect(await axis.inputValue()).toBe("0.75");
   await button("当前工程").click();
+  expect(await axis.inputValue()).toBe("0.75");
   await pixel("当前工程", 40, drawing.y + 16);
   await keep.click();
   await pixel("合并结果", 40, 45);
+  expect(await axis.inputValue()).toBe("0.75");
+  await button("暂看原值").click();
+  expect(await axis.inputValue()).toBe("0");
+  await button("恢复试姿").click();
   const requests: string[] = [];
   await page.route("**/api/v1/commands", async (route) => {
     const q = route.request().postDataJSON() as CommandRequest;
@@ -2389,6 +2588,8 @@ it("S2 compares an old MCP candidate in Studio, preserves the manual edit and ap
     { ...drawing, x: 24, y: 24, name: "手调灯片" },
   ]);
   expect(merged.revision).toBe(manual.revision + 1);
+  expect(merged.model.parameters).toEqual(baseline.model.parameters);
+  expect(await page.getByLabel("试调 参数 1").inputValue()).toBe("0.75");
   await page.reload();
   await button("手调灯片").waitFor();
   await button("撤销").click();
@@ -2476,6 +2677,13 @@ it("T14 binds two PSD parts, saves a reusable recipe, previews the result and un
     .waitFor();
   expect((await read()).model).toEqual(before.model);
   await button("比较与应用").click();
+  const comparison = page.getByRole("dialog", { name: "候选对比" });
+  await button("查看画面").click();
+  expect(await comparison.getByLabel("试调 风").inputValue()).toBe("1");
+  await button("基线").click();
+  await comparison.getByText("风 · 本版无此参数").waitFor();
+  await button("原候选").click();
+  expect(await comparison.getByLabel("试调 风").inputValue()).toBe("1");
   await button("应用此候选").click();
   await page
     .getByRole("dialog", { name: "候选对比" })
@@ -2487,14 +2695,17 @@ it("T14 binds two PSD parts, saves a reusable recipe, previews the result and un
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
   await button("船帆").waitFor();
+  expect(await page.getByLabel("试调 风").inputValue()).toBe("1");
   await button("撤销").click();
   await expect
     .poll(async () => (await read()).model, { timeout: 10000 })
     .toEqual(before.model);
+  await page.getByText("风 · 本版无此参数").waitFor();
   await button("重做").click();
   await expect
     .poll(async () => (await read()).model, { timeout: 10000 })
     .toEqual(applied.model);
+  expect(await page.getByLabel("试调 风").inputValue()).toBe("1");
   await button("工位配方").click();
   await button("制作批次 1").click();
   await button("查看原候选").waitFor();

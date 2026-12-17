@@ -14,7 +14,7 @@ import type {
   ProjectModel,
 } from "@riloom/contracts";
 import { differenceKey } from "@riloom/authoring";
-import { asJson, replayChanges } from "@riloom/core";
+import { asJson, controllerChain, replayChanges } from "@riloom/core";
 import type { Editor, EditorState } from "./editor.js";
 import {
   editable,
@@ -22,6 +22,7 @@ import {
   type CandidateSession,
 } from "./candidate-session.js";
 import { Viewport } from "./viewport.js";
+import { TrialPanel, useTrial } from "./trial-panel.js";
 import "./candidate.css";
 
 const kinds = {
@@ -134,6 +135,52 @@ function Value({ value, empty }: { value: Json; empty: string }) {
   );
 }
 
+// One control or parameter can drive multiple drawings. Index all affected
+// drawings for clicks, and use a stable representative for a jump from a row.
+function sceneLinks(
+  detail: CandidateComparison | null,
+  merged: ProjectModel | null,
+) {
+  const drawings = new Map<string, string>();
+  const rows = new Map<string, string>();
+  if (!detail?.models) return { drawings, rows };
+  const changed = new Set(
+    detail.differences.map((d) => d.kind + "/" + d.objectId),
+  );
+  const { candidate, current, base } = detail.models;
+  for (const model of [merged, candidate, current, base]) {
+    if (!model) continue;
+    const controls = new Map(model.controllers?.map((c) => [c.id, c]));
+    const groups = new Map(model.groups?.map((g) => [g.id, g]));
+    const meshes = new Map(model.meshes?.map((m) => [m.drawItemId, m]));
+    for (const d of model.drawItems ?? []) {
+      const add = (kind: CandidateDifference["kind"], id: string) => {
+        const key = kind + "/" + id;
+        if (!changed.has(key)) return;
+        if (!drawings.has(key)) drawings.set(key, d.id);
+        if (!rows.has(d.id)) rows.set(d.id, id);
+      };
+      add("drawing", d.id);
+      const mesh = meshes.get(d.id);
+      if (mesh) {
+        add("mesh", mesh.id);
+        const chain = controllerChain(mesh, controls);
+        for (const c of chain) add("controller", c.id);
+        for (const o of [mesh, ...chain])
+          for (const k of o.keyforms)
+            for (const axis of k.axes) add("parameter", axis);
+      }
+      add("asset", d.assetId);
+      let parent = d.parentId;
+      while (parent) {
+        add("group", parent);
+        parent = groups.get(parent)?.parentId;
+      }
+    }
+  }
+  return { drawings, rows };
+}
+
 function Differences({
   detail,
   merged,
@@ -141,6 +188,8 @@ function Differences({
   disabled,
   session,
   highlight,
+  drawings,
+  locate,
 }: {
   detail: CandidateComparison;
   merged: ProjectModel | null;
@@ -148,6 +197,8 @@ function Differences({
   disabled: boolean;
   session: CandidateSession;
   highlight: string;
+  drawings: Map<string, string>;
+  locate: (drawing: string, object: string) => void;
 }) {
   const [only, setOnly] = useState(false);
   const rows = detail.differences;
@@ -222,6 +273,7 @@ function Differences({
                 format !== undefined &&
                 format !== value;
               const name = d.name + " · " + fieldLabel(d, detail.models);
+              const drawing = drawings.get(d.kind + "/" + d.objectId);
               const choose = (side: ConflictChoice["choice"]) =>
                 void session.choose({
                   kind: d.kind,
@@ -268,6 +320,15 @@ function Differences({
                     </small>
                     {d.name}
                     <code title={d.objectId}>{d.objectId}</code>
+                    {drawing && (
+                      <button
+                        className="diff-locate"
+                        aria-label={"定位画面 · " + name}
+                        onClick={() => locate(drawing, d.objectId)}
+                      >
+                        定位画面
+                      </button>
+                    )}
                   </th>
                   <td>
                     <Value value={d.base} empty="不存在" />
@@ -349,6 +410,8 @@ function Scene({
   };
   const shown = view === "merged" && !merged ? "candidate" : view;
   const model = shown === "merged" ? merged! : models[shown];
+  const { pose } = useTrial(editor, model);
+  const drawing = model.drawItems?.find((d) => d.id === selected);
   useEffect(() => {
     if (merged) setView("merged");
   }, [merged, prepared]);
@@ -371,14 +434,18 @@ function Scene({
           editor={editor}
           model={model}
           selected={selected || null}
+          pose={pose}
           label={versions[shown] + "画布"}
           onPick={pick}
         />
       </div>
       <span className="comparison-note">
         {versions[shown]} · {model.drawItems?.length ?? 0} 个图层 ·
-        点选画面定位变更
+        {selected
+          ? (drawing?.name ?? "本版未包含所选绘画")
+          : "点选画面定位变更"}
       </span>
+      <TrialPanel editor={editor} model={model} />
     </section>
   );
 }
@@ -434,6 +501,7 @@ export default function CandidatePanel({
   const view = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const { sources, detail, choices, prepared, busy, error, retry } = view;
   const [picked, setPicked] = useState("");
+  const [highlight, setHighlight] = useState("");
   const [pictureOnly, showPicture] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const writing = !!busy || retry;
@@ -466,6 +534,7 @@ export default function CandidatePanel({
     () => (current && preview ? replayChanges(current, preview).model : null),
     [current, preview],
   );
+  const links = useMemo(() => sceneLinks(detail, merged), [detail, merged]);
   const originalLocal = editor.activeDraftId;
   const localPending =
     !!originalLocal &&
@@ -484,7 +553,13 @@ export default function CandidatePanel({
     if (view.finished) close();
   }, [view.finished]);
   useEffect(() => {
-    setPicked("");
+    const target = editor.preview.target();
+    setPicked(
+      target?.kind === "drawing"
+        ? target.id
+        : (editor.getSnapshot().selectedDrawing ?? ""),
+    );
+    setHighlight("");
     showPicture(false);
   }, [s?.draftId, s?.candidateId]);
   useEffect(() => {
@@ -629,7 +704,14 @@ export default function CandidatePanel({
               choices={choices}
               disabled={locked || stale}
               session={session}
-              highlight={picked}
+              highlight={highlight}
+              drawings={links.drawings}
+              locate={(drawing, object) => {
+                setPicked(drawing);
+                setHighlight(object);
+                editor.selectDrawing(drawing);
+                showPicture(true);
+              }}
             />
             {pictures && (
               <Scene
@@ -640,8 +722,10 @@ export default function CandidatePanel({
                 selected={picked}
                 pick={(id) => {
                   setPicked(id);
-                  if (detail.differences.some((d) => d.objectId === id))
-                    showPicture(false);
+                  editor.selectDrawing(id);
+                  const row = links.rows.get(id);
+                  setHighlight(row ?? "");
+                  if (row) showPicture(false);
                 }}
                 prepared={!!prepared}
               />

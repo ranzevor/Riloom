@@ -1,4 +1,4 @@
-import { useRef, type ChangeEvent } from "react";
+import { useEffect, useRef, type ChangeEvent } from "react";
 import { PsdImportDialog, PsdSource } from "./psd-import.js";
 import { layerTree, type LayerNode } from "@riloom/core";
 import { RiloomError } from "@riloom/contracts";
@@ -44,7 +44,10 @@ function LayerRows({
   return [...nodes].reverse().map((node) =>
     "children" in node ? (
       <details className="layer-group" key={node.id} open>
-        <summary>
+        <summary
+          className={selected === node.id ? "selected" : ""}
+          onClick={() => editor.selectGroup(node.id)}
+        >
           {node.clipBaseId && (
             <span aria-hidden="true" title="剪贴分组">
               ↳{" "}
@@ -104,6 +107,23 @@ export function DrawingPanel({
   state: EditorState;
   busy: boolean;
 }) {
+  const tree = useRef<HTMLElement>(null);
+  const target = editor.preview.target();
+  const selected = target?.kind === "group" ? target.id : state.selectedDrawing;
+  useEffect(() => {
+    const el = tree.current?.querySelector<HTMLElement>(".selected");
+    if (!el) return;
+    let ancestor = el.parentElement;
+    while (ancestor && ancestor !== tree.current) {
+      if (
+        ancestor instanceof HTMLDetailsElement &&
+        ancestor.firstElementChild !== el
+      )
+        ancestor.open = true;
+      ancestor = ancestor.parentElement;
+    }
+    el.scrollIntoView?.({ block: "nearest" });
+  }, [selected]);
   const input = useRef<HTMLInputElement>(null);
   const inspect = useRef<HTMLInputElement>(null);
   function pick(event: ChangeEvent<HTMLInputElement>, review = false) {
@@ -193,11 +213,11 @@ export function DrawingPanel({
             核对导入结果
           </button>
         )}
-      <nav aria-label="图层列表">
+      <nav ref={tree} aria-label="图层列表">
         <LayerRows
           nodes={layerTree(state.drawItems, state.groups)}
           editor={editor}
-          selected={state.selectedDrawing}
+          selected={selected}
           busy={busy}
         />
       </nav>
